@@ -16,6 +16,8 @@ struct Counts {
     matched: usize,
     /// Golden issues not found.
     missed: usize,
+    /// Winning (fixture, post) pairs, deduplicated across included issues.
+    winners: BTreeSet<(usize, usize)>,
 }
 
 /// Golden categories are nested. Every profile ignores winners outside it.
@@ -25,8 +27,6 @@ pub struct Evaluation {
     all: Counts,
     /// Strict plus performance, tests and documentation.
     core: Counts,
-    /// Posted findings without a winning match in any category.
-    false_positive: usize,
     /// Posted findings including neutral ones.
     findings: usize,
     /// Number of issue-labelled PRs.
@@ -83,29 +83,42 @@ struct Verdict {
 
 impl Counts {
     /// Record one golden issue.
-    fn add(&mut self, found: bool) {
-        if found {
+    fn add(&mut self, winner: Option<(usize, usize)>) {
+        if let Some(post) = winner {
+            self.winners.insert(post);
             self.matched = self.matched.saturating_add(1);
         } else {
             self.missed = self.missed.saturating_add(1);
         }
     }
 
-    /// Compute F-beta directly from counts, including empty denominators.
+    /// Precision counts posts, while recall counts golden issues.
     #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "In-memory fixtures and findings occupy many more than five bytes each."
+        clippy::float_arithmetic,
+        reason = "Compute weighted harmonic means of unit rates with a zero guard."
     )]
     fn profile(self, false_positive: usize) -> Profile {
-        let Self { matched, missed } = self;
+        let Self {
+            matched,
+            missed,
+            winners,
+        } = self;
+        let precision = ratio(winners.len(), winners.len().saturating_add(false_positive));
+        let recall = ratio(matched, matched.saturating_add(missed));
+        let f_score = |weight: f64, scale: f64| {
+            if matched == 0 {
+                return 0.0;
+            }
+            scale * precision * recall / (weight * precision + recall)
+        };
         Profile {
             matched,
             missed,
             false_positive,
-            precision: ratio(matched, matched + false_positive),
-            recall: ratio(matched, matched + missed),
-            f1: ratio(2 * matched, 2 * matched + missed + false_positive),
-            f2: ratio(5 * matched, 5 * matched + 4 * missed + false_positive),
+            precision,
+            recall,
+            f1: f_score(1.0, 2.0),
+            f2: f_score(4.0, 5.0),
         }
     }
 }
@@ -119,7 +132,6 @@ impl Evaluation {
         findings: &[ReviewFinding],
         usage: &mut Vec<ReviewUsageEntry>,
     ) -> Result<()> {
-        let mut winners = BTreeSet::new();
         for issue in issues {
             let mut best = None;
             for (index, finding) in findings.iter().enumerate() {
@@ -149,35 +161,31 @@ impl Evaluation {
                     best = Some((index, verdict.confidence));
                 }
             }
-            if let Some((index, _)) = best {
-                winners.insert(index);
-            }
+            let winner = best.map(|(index, _)| (self.prs, index));
             let strict = matches!(
                 issue.category.as_str(),
                 "bug" | "security" | "concurrency" | "data" | "api"
             );
             if strict {
-                self.strict.add(best.is_some());
+                self.strict.add(winner);
             }
             if strict || matches!(issue.category.as_str(), "perf" | "test_gap" | "doc_defect") {
-                self.core.add(best.is_some());
+                self.core.add(winner);
             }
-            self.all.add(best.is_some());
+            self.all.add(winner);
         }
         self.prs = self.prs.saturating_add(1);
         self.findings = self.findings.saturating_add(findings.len());
-        self.false_positive = self
-            .false_positive
-            .saturating_add(findings.len().saturating_sub(winners.len()));
         Ok(())
     }
 
     /// Emit one report for the labelled subset.
     pub fn score(self, judge_model: String) -> Score {
+        let false_positive = self.findings.saturating_sub(self.all.winners.len());
         Score {
-            all: self.all.profile(self.false_positive),
-            core: self.core.profile(self.false_positive),
-            strict: self.strict.profile(self.false_positive),
+            all: self.all.profile(false_positive),
+            core: self.core.profile(false_positive),
+            strict: self.strict.profile(false_positive),
             findings_per_pr: ratio(self.findings, self.prs),
             judge_model,
         }
@@ -288,6 +296,7 @@ mod tests {
     #[tokio::test]
     #[expect(
         clippy::panic_in_result_fn,
+        clippy::default_numeric_fallback,
         reason = "Direct assertions on the scored response and judge requests."
     )]
     async fn best_match_per_golden() -> Result<()> {
@@ -313,6 +322,9 @@ mod tests {
         assert_eq!(score.strict.matched, 1);
         assert_eq!(score.all.matched, 2);
         assert_eq!(score.all.false_positive, 1);
+        let metrics = serde_json::to_value(&score.all)?;
+        assert_eq!(metrics.get("precision"), Some(&json!(0.5)));
+        assert_eq!(metrics.get("recall"), Some(&json!(1.0)));
         assert_eq!(usage.len(), 4);
         assert_eq!(provider.call_count(), 4);
         for req in provider.requests() {

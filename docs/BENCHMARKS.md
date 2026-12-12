@@ -102,8 +102,10 @@ Each golden keeps its highest-confidence positive match. A finding can
 win several issues. Winners outside a profile are neutral. Findings that
 win no issue count as false positives. Failed reviews contribute misses.
 Fixtures that fail to load are omitted. Check fixture errors before comparing runs.
-Each profile pools matched, missed and false-positive counts before computing
-precision (the addressed proxy), recall, F1 and F2. Empty ratios are zero.
+Each profile computes precision (the addressed proxy) from distinct winning
+posts divided by winning plus false-positive posts. Recall counts matched
+golden issues divided by all included issues. Pool counts over PRs before
+computing these rates and their weighted harmonic means F1 and F2. Empty ratios are zero.
 Read precision alongside volume. Diff-only scores are a lower bound and
 cannot be compared to leaderboard tools reviewing full repositories.
 

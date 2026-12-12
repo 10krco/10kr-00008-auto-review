@@ -597,15 +597,13 @@ async fn martian_requires_judge_before_generation() -> Result<(), Box<dyn Error 
     Ok(())
 }
 
-/// The judge sees every posted finding and receives no review token on a separate endpoint.
-#[tokio::test]
+/// Run one labelled fixture with a separate judge and check credential isolation.
 #[expect(
     clippy::default_numeric_fallback,
     clippy::indexing_slicing,
-    clippy::panic_in_result_fn,
     reason = "Inspect the public JSON contract and mocked requests after fallible setup."
 )]
-async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let root = tempdir()?;
     fs::write(
         root.path().join("fixture.json"),
@@ -619,9 +617,13 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
     )?;
     let review = MockServer::start().await;
     let judge = MockServer::start().await;
-    let generated = json!({"summary":"review","findings":[
+    let mut generated = json!({"summary":"review","findings":[
         {"path":"caller.py","line_start":1,"severity":"warning","message":"expensive loop"}
     ]});
+    if shared {
+        generated["findings"].as_array_mut().ok_or("missing findings")?.push(
+            json!({"path":"caller.py","line_start":2,"severity":"warning","message":"unrelated"}));
+    }
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices":[{"message":{"content":generated.to_string()}}]
@@ -629,7 +631,12 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
         .expect(1)
         .mount(&review)
         .await;
-    for (comment, matched) in [("slow", true), ("broken", false)] {
+    let verdicts = if shared {
+        [("expensive loop", true), ("unrelated", false)]
+    } else {
+        [("slow", true), ("broken", false)]
+    };
+    for (comment, matched) in verdicts {
         let verdict = json!({"reasoning":"checked","match":matched,"confidence":0.9});
         Mock::given(body_partial_json(
             json!({"model":"judge","temperature":0.0}),
@@ -638,7 +645,7 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices":[{"message":{"content":verdict.to_string()}}]
         })))
-        .expect(1)
+        .expect(if shared { 2 } else { 1 })
         .mount(&judge)
         .await;
     }
@@ -671,6 +678,22 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout)?;
+    for request in judge.received_requests().await.unwrap_or_default() {
+        assert!(!request.headers.contains_key("authorization"));
+    }
+    Ok(report)
+}
+
+/// The judge sees every posted finding and receives no review token on a separate endpoint.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Inspect the public JSON contract and mocked requests after fallible setup."
+)]
+async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let report = judge_report(false).await?;
     let score = &report["issue_score"];
     assert_eq!(score["judge_model"], "judge");
     assert_eq!(score["findings_per_pr"], 1.0);
@@ -682,9 +705,26 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
     );
     assert_eq!(score["all"], score["core"]);
     assert_eq!(report["label_score"]["matched_total"], 1);
-    for request in judge.received_requests().await.unwrap_or_default() {
-        assert!(!request.headers.contains_key("authorization"));
-    }
+    Ok(())
+}
+
+/// One post can address both issues, but only half the posts are addressed.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Inspect the public JSON contract and mocked requests after fallible setup."
+)]
+async fn martian_shared_winner() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let report = judge_report(true).await?;
+    let score = &report["issue_score"];
+    assert_eq!(score["core"]["matched"], 2);
+    assert_eq!(score["core"]["false_positive"], 1);
+    assert_eq!(score["core"]["precision"], 0.5);
+    assert_eq!(score["core"]["recall"], 1.0);
+    assert_eq!(score["core"]["f1"], 2.0 / 3.0);
+    assert_eq!(score["core"]["f2"], 5.0 / 6.0);
     Ok(())
 }
 
