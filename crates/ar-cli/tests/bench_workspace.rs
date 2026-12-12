@@ -103,12 +103,26 @@ async fn bench_selects_workspace_tools() -> Result<(), Box<dyn Error + Send + Sy
 /// Compare against a pre-cost baseline and enforce a zero p99 budget.
 #[tokio::test]
 #[expect(
-    clippy::panic_in_result_fn,
+    clippy::default_numeric_fallback,
+    reason = "Mock counters are small JSON integers."
+)]
+async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error + Send + Sync>> {
+    for usage in [
+        Value::Null,
+        json!({"prompt_tokens": 100}),
+        json!({"completion_tokens": 10}),
+    ] {
+        check_unpriced_fallback(usage).await?;
+    }
+    Ok(())
+}
+
+#[expect(
     clippy::indexing_slicing,
     clippy::default_numeric_fallback,
     reason = "Assert the CLI JSON shape directly using small fixture numbers."
 )]
-async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn check_unpriced_fallback(usage: Value) -> Result<(), Box<dyn Error + Send + Sync>> {
     let root = tempdir()?;
     fs::write(
         root.path().join("fixture.json"),
@@ -127,13 +141,13 @@ async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_millis(12))
                 .set_body_json(
-                    json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]}"#}}]}),
+                    json!({"usage":usage,"choices":[{"message":{"content":r#"{"summary":"ok","findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]}"#}}]}),
                 ),
         )
         .mount(&server)
         .await;
     Mock::given(body_partial_json(json!({"model":"gpt-4o-mini"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":r#"{"verdicts":[{"finding_index":0,"keep":false}]}"#}}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"usage":{"prompt_tokens":10,"completion_tokens":10},"choices":[{"message":{"content":r#"{"verdicts":[{"finding_index":0,"keep":false}]}"#}}]})))
         .expect(1)
         .mount(&server).await;
     let url = server.uri();
@@ -255,5 +269,47 @@ async fn bench_without_cheap_model_skips_verification() -> Result<(), Box<dyn Er
         .as_str()
         .is_some_and(|error| error.contains("beneath")));
     assert_eq!(rows[0].get("verify_mode_used"), Some(&Value::Null));
+    Ok(())
+}
+
+/// A malformed baseline must fail before a paid provider call.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assert the CLI error and request count directly."
+)]
+async fn bench_checks_baseline_before_replay() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("fixture.json"),
+        json!({"name":"plain","pr_title":"Update","diff":"+after","changed_files":["caller.py"]})
+            .to_string(),
+    )?;
+    fs::write(root.path().join("baseline"), "bad JSON")?;
+    let server = MockServer::start().await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                ".",
+                "--json",
+                "--llm-base-url",
+                &url,
+                "--baseline",
+                "baseline",
+            ])
+            .env_remove("LLM_API_KEY")
+            .output()
+    })
+    .await??;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("parse baseline"));
+    assert!(server
+        .received_requests()
+        .await
+        .is_some_and(|calls| calls.is_empty()));
     Ok(())
 }

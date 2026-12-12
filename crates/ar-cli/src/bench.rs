@@ -272,6 +272,16 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         );
     }
 
+    let baseline = if let Some(path) = args.baseline.as_deref() {
+        let body = fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        let baseline: Aggregate = serde_json::from_str(&body)
+            .with_context(|| format!("parse baseline {}", path.display()))?;
+        Some(baseline)
+    } else {
+        None
+    };
+
     let llm = build_router(&args)?;
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
@@ -285,15 +295,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     let aggregate = aggregate(&results);
-    let comparison = if let Some(path) = args.baseline.as_deref() {
-        let body = fs::read_to_string(path)
-            .with_context(|| format!("read baseline {}", path.display()))?;
-        let baseline: Aggregate = serde_json::from_str(&body)
-            .with_context(|| format!("parse baseline {}", path.display()))?;
-        Some(compare(&baseline, &aggregate))
-    } else {
-        None
-    };
+    let comparison = baseline.as_ref().map(|prior| compare(prior, &aggregate));
 
     if args.json {
         print_json_report(&Report {
@@ -657,8 +659,8 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>)
                 .usage
                 .into_iter()
                 .map(|(_, base, model, input, output)| {
-                    // The provider defaults missing usage to zero for both counts.
-                    if input == 0 && output == 0 {
+                    // The provider defaults each missing count to zero.
+                    if input == 0 || output == 0 {
                         return None;
                     }
                     prices.estimate_usage_usd(&base, &model, input, output, 0)
