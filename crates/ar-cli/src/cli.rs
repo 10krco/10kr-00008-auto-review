@@ -890,7 +890,7 @@ pub enum BenchVerifier {
 pub struct BenchArgs {
     /// One or more fixture file paths or directories. Each fixture is
     /// a JSON file with the shape documented in `docs/BENCHMARKS.md`.
-    /// When a directory is given, every `*.json` file in it is loaded.
+    /// When a directory is given, JSON files outside snapshots are loaded.
     #[arg(required = true)]
     pub fixtures: Vec<PathBuf>,
 
@@ -928,6 +928,10 @@ pub struct BenchArgs {
     #[arg(long, value_enum, default_value = "simple")]
     pub verify_mode: BenchVerifier,
 
+    /// Allowed p99 increase over the baseline in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    pub latency_budget_ms: u64,
+
     /// Print the final aggregate as one line of JSON instead of the
     /// human-readable table. Lets you pipe runs into a regression
     /// tracker.
@@ -943,8 +947,8 @@ pub struct BenchArgs {
     pub baseline: Option<PathBuf>,
 
     /// When set with `--baseline`, exit non-zero on a regression:
-    /// precision or recall drops by > 5 percentage points, or p99
-    /// latency increases by > 50%. Useful in CI to gate prompt /
+    /// success rate, precision or recall drops by > 5 percentage points, or p99
+    /// latency increases by more than --latency-budget-ms. Useful in CI to gate prompt /
     /// model changes.
     #[arg(long, requires = "baseline")]
     pub fail_on_regression: bool,

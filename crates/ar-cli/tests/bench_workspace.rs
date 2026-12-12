@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use core::error::Error;
+use core::time::Duration;
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
@@ -21,6 +22,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn bench_selects_workspace_tools() -> Result<(), Box<dyn Error + Send + Sync>> {
     let root = tempdir()?;
     fs::create_dir_all(root.path().join("snapshot"))?;
+    fs::write(root.path().join("snapshot/config.json"), "{}")?;
     fs::write(
         root.path().join("fixture.json"),
         json!({
@@ -85,7 +87,93 @@ async fn bench_selects_workspace_tools() -> Result<(), Box<dyn Error + Send + Sy
     assert_eq!(verifier["model"], "gpt-4o-mini");
     assert!(verifier["messages"].to_string().contains("read_file"));
     let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["fixtures"], 1);
     assert_eq!(report["total_findings_initial"], 1);
     assert_eq!(report["total_findings_after_verify"], 0);
+    let row = &report["results"][0];
+    assert_eq!(row["verify_mode_used"], "agentic");
+    // Both requests contribute 100 input and 10 output tokens each.
+    assert_eq!(row["estimated_cost_usd"], report["estimated_cost_usd"]);
+    assert!((row["estimated_cost_usd"].as_f64().ok_or("missing cost")? - 0.000_671).abs() < 1e-10);
+    Ok(())
+}
+
+/// Compare against a pre-cost baseline and enforce a zero p99 budget.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::default_numeric_fallback,
+    reason = "Assert the CLI JSON shape directly using small fixture numbers."
+)]
+async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("fixture.json"),
+        json!({
+            "name":"plain","pr_title":"Update caller","diff":"+after","changed_files":["caller.py"]
+        })
+        .to_string(),
+    )?;
+    fs::write(root.path().join("baseline"),json!({
+        "fixtures":1,"successes":1,"failures":0,"total_findings_initial":0,
+        "total_findings_after_verify":0,"mean_latency_ms":0,"median_latency_ms":0,"p99_latency_ms":0
+    }).to_string())?;
+    let server = MockServer::start().await;
+    Mock::given(body_partial_json(json!({"model":"gpt-4o"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(12))
+                .set_body_json(
+                    json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[]}"#}}]}),
+                ),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                ".",
+                "--json",
+                "--llm-base-url",
+                &url,
+                "--llm-model",
+                "gpt-4o",
+                "--llm-cheap-model",
+                "gpt-4o-mini",
+                "--verify-mode",
+                "agentic",
+                "--baseline",
+                "baseline",
+                "--fail-on-regression",
+                "--latency-budget-ms",
+                "0",
+            ])
+            .env_remove("LLM_API_KEY")
+            .output()
+    })
+    .await??;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regression vs baseline"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["successes"], 1);
+    assert_eq!(report.get("estimated_cost_usd"), Some(&Value::Null));
+    assert_eq!(
+        report["results"][0].get("estimated_cost_usd"),
+        Some(&Value::Null)
+    );
+    assert_eq!(report["results"][0]["verify_mode_used"], "simple");
+    assert_eq!(
+        report["comparison"].get("estimated_cost_usd_delta"),
+        Some(&Value::Null)
+    );
     Ok(())
 }

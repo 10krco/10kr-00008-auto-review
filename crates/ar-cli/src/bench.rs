@@ -12,6 +12,7 @@
 use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
+use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{fence_nonce, process_nonce_salt, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
@@ -45,6 +46,9 @@ struct Aggregate {
     median_latency_ms: u128,
     /// 99th-percentile latency of successful fixtures, in milliseconds.
     p99_latency_ms: u128,
+    /// Total across all fixtures when every call has a price.
+    #[serde(default)]
+    estimated_cost_usd: Option<f64>,
     /// Aggregate precision/recall over fixtures that carry
     /// `expected` labels. `None` when no fixture is labelled.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,6 +79,8 @@ struct Comparison {
     mean_latency_ms_delta: i128,
     /// Change in p99 latency, in milliseconds.
     p99_latency_ms_delta: i128,
+    /// Change in estimated cost when both runs have complete pricing.
+    estimated_cost_usd_delta: Option<f64>,
     /// Change in the number of findings left after verification.
     total_findings_delta: i64,
 }
@@ -152,6 +158,10 @@ struct FixtureResult {
     findings_after_verify: usize,
     /// Wall-clock time of the LLM calls, in milliseconds.
     latency_ms: u128,
+    /// Effective verifier after resolving snapshot availability.
+    verify_mode_used: Option<BenchVerifier>,
+    /// Sum across all priced calls, absent for incomplete estimates.
+    estimated_cost_usd: Option<f64>,
     /// Why the fixture failed, when it did.
     error: Option<String>,
     /// Per-fixture precision/recall stats. `None` when the fixture
@@ -203,12 +213,24 @@ struct LabelScore {
     recall: f64,
 }
 
+/// Keep aggregate keys at the top level so reports remain usable as baselines.
+#[derive(Serialize)]
+struct Report<'run> {
+    /// Summary used for baseline comparisons.
+    #[serde(flatten)]
+    aggregate: &'run Aggregate,
+    /// Changes from the requested baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<&'run Comparison>,
+    /// One entry per fixture, including errors.
+    results: &'run [FixtureResult],
+}
+
 impl Comparison {
     /// Regression heuristic: `precision/recall/success_rate` drop by
     /// more than 5 percentage points (delta < -0.05), or p99 latency
-    /// jumps by more than 5 seconds. Tunable, but these defaults
-    /// are the ones operators want out of the box.
-    fn is_regression(&self) -> bool {
+    /// increases beyond the configured budget.
+    fn is_regression(&self, latency_budget_ms: u64) -> bool {
         /// A drop of more than 5 percentage points.
         const MAX_DROP: f64 = -0.05;
         // Success-rate drop is the bluntest regression signal: a
@@ -220,10 +242,7 @@ impl Comparison {
         dropped(self.success_rate_delta)
             || dropped(self.precision_delta)
             || dropped(self.recall_delta)
-            // The "50% jump in p99" check needs the baseline's p99 to
-            // compute the percent; signal it via the absolute jump
-            // instead. A 5-second p99 increase is alert-worthy regardless.
-            || self.p99_latency_ms_delta > 5000
+            || self.p99_latency_ms_delta > i128::from(latency_budget_ms)
     }
 }
 
@@ -266,36 +285,46 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     let aggregate = aggregate(&results);
+    let comparison = if let Some(path) = args.baseline.as_deref() {
+        let body = fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        let baseline: Aggregate = serde_json::from_str(&body)
+            .with_context(|| format!("parse baseline {}", path.display()))?;
+        Some(compare(&baseline, &aggregate))
+    } else {
+        None
+    };
+
     if args.json {
-        print_json_aggregate(&aggregate)?;
+        print_json_report(&Report {
+            aggregate: &aggregate,
+            results: &results,
+            comparison: comparison.as_ref(),
+        })?;
     } else {
         print_aggregate(&aggregate, verifier_enabled);
     }
-
-    if let Some(baseline_path) = args.baseline.as_deref() {
-        let baseline_body = fs::read_to_string(baseline_path)
-            .with_context(|| format!("read baseline {}", baseline_path.display()))?;
-        let baseline: Aggregate = serde_json::from_str(&baseline_body)
-            .with_context(|| format!("parse baseline {}", baseline_path.display()))?;
-        let comparison = compare(&baseline, &aggregate);
-        print_comparison(&comparison, baseline_path);
-        if args.fail_on_regression && comparison.is_regression() {
+    if let (Some(path), Some(delta)) = (args.baseline.as_deref(), comparison) {
+        if !args.json {
+            print_comparison(&delta, path, args.latency_budget_ms);
+        }
+        if args.fail_on_regression && delta.is_regression(args.latency_budget_ms) {
             anyhow::bail!(
                 "regression vs baseline {}: see comparison above",
-                baseline_path.display()
+                path.display()
             );
         }
     }
     Ok(())
 }
 
-/// Print the aggregate as one JSON line on stdout for `--json`.
+/// Print exactly one JSON line even during baseline comparisons.
 #[expect(
     clippy::print_stdout,
-    reason = "`bench run --json` exists to print the aggregate to stdout for piping and baselines"
+    reason = "The benchmark JSON report is CLI output"
 )]
-fn print_json_aggregate(aggregate: &Aggregate) -> Result<()> {
-    println!("{}", serde_json::to_string(aggregate)?);
+fn print_json_report(report: &Report<'_>) -> Result<()> {
+    println!("{}", serde_json::to_string(report)?);
     Ok(())
 }
 
@@ -327,6 +356,10 @@ fn compare(baseline: &Aggregate, current: &Aggregate) -> Comparison {
         recall_delta,
         mean_latency_ms_delta: latency_delta(baseline.mean_latency_ms, current.mean_latency_ms),
         p99_latency_ms_delta: latency_delta(baseline.p99_latency_ms, current.p99_latency_ms),
+        estimated_cost_usd_delta: current
+            .estimated_cost_usd
+            .zip(baseline.estimated_cost_usd)
+            .map(|(now, previous)| now - previous),
         total_findings_delta: count_delta(
             baseline.total_findings_after_verify,
             current.total_findings_after_verify,
@@ -380,7 +413,7 @@ fn count_delta(baseline: usize, current: usize) -> i64 {
     clippy::print_stdout,
     reason = "`bench run --baseline` reports the comparison table on stdout"
 )]
-fn print_comparison(comparison: &Comparison, baseline_path: &Path) {
+fn print_comparison(comparison: &Comparison, baseline_path: &Path, latency_budget_ms: u64) {
     println!();
     println!("Comparison vs baseline ({})", baseline_path.display());
     println!("{}", "-".repeat(68));
@@ -409,11 +442,13 @@ fn print_comparison(comparison: &Comparison, baseline_path: &Path) {
         "  total findings   {}",
         fmt_int_delta(comparison.total_findings_delta)
     );
-    if comparison.is_regression() {
+    match comparison.estimated_cost_usd_delta {
+        Some(delta) => println!("  estimated USD    {delta:+.6}"),
+        None => println!("  estimated USD    unavailable"),
+    }
+    if comparison.is_regression(latency_budget_ms) {
         println!();
-        println!(
-            "  \u{26a0} REGRESSION: precision/recall dropped > 5pp, or p99 latency jumped > 5s."
-        );
+        println!("  REGRESSION: a quality or success rate dropped > 5pp, or p99 latency rose by more than {latency_budget_ms}ms.");
     }
 }
 
@@ -464,6 +499,18 @@ fn expand_fixture_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// Append every `*.json` regular file under `dir` to `out`.
 fn collect_json_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut snapshots = Vec::new();
+    collect_directory(dir, out, &mut snapshots)
+}
+
+/// Read fixture declarations before descending into child directories, so even
+/// nested snapshots containing their own JSON files stay out of the corpus.
+fn collect_directory(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    snapshots: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut children = Vec::new();
     for dir_entry in fs::read_dir(dir).with_context(|| format!("readdir {}", dir.display()))? {
         let entry = dir_entry?;
         let path = entry.path();
@@ -471,12 +518,20 @@ fn collect_json_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .file_type()
             .with_context(|| format!("file_type {}", path.display()))?;
         if file_type.is_dir() {
-            collect_json_recursive(&path, out)?;
+            children.push(path);
         } else if is_regular_json_file(file_type, &path) {
+            if let Ok((_, Some(snapshot))) = load_fixture(&path) {
+                snapshots.push(snapshot);
+            }
             out.push(path);
         } else {
             // Skip symlinks and other types — fixture trees shouldn't
             // need them, and traversing symlinks risks infinite loops.
+        }
+    }
+    for child in children {
+        if !snapshots.contains(&child.canonicalize()?) {
+            collect_directory(&child, out, snapshots)?;
         }
     }
     Ok(())
@@ -586,13 +641,29 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: BenchVerifier) -> Fixt
     let mut result = FixtureResult {
         name: fixture.name,
         latency_ms: started.elapsed().as_millis(),
+        verify_mode_used: Some(match mode {
+            VerifyMode::Agentic => BenchVerifier::Agentic,
+            VerifyMode::Simple => BenchVerifier::Simple,
+        }),
         ..FixtureResult::default()
     };
     match review {
         Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
         Ok(draft) => {
             result.findings_initial = draft.pre_verify_count;
-            result.findings_after_verify = draft.output.findings.len();
+            result.findings_after_verify = draft.post_verify_count;
+            let prices = default_openai_price_table();
+            result.estimated_cost_usd = draft
+                .usage
+                .into_iter()
+                .map(|(_, base, model, input, output)| {
+                    // The provider defaults missing usage to zero for both counts.
+                    if input == 0 && output == 0 {
+                        return None;
+                    }
+                    prices.estimate_usage_usd(&base, &model, input, output, 0)
+                })
+                .sum();
             if !fixture.expected.is_empty() {
                 result.label_match = Some(score_against_labels(&draft.output, &fixture.expected));
             }
@@ -672,6 +743,7 @@ fn aggregate(results: &[FixtureResult]) -> Aggregate {
         mean_latency_ms: mean,
         median_latency_ms: median,
         p99_latency_ms: p99,
+        estimated_cost_usd: results.iter().map(|result| result.estimated_cost_usd).sum(),
         label_score,
     }
 }
@@ -833,6 +905,7 @@ mod tests {
             median_latency_ms: mean_ms,
             p99_latency_ms: p99_ms,
             label_score: label,
+            estimated_cost_usd: None,
         }
     }
 
@@ -879,7 +952,7 @@ mod tests {
         assert_eq!(comparison.mean_latency_ms_delta, 0);
         assert_eq!(comparison.p99_latency_ms_delta, 0);
         assert_eq!(comparison.total_findings_delta, 0);
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[expect(
@@ -896,7 +969,7 @@ mod tests {
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.9, 0.7)));
         let comparison = compare(&baseline, &current);
         assert!((comparison.precision_delta.unwrap() - 0.1).abs() < 1e-9);
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[test]
@@ -905,7 +978,7 @@ mod tests {
         // precision drops by 10pp.
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.7)));
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -915,7 +988,7 @@ mod tests {
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.76, 0.7)));
         let comparison = compare(&baseline, &current);
         assert!(
-            !comparison.is_regression(),
+            !comparison.is_regression(5000),
             "4pp drop should not be a regression"
         );
     }
@@ -925,7 +998,7 @@ mod tests {
         let baseline = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.9)));
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.8)));
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -943,7 +1016,7 @@ mod tests {
         let current = agg(10, 5, 1000, 5000, 10, None);
         let comparison = compare(&baseline, &current);
         assert!(
-            comparison.is_regression(),
+            comparison.is_regression(5000),
             "50pp success-rate drop must trigger regression"
         );
     }
@@ -955,7 +1028,7 @@ mod tests {
         let current = agg(100, 96, 1000, 5000, 10, None);
         let comparison = compare(&baseline, &current);
         assert!(
-            !comparison.is_regression(),
+            !comparison.is_regression(5000),
             "3pp drop should not be a regression"
         );
     }
@@ -965,7 +1038,7 @@ mod tests {
         let baseline = agg(5, 5, 1000, 2000, 10, None);
         let current = agg(5, 5, 1000, 8000, 10, None); // +6s
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -976,7 +1049,7 @@ mod tests {
         assert!(comparison.precision_delta.is_none());
         assert!(comparison.recall_delta.is_none());
         // Latency comparable; not a regression.
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[test]
@@ -1083,6 +1156,8 @@ mod tests {
     fn aggregate_counts_successes_and_failures() {
         let results = vec![
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "a".into(),
                 findings_initial: 3,
                 findings_after_verify: 2,
@@ -1091,6 +1166,8 @@ mod tests {
                 label_match: None,
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "b".into(),
                 findings_initial: 1,
                 findings_after_verify: 1,
@@ -1099,6 +1176,8 @@ mod tests {
                 label_match: None,
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "c".into(),
                 findings_initial: 0,
                 findings_after_verify: 0,
@@ -1228,6 +1307,8 @@ mod tests {
     fn label_score_aggregates_precision_and_recall() {
         let results = vec![
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "a".into(),
                 findings_initial: 3,
                 findings_after_verify: 3,
@@ -1241,6 +1322,8 @@ mod tests {
                 }),
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "b".into(),
                 findings_initial: 2,
                 findings_after_verify: 2,
@@ -1394,6 +1477,7 @@ mod tests {
             llm_omit_temperature: false,
             llm_cheap_model: None,
             verify_mode: BenchVerifier::Simple,
+            latency_budget_ms: 5000,
             json: true,
             baseline: None,
             fail_on_regression: false,
