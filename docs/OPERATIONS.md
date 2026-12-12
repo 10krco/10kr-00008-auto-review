@@ -167,41 +167,42 @@ waiting-for-CI/action-triggered lifecycle.
 
 ## 0.4 Project release automation credentials
 
-This section is for maintainers of `jwilger/auto_review`, not for normal gateway
-operators. Keep release credentials out of the gateway systemd environment and
-out of deployment env files.
+Maintainers of `10krco/auto_review` configure release credentials in GitHub
+Actions and 1Password, separately from gateway deployment credentials.
 
-Configure the release automation credential as `GH_RELEASE_AUTOMATION_TOKEN` in
-the dedicated 1Password `Github Secrets` vault. GitHub Actions loads it through
-`1password/load-secrets-action` and the repository-level
-`OP_SERVICE_ACCOUNT_TOKEN` bootstrap secret. Its blast radius should be limited
-to preparing release PR branches, opening release PRs, creating release tags,
-and creating GitHub Releases in `jwilger/auto_review`.
+1. Register a private GitHub App owned by `10krco` with webhooks disabled and
+   repository **Contents** and **Pull requests** permissions set to **Read and write**.
+   Install it on `auto_review` only and leave the repository rulesets in force.
+2. Set the repository Actions variable `RELEASE_GITHUB_APP_CLIENT_ID` to the
+   GitHub App's client ID. Generate an App private key and store the PEM in the
+   `10krco` organization Actions secret `RELEASE_GITHUB_APP_PRIVATE_KEY`. Set
+   the secret to **Selected repositories** and select only `auto_review`.
+3. After the workflow change lands, confirm that release prepare opens or
+   updates a metadata-only PR from current `main` with a verified App commit
+   and that normal PR CI starts. Confirm publication on the next
+   maintainer-approved release. After both checks pass, retire the previous
+   release PAT once you confirm it has no other consumers.
 
-Release prepare does not commit or push with git. The repository rulesets
-require verified signatures and forbid force-pushes on every branch, so the
-workflow creates the `chore: release vX.Y.Z` commit through the GraphQL
-`createCommitOnBranch` mutation, which GitHub signs as verified for the token's
-account. When `release/vX.Y.Z` already exists but is not a single release
-commit on top of the current `main`, the workflow deletes the branch and creates
-it again from `main`. Deleting the branch closes any open release PR, and the
-workflow then opens a new one. Re-running against an up-to-date branch leaves it
-and its PR alone.
+After generating changed metadata, release prepare mints a short-lived
+installation token scoped to the current repository with Contents and Pull
+requests write access. The repository rulesets require verified signatures
+and forbid force-pushes on every branch, so the workflow creates the
+`chore: release vX.Y.Z` commit through GraphQL `createCommitOnBranch`.
+GitHub signs the commit for the App. The workflow deletes and recreates stale
+`release/vX.Y.Z` branches from `main` and opens a new PR. A branch that already
+contains the expected release commit is reused.
 
 Use the dedicated SSH signing key stored as `RELEASE_SIGNING_KEY` in the
 `Github Secrets` 1Password vault only for release artifacts. Release publish
-uses it to sign `SHA256SUMS`, and repository variables `RELEASE_BOT_NAME` and
-`RELEASE_BOT_EMAIL` identify that signing identity.
+uses it to sign `SHA256SUMS` and uses the repository variable
+`RELEASE_BOT_EMAIL` as the signing identity.
 
-Release publishing uses the same `GH_RELEASE_AUTOMATION_TOKEN` only after
-artifacts exist. It creates GitHub Releases with Linux binary artifacts,
-checksums, signatures, SBOM/provenance metadata, and release notes for
-`jwilger/auto_review`.
-
-The PR publishing credential model keeps `GH_RELEASE_AUTOMATION_TOKEN` out of
-checkout/build steps and exposes it only after artifacts exist. CI verifies PR
-release artifacts, uploads release-binary links to release PR descriptions, and
-keeps token-bearing publish steps scoped to GitHub release operations.
+CI builds the release PR artifact without an installation token. After
+building and verifying the final artifacts, the publish job mints a separate
+installation token with Contents write access for the current repository.
+It uses the token to create the tag and GitHub Release with the Linux binary
+archive, checksums, signatures, SBOM, provenance, and release notes. GitHub's
+token action revokes each installation token at the end of its job.
 
 Final release publication verifies the reviewed Linux x86_64 binary archive,
 attaches the final binary assets, and includes verification commands in the
