@@ -174,10 +174,9 @@ Actions and 1Password, separately from gateway deployment credentials.
    repository **Contents** and **Pull requests** permissions set to **Read and write**.
    Install it on `auto_review` only and leave the repository rulesets in force.
 2. Set the repository Actions variable `RELEASE_GITHUB_APP_CLIENT_ID` to the
-   GitHub App's client ID. Generate an App private key and store the PEM as a
-   concealed field named `private-key` in the `RELEASE_GITHUB_APP` item in the
-   1Password `Github Secrets` vault. The workflows read it with the existing
-   repository secret `OP_SERVICE_ACCOUNT_TOKEN`.
+   GitHub App's client ID. Generate an App private key and store the PEM in the
+   `10krco` organization Actions secret `RELEASE_GITHUB_APP_PRIVATE_KEY`. Set
+   the secret to **Selected repositories** and select only `auto_review`.
 3. After the workflow change lands, confirm that release prepare opens or
    updates a metadata-only PR from current `main` with a verified App commit
    and that normal PR CI starts. Confirm publication on the next
