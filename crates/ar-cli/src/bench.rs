@@ -20,7 +20,7 @@ use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{LlmProvider as _, ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{fence_nonce, process_nonce_salt, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
-use ar_review::review_core::{benchmark_review, FindingInput};
+use ar_review::review_core::{benchmark_review, FindingInput, ReviewUsageEntry};
 use ar_review::{ReviewCoreArgs, VerifyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -388,11 +388,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         None
     };
 
-    let fixtures: Vec<_> = fixture_paths
-        .iter()
-        .map(|path| load_fixture(path))
-        .collect();
-    let judge = issue_judge(&fixtures, &args)?;
+    let judge = issue_judge(&fixture_paths, &args)?;
     let gate = if args.martian_gate {
         anyhow::ensure!(
             judge.is_some(),
@@ -412,10 +408,9 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
-    for (path, loaded) in fixture_paths.iter().zip(fixtures) {
+    for path in &fixture_paths {
         let result = run_one(
             path,
-            loaded,
             judge.as_ref().map(|provider| (provider, &mut evaluation)),
             &llm,
             verifier_enabled.then_some(args.verify_mode),
@@ -735,15 +730,13 @@ fn workspace_dir(path: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Resolve the judge before generating the first review.
-fn issue_judge(
-    fixtures: &[Result<(Fixture, Option<PathBuf>)>],
-    args: &BenchArgs,
-) -> Result<Option<OpenAiProvider>> {
-    fixtures
+/// Preflight one fixture at a time so large diffs can be released before review.
+fn issue_judge(paths: &[PathBuf], args: &BenchArgs) -> Result<Option<OpenAiProvider>> {
+    paths
         .iter()
-        .flatten()
-        .any(|entry| !entry.0.expected_issues.is_empty())
+        .any(|path| {
+            load_fixture(path).is_ok_and(|(fixture, _)| !fixture.expected_issues.is_empty())
+        })
         .then(|| judge::provider(args))
         .transpose()
 }
@@ -760,16 +753,30 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
     Ok((fixture, workspace))
 }
 
+/// Estimate the full fixture cost, including judge calls. Missing prices propagate.
+fn estimate_cost(usage: Vec<ReviewUsageEntry>) -> Option<f64> {
+    let prices = default_openai_price_table();
+    usage
+        .into_iter()
+        .map(|(_, base, model, input, output)| {
+            // The provider defaults each missing count to zero.
+            if input == 0 || output == 0 {
+                return None;
+            }
+            prices.estimate_usage_usd(&base, &model, input, output, 0)
+        })
+        .sum()
+}
+
 /// Keep normal fixture failures in the report. Recording mismatches abort comparisons.
 async fn run_one(
     path: &Path,
-    loaded: Result<(Fixture, Option<PathBuf>)>,
     judge: Option<(&OpenAiProvider, &mut judge::Evaluation)>,
     llm: &LlmRouter,
     requested: Option<BenchVerifier>,
     findings: &mut Findings<'_>,
 ) -> Result<FixtureResult> {
-    let (fixture, workspace) = match loaded {
+    let (fixture, workspace) = match load_fixture(path) {
         Ok(parsed) => parsed,
         Err(err) => {
             return Ok(FixtureResult {
@@ -779,6 +786,11 @@ async fn run_one(
             })
         }
     };
+    anyhow::ensure!(
+        judge.is_some() || fixture.expected_issues.is_empty(),
+        "issue labels appeared after judge preflight for {}",
+        path.display()
+    );
     let verifier_input = findings.input(&fixture)?;
     let mode = match (requested, workspace.as_deref()) {
         (Some(BenchVerifier::Agentic), Some(_)) => VerifyMode::Agentic,
@@ -846,18 +858,7 @@ async fn run_one(
             }
             result.findings_initial = draft.pre_verify_count;
             result.findings_after_verify = draft.post_verify_count;
-            let prices = default_openai_price_table();
-            result.estimated_cost_usd = draft
-                .usage
-                .into_iter()
-                .map(|(_, base, model, input, output)| {
-                    // The provider defaults each missing count to zero.
-                    if input == 0 || output == 0 {
-                        return None;
-                    }
-                    prices.estimate_usage_usd(&base, &model, input, output, 0)
-                })
-                .sum();
+            result.estimated_cost_usd = estimate_cost(draft.usage);
             if !fixture.expected.is_empty() || !fixture.also_valid.is_empty() {
                 result.label_match = Some(score_against_labels(
                     &draft.output,
@@ -1147,17 +1148,10 @@ mod tests {
             ModelTier::Reasoning,
             Arc::new(CannedProvider { model: "gpt-4o" }),
         );
-        let labels = run_one(
-            &path,
-            load_fixture(&path),
-            None,
-            &llm,
-            None,
-            &mut Findings::Generate,
-        )
-        .await?
-        .label_match
-        .context("labels")?;
+        let labels = run_one(&path, None, &llm, None, &mut Findings::Generate)
+            .await?
+            .label_match
+            .context("labels")?;
         assert_eq!((labels.matched, labels.missed, labels.spurious), (0, 1, 0));
         Ok(())
     }
@@ -1210,7 +1204,6 @@ mod tests {
             );
         let result = run_one(
             &path,
-            load_fixture(&path),
             None,
             &llm,
             Some(BenchVerifier::Agentic),

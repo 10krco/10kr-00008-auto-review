@@ -795,3 +795,101 @@ async fn martian_gate() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     Ok(())
 }
+
+/// Three of five goldens found by one post yields F1 of 0.75. Both sides round.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Compare the gate result with a rounded baseline from the CLI."
+)]
+async fn martian_nonzero_boundary() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    let issues: Vec<_> = ["first", "second", "third", "fourth", "fifth"]
+        .map(|comment| json!({"category":"bug","comment":comment,"severity":"high"}))
+        .into();
+    fs::write(root.path().join("fixture.json"),json!({"name":"rounding","pr_title":"Change","diff":"+one","changed_files":["caller.py"],"expected_issues":issues}).to_string())?;
+    let review = MockServer::start().await;
+    let generated = json!({"summary":"review","findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"shared"}]});
+    Mock::given(body_partial_json(json!({"model":"review"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices":[{"message":{"content":generated.to_string()}}]})),
+        )
+        .expect(2)
+        .mount(&review)
+        .await;
+    for (comment, matched) in [
+        ("first", true),
+        ("second", true),
+        ("third", true),
+        ("fourth", false),
+        ("fifth", false),
+    ] {
+        let verdict = json!({"reasoning":"checked","match":matched,"confidence":0.9});
+        Mock::given(body_partial_json(json!({"model":"judge"})))
+            .and(body_string_contains(comment))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"choices":[{"message":{"content":verdict.to_string()}}]}),
+                ),
+            )
+            .expect(2)
+            .mount(&review)
+            .await;
+    }
+    for gated in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+        command
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                "fixture.json",
+                "--json",
+                "--llm-base-url",
+                &review.uri(),
+                "--llm-model",
+                "review",
+                "--judge-model",
+                "judge",
+            ])
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL");
+        if gated {
+            command.args(["--martian-gate", "--baseline", "prior.json"]);
+        }
+        let output = spawn_blocking(move || command.output()).await??;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["issue_score"]["core"]["matched"], 3);
+        // Four of five distinct posts and goldens matched in the prior run.
+        report["issue_score"]["core"]["f1"] = json!(2.0 * 0.8 * 0.8 / (0.8 + 0.8));
+        fs::write(root.path().join("prior.json"), report.to_string())?;
+    }
+    Ok(())
+}
+
+/// The judge has a fixed temperature even when generation omits it.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assert the public help after spawning the CLI."
+)]
+fn martian_help() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+        .args(["bench", "run", "--help"])
+        .output()?;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("The judge always sends temperature zero"));
+    Ok(())
+}

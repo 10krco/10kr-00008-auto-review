@@ -916,9 +916,8 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_REASONING_MODEL", default_value = "qwen2.5-coder:32b")]
     pub llm_model: String,
 
-    /// Omit `temperature` from every chat request. Set to true for `OpenAI`
-    /// reasoning models (gpt-5.x, gpt-6.x, o-series), which reject a
-    /// non-default temperature; leave unset for Ollama and gpt-4.x.
+    /// Omit `temperature` when generating and verifying findings.
+    /// The judge always sends temperature zero. Choose a compatible judge model.
     #[arg(
         long,
         env = "LLM_OMIT_TEMPERATURE",

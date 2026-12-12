@@ -199,9 +199,11 @@ impl Score {
         reason = "Compare two unit-interval rates with a rounding tolerance."
     )]
     pub fn check(&self, prior: &Self) -> Result<()> {
+        // Both F1 scores round at division, multiplication, and JSON round-trip.
         let tolerance: f64 = 0.05;
+        let rounding: f64 = 8.0;
         ensure!(
-            prior.core.f1 - self.core.f1 <= tolerance + f64::EPSILON,
+            prior.core.f1 - self.core.f1 <= tolerance + rounding * f64::EPSILON,
             "Martian core F1 dropped from {:.4} to {:.4}",
             prior.core.f1,
             self.core.f1
