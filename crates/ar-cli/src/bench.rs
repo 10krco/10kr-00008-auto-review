@@ -883,9 +883,80 @@ fn print_aggregate(agg: &Aggregate, verifier_enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
+    use ar_llm::{CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider};
     use ar_prompts::FindingSide;
+    use async_trait::async_trait;
     use std::env;
     use std::io::Write as _;
+
+    /// The verifier can confirm the finding only after reading the helper.
+    struct CannedProvider {
+        model: &'static str,
+    }
+
+    #[async_trait]
+    impl LlmProvider for CannedProvider {
+        async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, LlmError> {
+            let content = if self.model == "gpt-4o" {
+                r#"{"summary":"review","findings":[{"path":"caller.py","line_start":4,"severity":"warning","message":"Missing profile can be None"}]}"#
+            } else if req
+                .messages
+                .iter()
+                .any(|message| message.content.contains("return None"))
+            {
+                r#"{"tool":"verdict","keep":true,"reason":"The helper can return None"}"#
+            } else if req.messages.len() == 1 {
+                r#"{"tool":"read_file","path":"profiles.py","start_line":1,"end_line":6}"#
+            } else {
+                r#"{"tool":"verdict","keep":false,"reason":"No evidence"}"#
+            };
+            Ok(CompleteResponse {
+                content: content.to_owned(),
+                input_tokens: 100,
+                output_tokens: 10,
+            })
+        }
+
+        fn completion_model_name(&self) -> String {
+            self.model.to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn bench_cross_file_null_return() {
+        const BASELINE: f64 = 0.000_671;
+        const CHEAP_CALL: f64 = 0.000_021;
+        const TOLERANCE: f64 = 1e-10;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/fixtures/cross-file-null-return/fixture.json");
+        let llm = LlmRouter::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::new(CannedProvider { model: "gpt-4o" }),
+            )
+            .with(
+                ModelTier::Cheap,
+                Arc::new(CannedProvider {
+                    model: "gpt-4o-mini",
+                }),
+            );
+        let result = run_one(&path, &llm, BenchVerifier::Agentic).await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(
+            result.label_match.as_ref().map(|labels| labels.matched),
+            Some(1)
+        );
+        let current = aggregate(&[result]);
+        let mut previous = agg(1, 1, 1, 1, 1, None);
+        previous.estimated_cost_usd = Some(BASELINE);
+        let delta = compare(&previous, &current).estimated_cost_usd_delta;
+        // The extra cheap call after read_file costs $0.000021.
+        assert!(
+            delta.is_some_and(|cost| (cost - CHEAP_CALL).abs() < TOLERANCE),
+            "{delta:?}"
+        );
+    }
 
     fn agg(
         fixtures: usize,
