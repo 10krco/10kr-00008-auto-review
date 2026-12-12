@@ -66,7 +66,7 @@ struct Aggregate {
     #[serde(default)]
     estimated_cost_usd: Option<f64>,
     /// Aggregate precision/recall over fixtures that carry
-    /// `expected` labels. `None` when no fixture is labelled.
+    /// `expected` or `also_valid` labels. `None` when no fixture is labelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     label_score: Option<LabelScore>,
 }
@@ -184,15 +184,15 @@ struct FixtureResult {
     /// Why the fixture failed, when it did.
     error: Option<String>,
     /// Per-fixture precision/recall stats. `None` when the fixture
-    /// has no `expected` array (regression-tracking only).
+    /// has neither expected nor neutral locations.
     #[serde(skip_serializing_if = "Option::is_none")]
     label_match: Option<LabelMatch>,
 }
 
 /// Confusion-matrix-style match against a fixture's labelled
-/// `expected` findings. `kept` and `missed` partition the expected
+/// `expected` findings. `matched` and `missed` partition the expected
 /// set; `spurious` is the count of model findings that weren't in
-/// the expected set.
+/// the expected or neutral sets.
 #[derive(Debug, Clone, Serialize)]
 struct LabelMatch {
     /// Size of the labelled expected set.
@@ -205,9 +205,7 @@ struct LabelMatch {
     spurious: usize,
 }
 
-/// Aggregate precision/recall across all labelled fixtures in a
-/// run. Computed only over fixtures whose `expected` array is
-/// non-empty; unlabelled fixtures don't contribute.
+/// Aggregate precision and recall across fixtures with expected or neutral locations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
@@ -785,7 +783,7 @@ async fn run_one(
                     prices.estimate_usage_usd(&base, &model, input, output, 0)
                 })
                 .sum();
-            if !fixture.expected.is_empty() {
+            if !fixture.expected.is_empty() || !fixture.also_valid.is_empty() {
                 result.label_match = Some(score_against_labels(
                     &draft.output,
                     &fixture.expected,

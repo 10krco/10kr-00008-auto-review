@@ -93,7 +93,7 @@ for sharing with your model provider, since tool results enter its prompt.
 
 ## Labelled fixtures
 
-Labelled fixtures carry an `expected` array describing findings a good reviewer
+Use an `expected` array describing findings a good reviewer
 should surface:
 
 ```json
@@ -105,6 +105,10 @@ should surface:
   }
 ]
 ```
+
+A fixture with only `also_valid` locations contributes no expected findings.
+Findings outside those locations still count as spurious. Leave both lists
+empty to exclude a fixture from precision and recall.
 
 Matching is by `(path, line)` because wording varies across models. The shipped
 labelled fixtures cover SQL injection, command injection, hardcoded secrets, path

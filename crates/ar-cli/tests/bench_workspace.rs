@@ -500,3 +500,59 @@ async fn bench_replay_requires_a_verdict_for_every_candidate(
     }
     Ok(())
 }
+
+/// Listing only neutral locations still makes other findings spurious.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Assert JSON keys and small fixture counts directly after fallible setup."
+)]
+async fn bench_scores_neutral_only_fixtures() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(root.path().join("fixture.json"),json!({
+        "name":"neutral","pr_title":"Change contract","diff":"+one\n+two","changed_files":["caller.py"],
+        "also_valid":[{"path":"caller.py","line":1}]
+    }).to_string())?;
+    let server = MockServer::start().await;
+    let generated = json!({"summary":"review","findings":[
+        {"path":"caller.py","line_start":1,"severity":"warning","message":"neutral"},
+        {"path":"caller.py","line_start":2,"severity":"warning","message":"spurious"}
+    ]});
+    Mock::given(body_partial_json(json!({"model":"gpt-4o"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":generated.to_string()}}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                "fixture.json",
+                "--json",
+                "--llm-base-url",
+                &url,
+                "--llm-model",
+                "gpt-4o",
+            ])
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL")
+            .output()
+    })
+    .await??;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["total_findings_after_verify"], 2);
+    assert_eq!(
+        report["results"][0]["label_match"],
+        json!({"expected":0,"matched":0,"missed":0,"spurious":1})
+    );
+    assert_eq!(report["label_score"]["spurious_total"], 1);
+    Ok(())
+}
