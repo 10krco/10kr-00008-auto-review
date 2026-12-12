@@ -81,7 +81,7 @@ Budget one temperature-zero call per golden issue per post-verification
 finding in the same PR, even with `--llm-omit-temperature`. Judge latency
 is excluded from review latency. Invalid judge verdicts abort the run.
 The [Martian prompt](https://github.com/withmartian/code-review-benchmark/blob/e616e849755441da38f18bf3adba2c9583b03803/offline/code_review_benchmark/step3_judge_comments.py#L28-L43)
-is reproduced under the [MIT license](../crates/ar-cli/src/martian-LICENSE).
+is reproduced under the [MIT license](../crates/ar-cli/src/bench_judge.rs).
 
 | Martian | auto_review | Included in |
 | --- | --- | --- |
