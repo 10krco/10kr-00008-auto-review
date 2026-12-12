@@ -3,8 +3,9 @@
 use crate::bench::Fixture;
 use anyhow::{ensure, Context as _, Result};
 use ar_review::ignored::diff_changed_paths;
+use core::fmt;
 use core::time::Duration;
-use reqwest::{redirect::Policy, Client, RequestBuilder};
+use reqwest::{redirect::Policy, Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::env;
@@ -80,6 +81,10 @@ struct Pull {
     title: String,
 }
 
+/// Identify quota exhaustion separately from errors local to a single PR.
+#[derive(Debug)]
+struct RateLimit;
+
 /// Identify the dataset and PR used to construct a fixture.
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
 pub struct Source {
@@ -134,6 +139,7 @@ impl<'config> Dataset<'config> {
             rows.extend(self.golden(&golden, file, digest).await?);
         }
         let mut failures: usize = 0;
+        let mut limited = false;
         for row in rows {
             let mut fixture = row.fixture()?;
             let path = dir.join(format!("{}.json", fixture.name));
@@ -141,14 +147,24 @@ impl<'config> Dataset<'config> {
                 let cached: Fixture = serde_json::from_slice(&fs::read(&path)?)
                     .with_context(|| format!("read {}", path.display()))?;
                 ensure!(
-                    cached.source == fixture.source
+                    cached.name == fixture.name
+                        && cached.pr_number == fixture.pr_number
+                        && cached.repo_full_name == fixture.repo_full_name
+                        && cached.diff.starts_with("diff --git ")
+                        && cached.source == fixture.source
                         && cached.expected_issues == fixture.expected_issues,
                     "Unexpected benchmark data in {}",
                     path.display()
                 );
                 continue;
             }
+            if limited {
+                eprintln!("Skipping {}: {RateLimit}", fixture.name);
+                failures = failures.saturating_add(1);
+                continue;
+            }
             if let Err(error) = self.populate(&mut fixture).await {
+                limited = error.is::<RateLimit>();
                 eprintln!("Skipping {}: {error:#}", fixture.name);
                 failures = failures.saturating_add(1);
                 continue;
@@ -179,24 +195,12 @@ impl<'config> Dataset<'config> {
             "{}/repos/{}/pulls/{}",
             self.api, fixture.repo_full_name, fixture.pr_number
         );
-        let pull: Pull = self
-            .request(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let response = self
-            .request(&url)
-            .header("Accept", "application/vnd.github.diff")
-            .send()
-            .await?
-            .error_for_status()?;
-        ensure!(
-            response.status().is_success(),
-            "unexpected diff status {}",
-            response.status()
-        );
+        let pull: Pull = send(self.request(&url)).await?.json().await?;
+        let response = send(
+            self.request(&url)
+                .header("Accept", "application/vnd.github.diff"),
+        )
+        .await?;
         let diff = response.text().await?;
         ensure!(diff.starts_with("diff --git "), "missing unified diff");
         fixture.pr_body = pull.body.unwrap_or_default();
@@ -241,6 +245,12 @@ impl Golden {
     }
 }
 
+impl fmt::Display for RateLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GitHub rate limit reached, rerun after the quota resets")
+    }
+}
+
 /// Default to the user's revision-specific cache.
 fn cache_dir() -> Result<PathBuf> {
     let root = env::var_os("XDG_CACHE_HOME")
@@ -275,6 +285,24 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     temp.write_all(bytes)?;
     temp.persist_noclobber(path)?;
     Ok(())
+}
+
+/// Keep the status and quota headers together until we know the scope of a failure.
+async fn send(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await?;
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (response.headers().contains_key("retry-after")
+                || response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0")))
+    {
+        return response.error_for_status().context(RateLimit);
+    }
+    ensure!(status.is_success(), "unexpected GitHub status {status}");
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -368,11 +396,74 @@ mod tests {
         server.verify().await;
         server.reset().await;
         assert_eq!(dataset.import(root.path(), &pins).await?, 0);
+        for (field, invalid) in [
+            ("diff", json!("")),
+            ("name", json!("other")),
+            ("pr_number", json!(u64::MIN)),
+            ("repo_full_name", json!("o/other")),
+        ] {
+            let mut altered = fixture.clone();
+            altered[field] = invalid;
+            fs::write(
+                root.path().join("o-r-2.json"),
+                serde_json::to_vec(&altered)?,
+            )?;
+            let error = dataset
+                .import(root.path(), &pins)
+                .await
+                .err()
+                .ok_or("accepted invalid fixture")?;
+            assert!(error.to_string().contains("o-r-2.json"), "{error}");
+        }
         assert!(server
             .received_requests()
             .await
             .ok_or("recording disabled")?
             .is_empty());
+        Ok(())
+    }
+
+    /// An explicit quota failure applies across PRs, unlike an isolated 503.
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert skipped count and request volume"
+    )]
+    async fn stops_at_quota() -> Result<(), Box<dyn Error>> {
+        for status in [429, 403] {
+            let root = tempdir()?;
+            let server = MockServer::start().await;
+            let labels = json!([
+                {"url":"https://github.com/o/r/pull/1","comments":[]},
+                {"url":"https://github.com/o/r/pull/2","comments":[]}
+            ])
+            .to_string();
+            let digest = hex::encode(Sha256::digest(labels.as_bytes()));
+            let base = server.uri();
+            let dataset = Dataset::new(&base, &base, None)?;
+            Mock::given(path(format!("/{COMMIT}/offline/golden_comments/test.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(labels))
+                .mount(&server)
+                .await;
+            let mut limit = ResponseTemplate::new(status);
+            if status == 403 {
+                limit = limit.insert_header("X-RateLimit-Remaining", "0");
+            }
+            Mock::given(path("/repos/o/r/pulls/1"))
+                .respond_with(limit)
+                .mount(&server)
+                .await;
+            let pins = [("test.json", digest.as_str())];
+            assert_eq!(dataset.import(root.path(), &pins).await?, 2);
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .ok_or("recording disabled")?
+                    .len(),
+                2
+            );
+        }
         Ok(())
     }
 
