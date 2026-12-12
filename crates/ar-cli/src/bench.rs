@@ -9,16 +9,14 @@
 //! tracking review-quality regressions over time, comparing local
 //! Ollama models to cloud providers on a fixed corpus.
 
-use crate::cli::BenchArgs;
+use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
+use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
-use ar_prompts::ReviewOutput;
-use ar_prompts::{
-    fence_nonce, process_nonce_salt, render_review_prompt, system_prompt, ReviewPromptInputs,
-};
+use ar_prompts::{fence_nonce, process_nonce_salt, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
-use ar_review::{generate_with_self_heal, verify_findings, HealConfig};
+use ar_review::{run_review_core, ReviewCoreArgs, VerifyMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +46,9 @@ struct Aggregate {
     median_latency_ms: u128,
     /// 99th-percentile latency of successful fixtures, in milliseconds.
     p99_latency_ms: u128,
+    /// Total across all fixtures when every call has a price.
+    #[serde(default)]
+    estimated_cost_usd: Option<f64>,
     /// Aggregate precision/recall over fixtures that carry
     /// `expected` labels. `None` when no fixture is labelled.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +79,8 @@ struct Comparison {
     mean_latency_ms_delta: i128,
     /// Change in p99 latency, in milliseconds.
     p99_latency_ms_delta: i128,
+    /// Change in estimated cost when both runs have complete pricing.
+    estimated_cost_usd_delta: Option<f64>,
     /// Change in the number of findings left after verification.
     total_findings_delta: i64,
 }
@@ -135,10 +138,13 @@ pub struct Fixture {
     /// `owner/repo` the PR belongs to.
     #[serde(default)]
     pub repo_full_name: String,
+    /// Directory containing a post-change snapshot relative to this fixture.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
 }
 
 /// Outcome of replaying one fixture.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "fields keep the order of the per-fixture report row: name, finding counts, latency, then error and label outcome"
@@ -152,6 +158,10 @@ struct FixtureResult {
     findings_after_verify: usize,
     /// Wall-clock time of the LLM calls, in milliseconds.
     latency_ms: u128,
+    /// Effective verifier after resolving snapshot availability.
+    verify_mode_used: Option<BenchVerifier>,
+    /// Sum across all priced calls, absent for incomplete estimates.
+    estimated_cost_usd: Option<f64>,
     /// Why the fixture failed, when it did.
     error: Option<String>,
     /// Per-fixture precision/recall stats. `None` when the fixture
@@ -203,12 +213,24 @@ struct LabelScore {
     recall: f64,
 }
 
+/// Keep aggregate keys at the top level so reports remain usable as baselines.
+#[derive(Serialize)]
+struct Report<'run> {
+    /// Summary used for baseline comparisons.
+    #[serde(flatten)]
+    aggregate: &'run Aggregate,
+    /// Changes from the requested baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<&'run Comparison>,
+    /// One entry per fixture, including errors.
+    results: &'run [FixtureResult],
+}
+
 impl Comparison {
     /// Regression heuristic: `precision/recall/success_rate` drop by
     /// more than 5 percentage points (delta < -0.05), or p99 latency
-    /// jumps by more than 5 seconds. Tunable, but these defaults
-    /// are the ones operators want out of the box.
-    fn is_regression(&self) -> bool {
+    /// increases beyond the configured budget.
+    fn is_regression(&self, latency_budget_ms: u64) -> bool {
         /// A drop of more than 5 percentage points.
         const MAX_DROP: f64 = -0.05;
         // Success-rate drop is the bluntest regression signal: a
@@ -220,10 +242,7 @@ impl Comparison {
         dropped(self.success_rate_delta)
             || dropped(self.precision_delta)
             || dropped(self.recall_delta)
-            // The "50% jump in p99" check needs the baseline's p99 to
-            // compute the percent; signal it via the absolute jump
-            // instead. A 5-second p99 increase is alert-worthy regardless.
-            || self.p99_latency_ms_delta > 5000
+            || self.p99_latency_ms_delta > i128::from(latency_budget_ms)
     }
 }
 
@@ -253,12 +272,22 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         );
     }
 
+    let baseline = if let Some(path) = args.baseline.as_deref() {
+        let body = fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        let baseline: Aggregate = serde_json::from_str(&body)
+            .with_context(|| format!("parse baseline {}", path.display()))?;
+        Some(baseline)
+    } else {
+        None
+    };
+
     let llm = build_router(&args)?;
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
     for path in &fixture_paths {
-        let result = run_one(path, &llm, verifier_enabled).await;
+        let result = run_one(path, &llm, verifier_enabled.then_some(args.verify_mode)).await;
         if !args.json {
             print_row(&result);
         }
@@ -266,36 +295,38 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     let aggregate = aggregate(&results);
+    let comparison = baseline.as_ref().map(|prior| compare(prior, &aggregate));
+
     if args.json {
-        print_json_aggregate(&aggregate)?;
+        print_json_report(&Report {
+            aggregate: &aggregate,
+            results: &results,
+            comparison: comparison.as_ref(),
+        })?;
     } else {
         print_aggregate(&aggregate, verifier_enabled);
     }
-
-    if let Some(baseline_path) = args.baseline.as_deref() {
-        let baseline_body = fs::read_to_string(baseline_path)
-            .with_context(|| format!("read baseline {}", baseline_path.display()))?;
-        let baseline: Aggregate = serde_json::from_str(&baseline_body)
-            .with_context(|| format!("parse baseline {}", baseline_path.display()))?;
-        let comparison = compare(&baseline, &aggregate);
-        print_comparison(&comparison, baseline_path);
-        if args.fail_on_regression && comparison.is_regression() {
+    if let (Some(path), Some(delta)) = (args.baseline.as_deref(), comparison) {
+        if !args.json {
+            print_comparison(&delta, path, args.latency_budget_ms);
+        }
+        if args.fail_on_regression && delta.is_regression(args.latency_budget_ms) {
             anyhow::bail!(
                 "regression vs baseline {}: see comparison above",
-                baseline_path.display()
+                path.display()
             );
         }
     }
     Ok(())
 }
 
-/// Print the aggregate as one JSON line on stdout for `--json`.
+/// Print exactly one JSON line even during baseline comparisons.
 #[expect(
     clippy::print_stdout,
-    reason = "`bench run --json` exists to print the aggregate to stdout for piping and baselines"
+    reason = "The benchmark JSON report is CLI output"
 )]
-fn print_json_aggregate(aggregate: &Aggregate) -> Result<()> {
-    println!("{}", serde_json::to_string(aggregate)?);
+fn print_json_report(report: &Report<'_>) -> Result<()> {
+    println!("{}", serde_json::to_string(report)?);
     Ok(())
 }
 
@@ -327,6 +358,10 @@ fn compare(baseline: &Aggregate, current: &Aggregate) -> Comparison {
         recall_delta,
         mean_latency_ms_delta: latency_delta(baseline.mean_latency_ms, current.mean_latency_ms),
         p99_latency_ms_delta: latency_delta(baseline.p99_latency_ms, current.p99_latency_ms),
+        estimated_cost_usd_delta: current
+            .estimated_cost_usd
+            .zip(baseline.estimated_cost_usd)
+            .map(|(now, previous)| now - previous),
         total_findings_delta: count_delta(
             baseline.total_findings_after_verify,
             current.total_findings_after_verify,
@@ -380,7 +415,7 @@ fn count_delta(baseline: usize, current: usize) -> i64 {
     clippy::print_stdout,
     reason = "`bench run --baseline` reports the comparison table on stdout"
 )]
-fn print_comparison(comparison: &Comparison, baseline_path: &Path) {
+fn print_comparison(comparison: &Comparison, baseline_path: &Path, latency_budget_ms: u64) {
     println!();
     println!("Comparison vs baseline ({})", baseline_path.display());
     println!("{}", "-".repeat(68));
@@ -409,11 +444,13 @@ fn print_comparison(comparison: &Comparison, baseline_path: &Path) {
         "  total findings   {}",
         fmt_int_delta(comparison.total_findings_delta)
     );
-    if comparison.is_regression() {
+    match comparison.estimated_cost_usd_delta {
+        Some(delta) => println!("  estimated USD    {delta:+.6}"),
+        None => println!("  estimated USD    unavailable"),
+    }
+    if comparison.is_regression(latency_budget_ms) {
         println!();
-        println!(
-            "  \u{26a0} REGRESSION: precision/recall dropped > 5pp, or p99 latency jumped > 5s."
-        );
+        println!("  REGRESSION: a quality or success rate dropped > 5pp, or p99 latency rose by more than {latency_budget_ms}ms.");
     }
 }
 
@@ -464,6 +501,18 @@ fn expand_fixture_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// Append every `*.json` regular file under `dir` to `out`.
 fn collect_json_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut snapshots = Vec::new();
+    collect_directory(dir, out, &mut snapshots)
+}
+
+/// Read fixture declarations before descending into child directories, so even
+/// nested snapshots containing their own JSON files stay out of the corpus.
+fn collect_directory(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    snapshots: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut children = Vec::new();
     for dir_entry in fs::read_dir(dir).with_context(|| format!("readdir {}", dir.display()))? {
         let entry = dir_entry?;
         let path = entry.path();
@@ -471,12 +520,20 @@ fn collect_json_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .file_type()
             .with_context(|| format!("file_type {}", path.display()))?;
         if file_type.is_dir() {
-            collect_json_recursive(&path, out)?;
+            children.push(path);
         } else if is_regular_json_file(file_type, &path) {
+            if let Ok((_, Some(snapshot))) = load_fixture(&path) {
+                snapshots.push(snapshot);
+            }
             out.push(path);
         } else {
             // Skip symlinks and other types — fixture trees shouldn't
             // need them, and traversing symlinks risks infinite loops.
+        }
+    }
+    for child in children {
+        if !snapshots.contains(&child.canonicalize()?) {
+            collect_directory(&child, out, snapshots)?;
         }
     }
     Ok(())
@@ -515,39 +572,61 @@ fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
     Ok(router)
 }
 
-/// Load, review and (optionally) verify one fixture, recording any
-/// failure in the result instead of aborting the run.
-async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> FixtureResult {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) => {
-            return FixtureResult {
-                name: path.display().to_string(),
-                findings_initial: 0,
-                findings_after_verify: 0,
-                latency_ms: 0,
-                error: Some(format!("read fixture: {err}")),
-                label_match: None,
-            };
-        }
-    };
-    let fixture: Fixture = match serde_json::from_str(&raw) {
+/// Resolve a fixture-relative snapshot without exposing files outside its directory.
+fn workspace_dir(path: &Path, relative: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(relative.is_relative(), "workspace must be relative");
+    let base = path
+        .canonicalize()?
+        .parent()
+        .context("missing fixture directory")?
+        .to_owned();
+    let dir = base
+        .join(relative)
+        .canonicalize()
+        .context("resolve workspace")?;
+    anyhow::ensure!(
+        dir.is_dir() && dir != base && dir.starts_with(&base),
+        "workspace must be a directory beneath the fixture directory"
+    );
+    Ok(dir)
+}
+
+/// Load the fixture and optional snapshot before starting the latency timer.
+fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
+    let raw = fs::read_to_string(path).context("read fixture")?;
+    let fixture: Fixture = serde_json::from_str(&raw).context("parse fixture")?;
+    let workspace = fixture
+        .workspace
+        .as_deref()
+        .map(|dir| workspace_dir(path, dir))
+        .transpose()?;
+    Ok((fixture, workspace))
+}
+
+/// Record a failed fixture without aborting the run.
+async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>) -> FixtureResult {
+    let (fixture, workspace) = match load_fixture(path) {
         Ok(parsed) => parsed,
         Err(err) => {
             return FixtureResult {
                 name: path.display().to_string(),
-                findings_initial: 0,
-                findings_after_verify: 0,
-                latency_ms: 0,
-                error: Some(format!("parse fixture: {err}")),
-                label_match: None,
-            };
+                error: Some(format!("{err:#}")),
+                ..FixtureResult::default()
+            }
         }
     };
-
+    let mode = match (requested, workspace.as_deref()) {
+        (Some(BenchVerifier::Agentic), Some(_)) => VerifyMode::Agentic,
+        _ => VerifyMode::Simple,
+    };
     let nonce = fence_nonce(&fixture.name, process_nonce_salt());
     let (safe_diff, _) = withhold_credential_hunks(&fixture.diff);
-    let prompt = render_review_prompt(&ReviewPromptInputs {
+    let started = Instant::now();
+    let review = run_review_core(ReviewCoreArgs {
+        llm,
+        min_severity: ReviewSeverity::Note,
+        verify_mode: mode,
+        workspace_path: workspace.as_deref(),
         repo_full_name: &fixture.repo_full_name,
         pr_number: fixture.pr_number,
         pr_title: &fixture.pr_title,
@@ -559,58 +638,40 @@ async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> Fixtur
         repo_context: &fixture.repo_context,
         prior_discussion: "",
         fence_nonce: &nonce,
-    });
-
-    let started = Instant::now();
-    let initial =
-        match generate_with_self_heal(llm, system_prompt(), &prompt, HealConfig::default()).await {
-            Ok(output) => output,
-            Err(err) => {
-                return FixtureResult {
-                    name: fixture.name,
-                    findings_initial: 0,
-                    findings_after_verify: 0,
-                    latency_ms: started.elapsed().as_millis(),
-                    error: Some(format!("review LLM call failed: {err}")),
-                    label_match: None,
-                };
-            }
-        };
-    let findings_initial = initial.findings.len();
-
-    let scored_output = if verifier_enabled {
-        match verify_findings(llm, initial, &safe_diff).await {
-            Ok(output) => output,
-            Err(err) => {
-                return FixtureResult {
-                    name: fixture.name,
-                    findings_initial,
-                    findings_after_verify: findings_initial,
-                    latency_ms: started.elapsed().as_millis(),
-                    error: Some(format!("verifier failed: {err}")),
-                    label_match: None,
-                };
+    })
+    .await;
+    let mut result = FixtureResult {
+        name: fixture.name,
+        latency_ms: started.elapsed().as_millis(),
+        verify_mode_used: requested.map(|_| match mode {
+            VerifyMode::Agentic => BenchVerifier::Agentic,
+            VerifyMode::Simple => BenchVerifier::Simple,
+        }),
+        ..FixtureResult::default()
+    };
+    match review {
+        Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
+        Ok(draft) => {
+            result.findings_initial = draft.pre_verify_count;
+            result.findings_after_verify = draft.post_verify_count;
+            let prices = default_openai_price_table();
+            result.estimated_cost_usd = draft
+                .usage
+                .into_iter()
+                .map(|(_, base, model, input, output)| {
+                    // The provider defaults each missing count to zero.
+                    if input == 0 || output == 0 {
+                        return None;
+                    }
+                    prices.estimate_usage_usd(&base, &model, input, output, 0)
+                })
+                .sum();
+            if !fixture.expected.is_empty() {
+                result.label_match = Some(score_against_labels(&draft.output, &fixture.expected));
             }
         }
-    } else {
-        initial
-    };
-    let after_verify = scored_output.findings.len();
-
-    let label_match = if fixture.expected.is_empty() {
-        None
-    } else {
-        Some(score_against_labels(&scored_output, &fixture.expected))
-    };
-
-    FixtureResult {
-        name: fixture.name,
-        findings_initial,
-        findings_after_verify: after_verify,
-        latency_ms: started.elapsed().as_millis(),
-        error: None,
-        label_match,
     }
+    result
 }
 
 /// Match the model's findings against the labelled `expected` set
@@ -684,6 +745,7 @@ fn aggregate(results: &[FixtureResult]) -> Aggregate {
         mean_latency_ms: mean,
         median_latency_ms: median,
         p99_latency_ms: p99,
+        estimated_cost_usd: results.iter().map(|result| result.estimated_cost_usd).sum(),
         label_score,
     }
 }
@@ -823,9 +885,80 @@ fn print_aggregate(agg: &Aggregate, verifier_enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
+    use ar_llm::{CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider};
     use ar_prompts::FindingSide;
+    use async_trait::async_trait;
     use std::env;
     use std::io::Write as _;
+
+    /// The verifier can confirm the finding only after reading the helper.
+    struct CannedProvider {
+        model: &'static str,
+    }
+
+    #[async_trait]
+    impl LlmProvider for CannedProvider {
+        async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, LlmError> {
+            let content = if self.model == "gpt-4o" {
+                r#"{"summary":"review","findings":[{"path":"caller.rs","line_start":4,"severity":"warning","message":"Missing profile can be None"}]}"#
+            } else if req
+                .messages
+                .iter()
+                .any(|message| message.content.contains("return None"))
+            {
+                r#"{"tool":"verdict","keep":true,"reason":"The helper can return None"}"#
+            } else if req.messages.len() == 1 {
+                r#"{"tool":"read_file","path":"profiles.rs","start_line":1,"end_line":6}"#
+            } else {
+                r#"{"tool":"verdict","keep":false,"reason":"No evidence"}"#
+            };
+            Ok(CompleteResponse {
+                content: content.to_owned(),
+                input_tokens: 100,
+                output_tokens: 10,
+            })
+        }
+
+        fn completion_model_name(&self) -> String {
+            self.model.to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn bench_cross_file_null_return() {
+        const BASELINE: f64 = 0.000_671;
+        const CHEAP_CALL: f64 = 0.000_021;
+        const TOLERANCE: f64 = 1e-10;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/fixtures/cross-file-null-return/fixture.json");
+        let llm = LlmRouter::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::new(CannedProvider { model: "gpt-4o" }),
+            )
+            .with(
+                ModelTier::Cheap,
+                Arc::new(CannedProvider {
+                    model: "gpt-4o-mini",
+                }),
+            );
+        let result = run_one(&path, &llm, Some(BenchVerifier::Agentic)).await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(
+            result.label_match.as_ref().map(|labels| labels.matched),
+            Some(1)
+        );
+        let current = aggregate(&[result]);
+        let mut previous = agg(1, 1, 1, 1, 1, None);
+        previous.estimated_cost_usd = Some(BASELINE);
+        let delta = compare(&previous, &current).estimated_cost_usd_delta;
+        // The extra cheap call after read_file costs $0.000021.
+        assert!(
+            delta.is_some_and(|cost| (cost - CHEAP_CALL).abs() < TOLERANCE),
+            "{delta:?}"
+        );
+    }
 
     fn agg(
         fixtures: usize,
@@ -845,6 +978,7 @@ mod tests {
             median_latency_ms: mean_ms,
             p99_latency_ms: p99_ms,
             label_score: label,
+            estimated_cost_usd: None,
         }
     }
 
@@ -891,7 +1025,7 @@ mod tests {
         assert_eq!(comparison.mean_latency_ms_delta, 0);
         assert_eq!(comparison.p99_latency_ms_delta, 0);
         assert_eq!(comparison.total_findings_delta, 0);
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[expect(
@@ -908,7 +1042,7 @@ mod tests {
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.9, 0.7)));
         let comparison = compare(&baseline, &current);
         assert!((comparison.precision_delta.unwrap() - 0.1).abs() < 1e-9);
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[test]
@@ -917,7 +1051,7 @@ mod tests {
         // precision drops by 10pp.
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.7)));
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -927,7 +1061,7 @@ mod tests {
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.76, 0.7)));
         let comparison = compare(&baseline, &current);
         assert!(
-            !comparison.is_regression(),
+            !comparison.is_regression(5000),
             "4pp drop should not be a regression"
         );
     }
@@ -937,7 +1071,7 @@ mod tests {
         let baseline = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.9)));
         let current = agg(5, 5, 1000, 5000, 10, Some(label(0.8, 0.8)));
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -955,7 +1089,7 @@ mod tests {
         let current = agg(10, 5, 1000, 5000, 10, None);
         let comparison = compare(&baseline, &current);
         assert!(
-            comparison.is_regression(),
+            comparison.is_regression(5000),
             "50pp success-rate drop must trigger regression"
         );
     }
@@ -967,7 +1101,7 @@ mod tests {
         let current = agg(100, 96, 1000, 5000, 10, None);
         let comparison = compare(&baseline, &current);
         assert!(
-            !comparison.is_regression(),
+            !comparison.is_regression(5000),
             "3pp drop should not be a regression"
         );
     }
@@ -977,7 +1111,7 @@ mod tests {
         let baseline = agg(5, 5, 1000, 2000, 10, None);
         let current = agg(5, 5, 1000, 8000, 10, None); // +6s
         let comparison = compare(&baseline, &current);
-        assert!(comparison.is_regression());
+        assert!(comparison.is_regression(5000));
     }
 
     #[test]
@@ -988,7 +1122,7 @@ mod tests {
         assert!(comparison.precision_delta.is_none());
         assert!(comparison.recall_delta.is_none());
         // Latency comparable; not a regression.
-        assert!(!comparison.is_regression());
+        assert!(!comparison.is_regression(5000));
     }
 
     #[test]
@@ -1095,6 +1229,8 @@ mod tests {
     fn aggregate_counts_successes_and_failures() {
         let results = vec![
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "a".into(),
                 findings_initial: 3,
                 findings_after_verify: 2,
@@ -1103,6 +1239,8 @@ mod tests {
                 label_match: None,
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "b".into(),
                 findings_initial: 1,
                 findings_after_verify: 1,
@@ -1111,6 +1249,8 @@ mod tests {
                 label_match: None,
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "c".into(),
                 findings_initial: 0,
                 findings_after_verify: 0,
@@ -1240,6 +1380,8 @@ mod tests {
     fn label_score_aggregates_precision_and_recall() {
         let results = vec![
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "a".into(),
                 findings_initial: 3,
                 findings_after_verify: 3,
@@ -1253,6 +1395,8 @@ mod tests {
                 }),
             },
             FixtureResult {
+                estimated_cost_usd: None,
+                verify_mode_used: None,
                 name: "b".into(),
                 findings_initial: 2,
                 findings_after_verify: 2,
@@ -1405,6 +1549,8 @@ mod tests {
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
             llm_cheap_model: None,
+            verify_mode: BenchVerifier::Simple,
+            latency_budget_ms: 5000,
             json: true,
             baseline: None,
             fail_on_regression: false,

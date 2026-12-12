@@ -30,7 +30,10 @@ async fn main() -> Result<()> {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
     );
-    if matches!(cli.command, Command::Learnings(_) | Command::Outcomes(_)) {
+    if matches!(
+        cli.command,
+        Command::Learnings(_) | Command::Outcomes(_) | Command::Bench(_)
+    ) {
         logging.with_writer(stderr).init();
     } else {
         logging.init();

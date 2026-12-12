@@ -1,0 +1,14 @@
+{
+  "name": "cross-file-null-return",
+  "pr_title": "Show the profile display name",
+  "changed_files": ["caller.rs"],
+  "diff": "diff --git a/caller.rs b/caller.rs\n--- a/caller.rs\n+++ b/caller.rs\n@@ -1,5 +1,5 @@\n mod profiles;\n \n pub fn display_name(user_id: u64) -> String {\n-    user_id.to_string()\n+    profiles::find_profile(user_id).unwrap().name.to_owned()\n }\n",
+  "workspace": "workspace",
+  "expected": [
+    {
+      "path": "caller.rs",
+      "line": 4,
+      "note": "find_profile can return None for an unknown user, so unwrap panics."
+    }
+  ]
+}

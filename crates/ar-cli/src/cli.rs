@@ -864,6 +864,17 @@ pub struct ValidateConfigArgs {
     pub strict: bool,
 }
 
+/// Verifier requested for benchmark fixtures.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchVerifier {
+    /// Let the verifier inspect the fixture's workspace.
+    Agentic,
+    /// Verify against the diff alone.
+    #[default]
+    Simple,
+}
+
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "clap lists subcommands and flags in --help in declaration order; sorting them alphabetically would reorder the CLI's help output"
@@ -879,7 +890,7 @@ pub struct ValidateConfigArgs {
 pub struct BenchArgs {
     /// One or more fixture file paths or directories. Each fixture is
     /// a JSON file with the shape documented in `docs/BENCHMARKS.md`.
-    /// When a directory is given, every `*.json` file in it is loaded.
+    /// When a directory is given, JSON files outside snapshots are loaded.
     #[arg(required = true)]
     pub fixtures: Vec<PathBuf>,
 
@@ -913,6 +924,14 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
 
+    /// Cheap-tier verifier. Agentic falls back to simple without a workspace.
+    #[arg(long, value_enum, default_value = "simple")]
+    pub verify_mode: BenchVerifier,
+
+    /// Allowed p99 increase over the baseline in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    pub latency_budget_ms: u64,
+
     /// Print the final aggregate as one line of JSON instead of the
     /// human-readable table. Lets you pipe runs into a regression
     /// tracker.
@@ -928,8 +947,8 @@ pub struct BenchArgs {
     pub baseline: Option<PathBuf>,
 
     /// When set with `--baseline`, exit non-zero on a regression:
-    /// precision or recall drops by > 5 percentage points, or p99
-    /// latency increases by > 50%. Useful in CI to gate prompt /
+    /// success rate, precision or recall drops by > 5 percentage points, or p99
+    /// latency increases by more than --latency-budget-ms. Useful in CI to gate prompt /
     /// model changes.
     #[arg(long, requires = "baseline")]
     pub fail_on_regression: bool,
