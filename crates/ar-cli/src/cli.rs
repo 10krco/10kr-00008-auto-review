@@ -924,6 +924,14 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
 
+    /// Save pre-verifier findings for every fixture to a new JSON file.
+    #[arg(long, conflicts_with = "replay_findings")]
+    pub record_findings: Option<PathBuf>,
+
+    /// Skip generation and verify a recording with the cheap model.
+    #[arg(long, requires = "llm_cheap_model")]
+    pub replay_findings: Option<PathBuf>,
+
     /// Cheap-tier verifier. Agentic falls back to simple without a workspace.
     #[arg(long, value_enum, default_value = "simple")]
     pub verify_mode: BenchVerifier,

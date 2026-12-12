@@ -1,0 +1,16 @@
+{
+  "name": "caller-contract",
+  "pr_title": "Expose retry delays in milliseconds",
+  "changed_files": [
+    "retry.py"
+  ],
+  "workspace": "workspace",
+  "diff": "diff --git a/retry.py b/retry.py\n--- a/retry.py\n+++ b/retry.py\n@@ -1,2 +1,2 @@\n def delay(attempt):\n-    return 2 ** attempt\n+    return 1000 * 2 ** attempt\n",
+  "expected": [
+    {
+      "path": "retry.py",
+      "line": 2,
+      "note": "worker.py passes delay directly to time.sleep, which takes seconds. Retries now wait 1000 times too long."
+    }
+  ]
+}

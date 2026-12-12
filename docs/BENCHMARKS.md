@@ -82,6 +82,7 @@ Optional fields:
 | `guidelines` | string | `""` | Repo guidance as if loaded from `.auto_review.yaml`. |
 | `repo_context` | string | `""` | Pre-rendered RAG context. |
 | `expected` | ExpectedFinding[] | `[]` | Ground-truth findings, each `{path, line, note?}`. |
+| `also_valid` | ExpectedFinding[] | `[]` | Other valid locations, each `{path, line}`. They add neither matches nor false positives and create no recall obligation. Expected matches take priority. |
 | `workspace` | string | omitted | Path relative to the fixture file, naming a directory beneath its parent. |
 
 The [cross-file example](../bench/fixtures/cross-file-null-return/fixture.json)
@@ -92,7 +93,7 @@ for sharing with your model provider, since tool results enter its prompt.
 
 ## Labelled fixtures
 
-Labelled fixtures carry an `expected` array describing findings a good reviewer
+Use an `expected` array describing findings a good reviewer
 should surface:
 
 ```json
@@ -105,7 +106,62 @@ should surface:
 ]
 ```
 
+A fixture with only `also_valid` locations contributes no expected findings.
+Findings outside those locations still count as spurious. Leave both lists
+empty to exclude a fixture from precision and recall.
+
 Matching is by `(path, line)` because wording varies across models. The shipped
 labelled fixtures cover SQL injection, command injection, hardcoded secrets, path
 traversal, and XSS. Grow the corpus by adding more `labelled-<class>.json`
 fixtures with sensitive content removed.
+
+## Comparing verifiers with fixed findings
+
+Run the full corpus from a source checkout. The Nix build source omits
+non-Rust language files from the Python, Go and TypeScript snapshots.
+The five additional cases cover a delay unit change, a case-insensitive
+directory, a required trait method, a renamed worker setting and reversed
+ledger locks. Each needs evidence from an unchanged file.
+
+Set `LLM_BASE_URL`, `LLM_REASONING_MODEL` and `LLM_CHEAP_MODEL` for the
+chosen provider. Record once per trial, then replay that trial twice.
+
+```sh
+for trial in 1 2 3; do
+  archive="findings-$trial.json"
+  auto-review bench run bench/fixtures --json --record-findings "$archive" \
+    > "generation-$trial.json" || exit 1
+  for mode in simple agentic; do
+    auto-review bench run bench/fixtures --json --replay-findings "$archive" \
+      --verify-mode "$mode" > "$mode-$trial.json" || exit 1
+  done
+done
+```
+
+Recording runs the normal pipeline and saves the ordered findings after
+the first severity floor, before any verifier drops. Use a fresh output
+path outside the fixture tree. The JSON object maps unique fixture names
+to `diff_sha256` and `findings`. Treat it like review data and replay only
+trusted recordings. Replay requires a cheap model, checks the name and
+diff digest, skips generation and charges only verifier calls. Keep the
+workspace, labels and provider settings fixed across each pair. A missing
+workspace still selects simple verification. Replay stops if any candidate
+lacks a verdict, even after a successful tool call. Retry that trial with the
+same recording once the verifier is available.
+
+## Decision protocol
+
+Use at least 12 fixtures including at least five cross-file cases. Run each
+configuration three times and publish all three runs and aggregate results.
+Check for fixture failures, unintended fallbacks and unknown costs before
+drawing conclusions. Pool labelled counts across runs for precision and
+recall. Compare kept matches and spurious findings on paired fixtures to
+measure differences in drops. Calculate percentiles from individual results.
+The [decision rules](research/auto-review-feature-designs-2026.md) are
+separate from the CLI baseline regression check.
+
+| Rule | Required result |
+|---|---|
+| G1, agentic verifier | On paired replays drop at least two more false positives and no additional true positives. Added cost at most $0.10 per review and p99 latency at most 30 seconds. |
+| G2, agentic generation | Run fresh generation for each configuration. Recall improves by at least 0.05 with at least two additional cross-file true positives. Precision falls by at most 0.05, mean cost is at most $0.50 per review and p99 latency is at most 60 seconds. |
+| G3, fan-out posting | Compare full runs. Recall improves by at least 0.05, post-verifier precision falls by at most 0.03 and p95 cost stays within the deep-effort cap. |

@@ -27,6 +27,17 @@ pub type ReviewUsageEntry = (ModelTier, String, String, u32, u32);
 /// Shared sink the usage collector closure appends to.
 type UsageLog = Arc<Mutex<Vec<ReviewUsageEntry>>>;
 
+/// How the benchmark obtains the verifier's input.
+#[non_exhaustive]
+pub enum FindingInput<'record> {
+    /// Run the normal review pipeline.
+    Generate,
+    /// Copy findings immediately before verification.
+    Record(&'record mut Vec<ReviewFinding>),
+    /// Supply previously captured findings without generating a review.
+    Replay(Vec<ReviewFinding>),
+}
+
 /// All inputs to [`run_review_core`]. The diff is already filtered for credential and
 /// ignored paths and capped and the prior discussion is already rendered; the core does
 /// no host I/O.
@@ -83,6 +94,8 @@ pub struct ReviewDraft {
     pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
     pub usage: Vec<ReviewUsageEntry>,
+    /// Whether all candidates received a verdict, including non-blockers.
+    pub verification_complete: bool,
     /// `pre_verify_count - post_verify_count`, saturating.
     pub verifier_dropped: usize,
 }
@@ -113,6 +126,28 @@ pub async fn run_review_core_with_increment(
     args: ReviewCoreArgs<'_>,
     increment: Option<&str>,
 ) -> Result<ReviewDraft, ReviewError> {
+    run_stages(args, increment, FindingInput::Generate).await
+}
+
+/// Run a benchmark with optional capture or replay at the verifier boundary.
+///
+/// # Errors
+///
+/// Generation errors propagate as in [`run_review_core`].
+#[inline]
+pub async fn benchmark_review(
+    args: ReviewCoreArgs<'_>,
+    input: FindingInput<'_>,
+) -> Result<ReviewDraft, ReviewError> {
+    run_stages(args, None, input).await
+}
+
+/// Share usage accounting, verification and final filtering across review modes.
+async fn run_stages(
+    args: ReviewCoreArgs<'_>,
+    increment: Option<&str>,
+    input: FindingInput<'_>,
+) -> Result<ReviewDraft, ReviewError> {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let llm = {
         let usage_capture = Arc::clone(&usage);
@@ -132,28 +167,21 @@ pub async fn run_review_core_with_increment(
     };
     let diff = args.diff;
 
-    let prompt = render_review_prompt_with_increment(
-        &ReviewPromptInputs {
-            repo_full_name: args.repo_full_name,
-            pr_number: args.pr_number,
-            pr_title: args.pr_title,
-            pr_body: args.pr_body,
-            diff,
-            changed_files: args.changed_files,
-            guidelines: args.guidelines,
-            repo_context: args.repo_context,
-            previous_review_sha: args.previous_review_sha,
-            prior_discussion: args.prior_discussion,
-            fence_nonce: args.fence_nonce,
-        },
-        increment,
-    );
-
-    // Track the post-floor / pre-verifier count so we can report how many
-    // findings the verifier dropped.
-    let mut output =
-        generate_with_self_heal(&llm, system_prompt(), &prompt, HealConfig::default()).await?;
-    apply_severity_floor(&mut output, args.min_severity);
+    let mut output = if let FindingInput::Replay(findings) = input {
+        ReviewOutput {
+            summary: String::new(),
+            walkthrough: String::new(),
+            mermaid: String::new(),
+            findings,
+        }
+    } else {
+        let mut generated = generate_review(&args, &llm, increment).await?;
+        apply_severity_floor(&mut generated, args.min_severity);
+        if let FindingInput::Record(recorded) = input {
+            recorded.clone_from(&generated.findings);
+        }
+        generated
+    };
     let pre_verify_count = output.findings.len();
     let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {
@@ -182,11 +210,38 @@ pub async fn run_review_core_with_increment(
     Ok(ReviewDraft {
         output,
         uncertain: verification.uncertain,
+        verification_complete: verification.complete,
         pre_verify_count,
         post_verify_count,
         verifier_dropped: pre_verify_count.saturating_sub(post_verify_count),
         usage: usage_entries,
     })
+}
+
+/// Render and heal a fresh review before verification.
+async fn generate_review(
+    args: &ReviewCoreArgs<'_>,
+    llm: &LlmRouter,
+    increment: Option<&str>,
+) -> Result<ReviewOutput, ReviewError> {
+    let prompt = render_review_prompt_with_increment(
+        &ReviewPromptInputs {
+            repo_full_name: args.repo_full_name,
+            pr_number: args.pr_number,
+            pr_title: args.pr_title,
+            pr_body: args.pr_body,
+            diff: args.diff,
+            changed_files: args.changed_files,
+            guidelines: args.guidelines,
+            repo_context: args.repo_context,
+            previous_review_sha: args.previous_review_sha,
+            prior_discussion: args.prior_discussion,
+            fence_nonce: args.fence_nonce,
+        },
+        increment,
+    );
+
+    generate_with_self_heal(llm, system_prompt(), &prompt, HealConfig::default()).await
 }
 
 #[cfg(test)]

@@ -313,3 +313,246 @@ async fn bench_checks_baseline_before_replay() -> Result<(), Box<dyn Error + Sen
         .is_some_and(|calls| calls.is_empty()));
     Ok(())
 }
+
+/// Capture the finding the first verifier drops, then verify it again without generation.
+#[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::default_numeric_fallback,
+    clippy::panic_in_result_fn,
+    reason = "Assert JSON keys directly with small fixture numbers after fallible setup."
+)]
+async fn bench_records_before_verification_and_replays_only_cheap_calls(
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(root.path().join("fixture.json"),json!({
+        "name":"caller","pr_title":"Change contract","diff":"+after","changed_files":["caller.py"],
+        "expected":[{"path":"caller.py","line":1}]
+    }).to_string())?;
+    let server = MockServer::start().await;
+    let generated = json!({"summary":"review","findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]});
+    for (model, reply, calls) in [
+        ("gpt-4o", generated, 1),
+        (
+            "gpt-4o-mini",
+            json!({"verdicts":[{"finding_index":0,"keep":false}]}),
+            2,
+        ),
+    ] {
+        Mock::given(body_partial_json(json!({"model":model})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"content":reply.to_string()}}],
+                "usage":{"prompt_tokens":100,"completion_tokens":10}
+            })))
+            .expect(calls)
+            .mount(&server)
+            .await;
+    }
+    for flag in ["--record-findings", "--replay-findings"] {
+        let dir = root.path().to_owned();
+        let url = server.uri();
+        let output = spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_auto-review"))
+                .current_dir(dir)
+                .args([
+                    "bench",
+                    "run",
+                    "fixture.json",
+                    "--json",
+                    "--llm-base-url",
+                    &url,
+                    "--llm-model",
+                    "gpt-4o",
+                    "--llm-cheap-model",
+                    "gpt-4o-mini",
+                    flag,
+                    "out.json",
+                ])
+                .env_remove("LLM_API_KEY")
+                .output()
+        })
+        .await??;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["total_findings_initial"], 1);
+        assert_eq!(report["total_findings_after_verify"], 0);
+        if flag == "--replay-findings" {
+            assert!(
+                (report["estimated_cost_usd"]
+                    .as_f64()
+                    .ok_or("missing cost")?
+                    - 0.000_021)
+                    .abs()
+                    < 1e-10
+            );
+        }
+    }
+    let requests = server.received_requests().await.ok_or("missing requests")?;
+    assert_eq!(
+        requests[1].body_json::<Value>()?,
+        requests[2].body_json::<Value>()?
+    );
+    for (model, message) in [
+        ("unavailable", "incomplete verifier verdicts"),
+        (" ", "LLM_CHEAP_MODEL"),
+    ] {
+        let dir = root.path().to_owned();
+        let url = server.uri();
+        let output = spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_auto-review"))
+                .current_dir(dir)
+                .args([
+                    "bench",
+                    "run",
+                    "fixture.json",
+                    "--json",
+                    "--llm-base-url",
+                    &url,
+                    "--replay-findings",
+                    "out.json",
+                ])
+                .env("LLM_CHEAP_MODEL", model)
+                .env_remove("LLM_API_KEY")
+                .output()
+        })
+        .await??;
+        assert!(!output.status.success(), "{model} unexpectedly succeeded");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+    Ok(())
+}
+
+/// Billable turns do not establish that a verifier reached a verdict.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::panic_in_result_fn,
+    reason = "Use small integers in mock responses and propagate setup errors."
+)]
+async fn bench_replay_requires_a_verdict_for_every_candidate(
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::create_dir_all(root.path().join("snapshot"))?;
+    fs::write(root.path().join("snapshot/caller.py"), "after")?;
+    fs::write(root.path().join("fixture.json"),json!({
+        "name":"caller","pr_title":"Change contract","diff":"+after","changed_files":["caller.py"],"workspace":"snapshot"
+    }).to_string())?;
+    fs::write(root.path().join("record.json"),json!({"caller":{
+        "diff_sha256":"a195d2a1323e444deabe568f4de41e35bc34f9f5842e813fcb5e573fcfe3162b",
+        "findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]
+    }}).to_string())?;
+    for (mode, content, expected_calls) in [
+        ("agentic", r#"{"tool":"read_file","path":"caller.py"}"#, 2),
+        ("simple", "invalid", 1),
+        ("simple", r#"{"verdicts":[]}"#, 1),
+    ] {
+        let server = MockServer::start().await;
+        // The second agentic request receives wiremock's default 404.
+        Mock::given(body_partial_json(json!({"model":"gpt-4o-mini"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"content":content}}],
+                "usage":{"prompt_tokens":100,"completion_tokens":10}
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = root.path().to_owned();
+        let url = server.uri();
+        let output = spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_auto-review"))
+                .current_dir(dir)
+                .args([
+                    "bench",
+                    "run",
+                    "fixture.json",
+                    "--json",
+                    "--llm-base-url",
+                    &url,
+                    "--llm-cheap-model",
+                    "gpt-4o-mini",
+                    "--verify-mode",
+                    mode,
+                    "--replay-findings",
+                    "record.json",
+                ])
+                .env_remove("LLM_API_KEY")
+                .output()
+        })
+        .await??;
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .ok_or("missing calls")?
+                .len(),
+            expected_calls
+        );
+        assert!(
+            !output.status.success(),
+            "{mode} scored an incomplete replay"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete verifier verdicts"));
+    }
+    Ok(())
+}
+
+/// Listing only neutral locations still makes other findings spurious.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Assert JSON keys and small fixture counts directly after fallible setup."
+)]
+async fn bench_scores_neutral_only_fixtures() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(root.path().join("fixture.json"),json!({
+        "name":"neutral","pr_title":"Change contract","diff":"+one\n+two","changed_files":["caller.py"],
+        "also_valid":[{"path":"caller.py","line":1}]
+    }).to_string())?;
+    let server = MockServer::start().await;
+    let generated = json!({"summary":"review","findings":[
+        {"path":"caller.py","line_start":1,"severity":"warning","message":"neutral"},
+        {"path":"caller.py","line_start":2,"severity":"warning","message":"spurious"}
+    ]});
+    Mock::given(body_partial_json(json!({"model":"gpt-4o"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":generated.to_string()}}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                "fixture.json",
+                "--json",
+                "--llm-base-url",
+                &url,
+                "--llm-model",
+                "gpt-4o",
+            ])
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL")
+            .output()
+    })
+    .await??;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["total_findings_after_verify"], 2);
+    assert_eq!(
+        report["results"][0]["label_match"],
+        json!({"expected":0,"matched":0,"missed":0,"spurious":1})
+    );
+    assert_eq!(report["label_score"]["spurious_total"], 1);
+    Ok(())
+}
