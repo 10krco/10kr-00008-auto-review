@@ -27,6 +27,7 @@ reqwest.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
+tempfile = "3"
 ar-agentcore = { path = "../ar-agentcore" }
 ar-chat = { path = "../ar-chat" }
 ar-forge = { path = "../ar-forge" }
@@ -41,7 +42,6 @@ ar-review = { path = "../ar-review" }
 
 [dev-dependencies]
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-unbundled"] }
-tempfile = "3"
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
