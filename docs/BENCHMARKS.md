@@ -34,7 +34,7 @@ skip verification when no cheap model is configured.
 result records the selected `verify_mode_used` after fallback, or `null`
 when the cheap model is disabled or the fixture fails to load. Per-fixture
 and aggregate `estimated_cost_usd` sum token costs from the built-in price
-table, including verifier calls. A failed fixture, missing usage or
+table, including verifier and judge calls. A failed fixture, missing usage or
 unpriced model makes that fixture's cost and the run total `null`.
 
 ## Import the Martian offline benchmark
@@ -44,10 +44,11 @@ Use a dedicated cache directory for the 50 PRs and 173 golden comments.
 ```sh
 auto-review bench import-martian --cache-dir "$HOME/.cache/martian" --github-token-env GITHUB_TOKEN
 auto-review bench run "$HOME/.cache/martian" \
-  --llm-base-url http://localhost:11434 --llm-model qwen2.5-coder:32b
+  --llm-base-url http://localhost:11434 --llm-model qwen2.5-coder:32b \
+  --judge-model qwen2.5-coder:7b --json > baseline.json
 ```
 
-Both flags are optional. The default directory is
+Both import flags are optional. The default directory is
 `${XDG_CACHE_HOME:-$HOME/.cache}/auto_review/bench/martian/e616e849755441da38f18bf3adba2c9583b03803/`.
 A full import needs two GitHub API requests per PR. Set `GITHUB_TOKEN`
 (or the variable named by `--github-token-env`) for higher rate limits.
@@ -67,6 +68,49 @@ licenses, including FSL, AGPL and GPL, so this repository does not vendor
 them. Treat imported diffs and PR text as **untrusted prompt data (T3)**.
 Running the benchmark sends that content to the configured model provider.
 Importing alone never calls a model.
+
+## Score semantic issues
+
+Fixtures with nonempty `expected_issues` require a judge before any review runs.
+The judge defaults to the Cheap model at the review URL. Set `--judge-model`
+to choose a judge independently of verification. Set `--judge-base-url` to
+send golden comments and posted finding messages to a different API root.
+Only the exact review URL receives `LLM_API_KEY`. Use a trusted endpoint.
+
+Budget one temperature-zero call per golden issue per post-verification
+finding in the same PR, even with `--llm-omit-temperature`. Judge latency
+is excluded from review latency. Invalid judge verdicts abort the run.
+The [Martian prompt](https://github.com/withmartian/code-review-benchmark/blob/e616e849755441da38f18bf3adba2c9583b03803/offline/code_review_benchmark/step3_judge_comments.py#L28-L43)
+is reproduced under the [MIT license](../crates/ar-cli/src/martian-LICENSE).
+
+| Martian | auto_review | Included in |
+| --- | --- | --- |
+| bug | correctness | Strict, Core, All |
+| security | security | Strict, Core, All |
+| concurrency | reliability | Strict, Core, All |
+| data | correctness | Strict, Core, All |
+| api | compatibility | Strict, Core, All |
+| perf | performance | Core, All |
+| test_gap | tests | Core, All |
+| doc_defect | documentation | Core, All |
+| style | style | All |
+| speculative | none | All |
+
+In `--json`, `issue_score` reports `judge_model`, `findings_per_pr` over
+issue-labelled fixtures and the `strict`, `core` and `all` profiles.
+Each golden keeps its highest-confidence positive match. A finding can
+win several issues. Winners outside a profile are neutral. Findings that
+win no issue count as false positives. Failed reviews contribute misses.
+Fixtures that fail to load are omitted. Check fixture errors before comparing runs.
+Each profile pools matched, missed and false-positive counts before computing
+precision (the addressed proxy), recall, F1 and F2. Empty ratios are zero.
+Read precision alongside volume. Diff-only scores are a lower bound and
+cannot be compared to leaderboard tools reviewing full repositories.
+
+Reuse the same fixtures and judge with `--baseline baseline.json --martian-gate`
+to fail on a Core F1 drop of **more than five percentage points**. The gate
+requires semantic scores on both sides. Older baselines remain usable with
+`--fail-on-regression`, which still uses the local metrics below.
 
 ## Baseline comparison
 

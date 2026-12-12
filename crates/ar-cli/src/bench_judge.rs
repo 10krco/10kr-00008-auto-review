@@ -1,0 +1,302 @@
+//! Semantic scoring for Martian fixtures, independent of location matching.
+
+use crate::{bench::ratio, bench_martian::Issue, cli::BenchArgs};
+use alloc::collections::BTreeSet;
+use anyhow::{ensure, Context as _, Result};
+use ar_llm::{CompleteRequest, LlmProvider, Message, ModelTier, OpenAiProvider, ResponseFormat};
+use ar_prompts::ReviewFinding;
+use ar_review::review_core::ReviewUsageEntry;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+/// Raw counts across PRs, before computing micro averages.
+#[derive(Default)]
+struct Counts {
+    /// Golden issues found.
+    matched: usize,
+    /// Golden issues not found.
+    missed: usize,
+}
+
+/// Golden categories are nested. Every profile ignores winners outside it.
+#[derive(Default)]
+pub struct Evaluation {
+    /// All categories.
+    all: Counts,
+    /// Strict plus performance, tests and documentation.
+    core: Counts,
+    /// Posted findings without a winning match in any category.
+    false_positive: usize,
+    /// Posted findings including neutral ones.
+    findings: usize,
+    /// Number of issue-labelled PRs.
+    prs: usize,
+    /// Defects affecting behavior.
+    strict: Counts,
+}
+
+/// Micro-averaged profile metrics.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Profile {
+    /// Harmonic mean.
+    f1: f64,
+    /// Recall weighted four times as strongly as precision.
+    f2: f64,
+    /// Unmatched posts.
+    false_positive: usize,
+    /// Golden issues found.
+    matched: usize,
+    /// Golden issues missed.
+    missed: usize,
+    /// Addressed proxy.
+    precision: f64,
+    /// Fraction of golden issues found.
+    recall: f64,
+}
+
+/// Semantic benchmark summary.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Score {
+    /// All golden categories.
+    all: Profile,
+    /// Default comparison profile.
+    core: Profile,
+    /// Volume alongside the addressed proxy.
+    findings_per_pr: f64,
+    /// Model that produced the verdicts.
+    judge_model: String,
+    /// Behavior defects only.
+    strict: Profile,
+}
+
+/// A malformed answer must not silently lower the score.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verdict {
+    /// Used to select a winner per golden.
+    confidence: f64,
+    /// Same underlying issue.
+    r#match: bool,
+    /// Required by Martian, never echoed into the report.
+    reasoning: String,
+}
+
+impl Counts {
+    /// Record one golden issue.
+    fn add(&mut self, found: bool) {
+        if found {
+            self.matched = self.matched.saturating_add(1);
+        } else {
+            self.missed = self.missed.saturating_add(1);
+        }
+    }
+
+    /// Compute F-beta directly from counts, including empty denominators.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "In-memory fixtures and findings occupy many more than five bytes each."
+    )]
+    fn profile(self, false_positive: usize) -> Profile {
+        let Self { matched, missed } = self;
+        Profile {
+            matched,
+            missed,
+            false_positive,
+            precision: ratio(matched, matched + false_positive),
+            recall: ratio(matched, matched + missed),
+            f1: ratio(2 * matched, 2 * matched + missed + false_positive),
+            f2: ratio(5 * matched, 5 * matched + 4 * missed + false_positive),
+        }
+    }
+}
+
+impl Evaluation {
+    /// Keep each golden's best match, counting a shared winner only once for FP removal.
+    pub async fn add(
+        &mut self,
+        provider: &dyn LlmProvider,
+        issues: &[Issue],
+        findings: &[ReviewFinding],
+        usage: &mut Vec<ReviewUsageEntry>,
+    ) -> Result<()> {
+        let mut winners = BTreeSet::new();
+        for issue in issues {
+            let mut best = None;
+            for (index, finding) in findings.iter().enumerate() {
+                let answer = provider
+                    .complete(request(&issue.comment, &finding.message))
+                    .await
+                    .context("judge call")?;
+                usage.push((
+                    ModelTier::Cheap,
+                    provider.provider_base_url(),
+                    provider.completion_model_name(),
+                    answer.input_tokens,
+                    answer.output_tokens,
+                ));
+                let min: f64 = 0.0;
+                let max: f64 = 1.0;
+                let verdict: Verdict =
+                    serde_json::from_str(&answer.content).context("parse judge verdict")?;
+                ensure!(
+                    (min..=max).contains(&verdict.confidence)
+                        && !verdict.reasoning.trim().is_empty(),
+                    "invalid judge confidence or reasoning"
+                );
+                if verdict.r#match
+                    && best.is_none_or(|(_, confidence)| verdict.confidence > confidence)
+                {
+                    best = Some((index, verdict.confidence));
+                }
+            }
+            if let Some((index, _)) = best {
+                winners.insert(index);
+            }
+            let strict = matches!(
+                issue.category.as_str(),
+                "bug" | "security" | "concurrency" | "data" | "api"
+            );
+            if strict {
+                self.strict.add(best.is_some());
+            }
+            if strict || matches!(issue.category.as_str(), "perf" | "test_gap" | "doc_defect") {
+                self.core.add(best.is_some());
+            }
+            self.all.add(best.is_some());
+        }
+        self.prs = self.prs.saturating_add(1);
+        self.findings = self.findings.saturating_add(findings.len());
+        self.false_positive = self
+            .false_positive
+            .saturating_add(findings.len().saturating_sub(winners.len()));
+        Ok(())
+    }
+
+    /// Emit one report for the labelled subset.
+    pub fn score(self, judge_model: String) -> Score {
+        Score {
+            all: self.all.profile(self.false_positive),
+            core: self.core.profile(self.false_positive),
+            strict: self.strict.profile(self.false_positive),
+            findings_per_pr: ratio(self.findings, self.prs),
+            judge_model,
+        }
+    }
+}
+
+impl Score {
+    /// Allow for rounding when two serialized scores differ by exactly five points.
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "Compare two unit-interval rates with a rounding tolerance."
+    )]
+    pub fn check(&self, prior: &Self) -> Result<()> {
+        let tolerance: f64 = 0.05;
+        ensure!(
+            prior.core.f1 - self.core.f1 <= tolerance + f64::EPSILON,
+            "Martian core F1 dropped from {:.4} to {:.4}",
+            prior.core.f1,
+            self.core.f1
+        );
+        Ok(())
+    }
+}
+
+/// Always send temperature zero, even if omitted for the reasoning model.
+pub fn provider(args: &BenchArgs) -> Result<OpenAiProvider> {
+    let model = args
+        .judge_model
+        .as_ref()
+        .or(args.llm_cheap_model.as_ref())
+        .filter(|model| !model.trim().is_empty())
+        .context("expected_issues requires --judge-model or --llm-cheap-model")?;
+    let base = args.judge_base_url.as_ref().unwrap_or(&args.llm_base_url);
+    let key = if base == &args.llm_base_url {
+        args.llm_api_key.as_deref()
+    } else {
+        None
+    };
+    OpenAiProvider::new(base, key, model).context("build judge provider")
+}
+
+/// Pinned `JUDGE_PROMPT`, copyright (c) 2025 Martian (withmartian.com).
+/// See martian-LICENSE and docs/BENCHMARKS.md for provenance.
+fn request(golden_comment: &str, candidate: &str) -> CompleteRequest {
+    let prompt = format!(
+        include_str!("martian.txt"),
+        golden_comment = golden_comment,
+        candidate = candidate
+    );
+    CompleteRequest {
+        messages: vec![Message::user(prompt)],
+        temperature: Some(0.0),
+        response_format: Some(ResponseFormat::JsonSchema {
+            name: "match_result".into(),
+            schema: json!({
+                "type":"object",
+                "properties":{"reasoning":{"type":"string"},"match":{"type":"boolean"},"confidence":{"type":"number"}},
+                "required":["reasoning","match","confidence"],
+                "additionalProperties":false
+            }),
+        }),
+        ..CompleteRequest::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ar_llm::testing::ScriptedProvider;
+
+    /// The stronger second match is shared by two goldens, leaving the first post unmatched.
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Direct assertions on the scored response and judge requests."
+    )]
+    async fn best_match_per_golden() -> Result<()> {
+        let weak = r#"{"reasoning":"possible","match":true,"confidence":0.1}"#;
+        let strong = r#"{"reasoning":"same issue","match":true,"confidence":0.9}"#;
+        let different = r#"{"reasoning":"other","match":false,"confidence":1.0}"#;
+        let provider = ScriptedProvider::new(vec![weak, strong, different, strong]);
+        let issues: Vec<Issue> = serde_json::from_value(json!([
+            {"category":"data","severity":"high","comment":"lost update"},
+            {"category":"style","severity":"low","comment":"name"}
+        ]))?;
+        let (first, second): (u32, u32) = (1, 2);
+        let findings: Vec<ReviewFinding> = serde_json::from_value(json!([
+            {"path":"x","line_start":first,"severity":"warning","message":"first"},
+            {"path":"x","line_start":second,"severity":"warning","message":"second"}
+        ]))?;
+        let mut evaluation = Evaluation::default();
+        let mut usage = Vec::new();
+        evaluation
+            .add(&provider, &issues, &findings, &mut usage)
+            .await?;
+        let score = evaluation.score("test".into());
+        assert_eq!(score.strict.matched, 1);
+        assert_eq!(score.all.matched, 2);
+        assert_eq!(score.all.false_positive, 1);
+        assert_eq!(usage.len(), 4);
+        assert_eq!(provider.call_count(), 4);
+        for req in provider.requests() {
+            assert_eq!(req.temperature, Some(0.0));
+            let prompt = &req.messages.first().context("judge prompt")?.content;
+            assert!(prompt.contains("SAME underlying issue"));
+            assert!(prompt.contains("first") || prompt.contains("second"));
+        }
+        for invalid in [
+            r#"{"match":true,"reasoning":"bad","confidence":1.1}"#,
+            "{}",
+            "bad",
+        ] {
+            let judge = ScriptedProvider::new(vec![invalid]);
+            assert!(Evaluation::default()
+                .add(&judge, &issues, &findings, &mut usage)
+                .await
+                .is_err());
+            assert_eq!(judge.call_count(), 1);
+        }
+        Ok(())
+    }
+}

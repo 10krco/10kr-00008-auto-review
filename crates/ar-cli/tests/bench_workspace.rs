@@ -10,7 +10,7 @@ use std::os::unix::fs::symlink;
 use std::process::Command;
 use tempfile::tempdir;
 use tokio::task::spawn_blocking;
-use wiremock::matchers::body_partial_json;
+use wiremock::matchers::{body_partial_json, body_string_contains, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Replay a labelled finding and inspect the cheap-tier prompt.
@@ -554,5 +554,204 @@ async fn bench_scores_neutral_only_fixtures() -> Result<(), Box<dyn Error + Send
         json!({"expected":0,"matched":0,"missed":0,"spurious":1})
     );
     assert_eq!(report["label_score"]["spurious_total"], 1);
+    Ok(())
+}
+
+/// A missing judge must be detected before generating even unlabelled fixtures.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    reason = "Check the CLI diagnostic and absence of calls."
+)]
+async fn martian_requires_judge_before_generation() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    let fixtures = root.path().to_owned();
+    for name in ["a", "b"] {
+        let mut fixture =
+            json!({"name":name,"pr_title":"Change","diff":"+line","changed_files":["caller.py"]});
+        if name == "b" {
+            fixture["expected_issues"] =
+                json!([{"category":"bug","comment":"broken","severity":"high"}]);
+        }
+        fs::write(fixtures.join(format!("{name}.json")), fixture.to_string())?;
+    }
+    let server = MockServer::start().await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .args(["bench", "run", "--json", "--llm-base-url", &url])
+            .arg(fixtures)
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL")
+            .output()
+    })
+    .await??;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--judge-model"));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+    Ok(())
+}
+
+/// The judge sees every posted finding and receives no review token on a separate endpoint.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Inspect the public JSON contract and mocked requests after fallible setup."
+)]
+async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("fixture.json"),
+        json!({
+            "name":"semantic","pr_title":"Change","diff":"+one","changed_files":["caller.py"],
+            "expected":[{"path":"caller.py","line":1}],
+            "expected_issues":[{"category":"perf","comment":"slow","severity":"high"},
+            {"category":"bug","comment":"broken","severity":"high"}]
+        })
+        .to_string(),
+    )?;
+    let review = MockServer::start().await;
+    let judge = MockServer::start().await;
+    let generated = json!({"summary":"review","findings":[
+        {"path":"caller.py","line_start":1,"severity":"warning","message":"expensive loop"}
+    ]});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":generated.to_string()}}]
+        })))
+        .expect(1)
+        .mount(&review)
+        .await;
+    for (comment, matched) in [("slow", true), ("broken", false)] {
+        let verdict = json!({"reasoning":"checked","match":matched,"confidence":0.9});
+        Mock::given(body_partial_json(
+            json!({"model":"judge","temperature":0.0}),
+        ))
+        .and(body_string_contains(comment))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":verdict.to_string()}}]
+        })))
+        .expect(1)
+        .mount(&judge)
+        .await;
+    }
+    let url = review.uri();
+    let endpoint = judge.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                "fixture.json",
+                "--json",
+                "--llm-base-url",
+                &url,
+                "--judge-base-url",
+                &endpoint,
+                "--judge-model",
+                "judge",
+            ])
+            .env("LLM_API_KEY", "synthetic")
+            .env_remove("LLM_CHEAP_MODEL")
+            .env("LLM_OMIT_TEMPERATURE", "true")
+            .output()
+    })
+    .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let score = &report["issue_score"];
+    assert_eq!(score["judge_model"], "judge");
+    assert_eq!(score["findings_per_pr"], 1.0);
+    assert_eq!(score["strict"]["false_positive"], 0);
+    assert_eq!(score["strict"]["matched"], 0);
+    assert_eq!(
+        score["core"],
+        json!({"matched":1,"missed":1,"false_positive":0,"precision":1.0,"recall":0.5,"f1":2.0/3.0,"f2":5.0/9.0})
+    );
+    assert_eq!(score["all"], score["core"]);
+    assert_eq!(report["label_score"]["matched_total"], 1);
+    for request in judge.received_requests().await.unwrap_or_default() {
+        assert!(!request.headers.contains_key("authorization"));
+    }
+    Ok(())
+}
+
+/// An empty posted review has zero recall. Only drops beyond five points fail.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Inspect the public JSON contract and mocked requests after fallible setup."
+)]
+async fn martian_gate() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("fixture.json"),
+        json!({
+            "name":"empty","pr_title":"Change","diff":"+one","changed_files":["caller.py"],
+            "expected_issues":[{"category":"bug","comment":"broken","severity":"high"}]
+        })
+        .to_string(),
+    )?;
+    let review = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":r#"{"summary":"ok","findings":[]}"#}}]
+        })))
+        .expect(4)
+        .mount(&review)
+        .await;
+    let url = review.uri();
+    let mut baseline = Value::Null;
+    for (prior, gate, success) in [
+        (None, false, true),
+        (Some(0.05), true, true),
+        (Some(0.051), false, true),
+        (Some(0.051), true, false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+        command
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                "fixture.json",
+                "--json",
+                "--llm-base-url",
+                &url,
+            ])
+            .env_remove("LLM_API_KEY")
+            .env("LLM_CHEAP_MODEL", "cheap");
+        if let Some(score) = prior {
+            baseline["issue_score"]["core"]["f1"] = json!(score);
+            fs::write(root.path().join("prior.json"), baseline.to_string())?;
+            command.args(["--baseline", "prior.json"]);
+        }
+        if gate {
+            command.arg("--martian-gate");
+        }
+        let output = spawn_blocking(move || command.output()).await??;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{stderr}");
+        if !success {
+            assert!(stderr.contains("core F1"));
+        }
+        baseline = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(baseline["issue_score"]["judge_model"], "cheap");
+        assert_eq!(baseline["issue_score"]["core"]["missed"], 1);
+    }
     Ok(())
 }

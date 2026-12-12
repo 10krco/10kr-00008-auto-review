@@ -9,13 +9,15 @@
 //! tracking review-quality regressions over time, comparing local
 //! Ollama models to cloud providers on a fixed corpus.
 
+use crate::bench_judge as judge;
+
 use crate::bench_martian::{Issue, Source};
 use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
 use ar_llm::pricing::default_openai_price_table;
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{LlmProvider as _, ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{fence_nonce, process_nonce_salt, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
 use ar_review::review_core::{benchmark_review, FindingInput};
@@ -70,6 +72,9 @@ struct Aggregate {
     /// `expected` or `also_valid` labels. `None` when no fixture is labelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     label_score: Option<LabelScore>,
+    /// Semantic metrics for issue-labelled fixtures only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue_score: Option<judge::Score>,
 }
 
 /// Per-metric delta between a baseline and the current run.
@@ -383,13 +388,35 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         None
     };
 
+    let fixtures: Vec<_> = fixture_paths
+        .iter()
+        .map(|path| load_fixture(path))
+        .collect();
+    let judge = issue_judge(&fixtures, &args)?;
+    let gate = if args.martian_gate {
+        anyhow::ensure!(
+            judge.is_some(),
+            "--martian-gate requires issue-labelled fixtures"
+        );
+        Some(
+            baseline
+                .as_ref()
+                .and_then(|prior| prior.issue_score.as_ref())
+                .context("--martian-gate requires a baseline with issue_score")?,
+        )
+    } else {
+        None
+    };
+    let mut evaluation = judge::Evaluation::default();
     let llm = build_router(&args)?;
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
-    for path in &fixture_paths {
+    for (path, loaded) in fixture_paths.iter().zip(fixtures) {
         let result = run_one(
             path,
+            loaded,
+            judge.as_ref().map(|provider| (provider, &mut evaluation)),
             &llm,
             verifier_enabled.then_some(args.verify_mode),
             &mut findings,
@@ -402,7 +429,9 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     findings.finish(&results)?;
-    let aggregate = aggregate(&results);
+    let mut aggregate = aggregate(&results);
+    aggregate.issue_score =
+        judge.map(|provider| evaluation.score(provider.completion_model_name()));
     let comparison = baseline.as_ref().map(|prior| compare(prior, &aggregate));
 
     if args.json {
@@ -413,6 +442,13 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         })?;
     } else {
         print_aggregate(&aggregate, verifier_enabled);
+    }
+    if let Some(prior) = gate {
+        aggregate
+            .issue_score
+            .as_ref()
+            .context("missing issue score")?
+            .check(prior)?;
     }
     if let (Some(path), Some(delta)) = (args.baseline.as_deref(), comparison) {
         if !args.json {
@@ -497,7 +533,7 @@ fn success_rate(agg: &Aggregate) -> Option<f64> {
     clippy::as_conversions,
     reason = "usize has no lossless conversion to f64; the cast is exact for these small tallies"
 )]
-fn ratio(numerator: usize, denominator: usize) -> f64 {
+pub fn ratio(numerator: usize, denominator: usize) -> f64 {
     if denominator == 0 {
         0.0
     } else {
@@ -699,6 +735,19 @@ fn workspace_dir(path: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Resolve the judge before generating the first review.
+fn issue_judge(
+    fixtures: &[Result<(Fixture, Option<PathBuf>)>],
+    args: &BenchArgs,
+) -> Result<Option<OpenAiProvider>> {
+    fixtures
+        .iter()
+        .flatten()
+        .any(|entry| !entry.0.expected_issues.is_empty())
+        .then(|| judge::provider(args))
+        .transpose()
+}
+
 /// Load the fixture and optional snapshot before starting the latency timer.
 fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
     let raw = fs::read_to_string(path).context("read fixture")?;
@@ -714,11 +763,13 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
 /// Keep normal fixture failures in the report. Recording mismatches abort comparisons.
 async fn run_one(
     path: &Path,
+    loaded: Result<(Fixture, Option<PathBuf>)>,
+    judge: Option<(&OpenAiProvider, &mut judge::Evaluation)>,
     llm: &LlmRouter,
     requested: Option<BenchVerifier>,
     findings: &mut Findings<'_>,
 ) -> Result<FixtureResult> {
-    let (fixture, workspace) = match load_fixture(path) {
+    let (fixture, workspace) = match loaded {
         Ok(parsed) => parsed,
         Err(err) => {
             return Ok(FixtureResult {
@@ -767,10 +818,31 @@ async fn run_one(
         ..FixtureResult::default()
     };
     match review {
-        Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
-        Ok(draft) => {
+        Err(err) => {
+            if let Some((provider, evaluation)) =
+                judge.filter(|_| !fixture.expected_issues.is_empty())
+            {
+                evaluation
+                    .add(provider, &fixture.expected_issues, &[], &mut Vec::new())
+                    .await?;
+            }
+            result.error = Some(format!("review LLM call failed: {err}"));
+        }
+        Ok(mut draft) => {
             if matches!(findings, Findings::Replay(_)) && !draft.verification_complete {
                 anyhow::bail!("incomplete verifier verdicts for {}", result.name);
+            }
+            if let Some((provider, evaluation)) =
+                judge.filter(|_| !fixture.expected_issues.is_empty())
+            {
+                evaluation
+                    .add(
+                        provider,
+                        &fixture.expected_issues,
+                        &draft.output.findings,
+                        &mut draft.usage,
+                    )
+                    .await?;
             }
             result.findings_initial = draft.pre_verify_count;
             result.findings_after_verify = draft.post_verify_count;
@@ -880,6 +952,7 @@ fn aggregate(results: &[FixtureResult]) -> Aggregate {
         p99_latency_ms: p99,
         estimated_cost_usd: results.iter().map(|result| result.estimated_cost_usd).sum(),
         label_score,
+        issue_score: None,
     }
 }
 
@@ -1074,10 +1147,17 @@ mod tests {
             ModelTier::Reasoning,
             Arc::new(CannedProvider { model: "gpt-4o" }),
         );
-        let labels = run_one(&path, &llm, None, &mut Findings::Generate)
-            .await?
-            .label_match
-            .context("labels")?;
+        let labels = run_one(
+            &path,
+            load_fixture(&path),
+            None,
+            &llm,
+            None,
+            &mut Findings::Generate,
+        )
+        .await?
+        .label_match
+        .context("labels")?;
         assert_eq!((labels.matched, labels.missed, labels.spurious), (0, 1, 0));
         Ok(())
     }
@@ -1130,6 +1210,8 @@ mod tests {
             );
         let result = run_one(
             &path,
+            load_fixture(&path),
+            None,
             &llm,
             Some(BenchVerifier::Agentic),
             &mut Findings::Generate,
@@ -1170,6 +1252,7 @@ mod tests {
             median_latency_ms: mean_ms,
             p99_latency_ms: p99_ms,
             label_score: label,
+            issue_score: None,
             estimated_cost_usd: None,
         }
     }
@@ -1741,6 +1824,8 @@ mod tests {
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
             llm_cheap_model: None,
+            judge_model: None,
+            judge_base_url: None,
             record_findings: None,
             replay_findings: None,
             verify_mode: BenchVerifier::Simple,
@@ -1748,6 +1833,7 @@ mod tests {
             json: true,
             baseline: None,
             fail_on_regression: false,
+            martian_gate: false,
         }
     }
 
