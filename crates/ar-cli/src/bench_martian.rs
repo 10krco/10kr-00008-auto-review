@@ -65,11 +65,11 @@ struct Golden {
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
 pub struct Issue {
     /// Dataset issue class.
-    category: String,
+    pub category: String,
     /// Expected finding.
-    comment: String,
+    pub comment: String,
     /// Dataset severity.
-    severity: String,
+    pub severity: String,
 }
 
 /// Current PR metadata, fetched separately from the diff.

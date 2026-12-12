@@ -41,6 +41,7 @@ ar-prompts = { path = "../ar-prompts" }
 ar-review = { path = "../ar-review" }
 
 [dev-dependencies]
+ar-llm = { path = "../ar-llm", features = ["test-support"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-unbundled"] }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
