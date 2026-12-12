@@ -9,15 +9,18 @@
 //! tracking review-quality regressions over time, comparing local
 //! Ollama models to cloud providers on a fixed corpus.
 
+use crate::bench_judge as judge;
+
+use crate::bench_martian::{Issue, Source};
 use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
 use ar_llm::pricing::default_openai_price_table;
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{LlmProvider as _, ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{fence_nonce, process_nonce_salt, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
-use ar_review::review_core::{benchmark_review, FindingInput};
+use ar_review::review_core::{benchmark_review, FindingInput, ReviewUsageEntry};
 use ar_review::{ReviewCoreArgs, VerifyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -69,6 +72,9 @@ struct Aggregate {
     /// `expected` or `also_valid` labels. `None` when no fixture is labelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     label_score: Option<LabelScore>,
+    /// Semantic metrics for issue-labelled fixtures only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue_score: Option<judge::Score>,
 }
 
 /// Per-metric delta between a baseline and the current run.
@@ -106,16 +112,12 @@ struct Comparison {
 /// models, so message-equality isn't useful for scoring. `note` is
 /// for human readers (the JSON file) only; it doesn't influence
 /// scoring and isn't read at runtime.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ExpectedFinding {
     /// Line the finding should anchor to.
     pub line: u32,
     /// Human-readable explanation of the expected finding.
     #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "labelled fixtures carry a note for human readers; the field documents that schema and scoring deliberately never reads it"
-    )]
     pub note: String,
     /// Repository-relative path the finding should anchor to.
     pub path: String,
@@ -123,7 +125,7 @@ pub struct ExpectedFinding {
 
 /// A recorded PR the bench replays: diff, metadata and optional
 /// ground-truth labels.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 pub struct Fixture {
     /// Valid locations that count toward neither precision nor recall.
     #[serde(default)]
@@ -138,6 +140,9 @@ pub struct Fixture {
     /// precision/recall against them by matching on (path, line).
     #[serde(default)]
     pub expected: Vec<ExpectedFinding>,
+    /// Semantic golden comments, separate from path and line labels.
+    #[serde(default)]
+    pub expected_issues: Vec<Issue>,
     /// Repository review guidelines rendered into the prompt.
     #[serde(default)]
     pub guidelines: String,
@@ -157,6 +162,9 @@ pub struct Fixture {
     /// `owner/repo` the PR belongs to.
     #[serde(default)]
     pub repo_full_name: String,
+    /// Provenance of imported fixtures.
+    #[serde(default)]
+    pub source: Option<Source>,
     /// Directory containing a post-change snapshot relative to this fixture.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
@@ -380,6 +388,22 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         None
     };
 
+    let judge = issue_judge(&fixture_paths, &args)?;
+    let gate = if args.martian_gate {
+        anyhow::ensure!(
+            judge.is_some(),
+            "--martian-gate requires issue-labelled fixtures"
+        );
+        Some(
+            baseline
+                .as_ref()
+                .and_then(|prior| prior.issue_score.as_ref())
+                .context("--martian-gate requires a baseline with issue_score")?,
+        )
+    } else {
+        None
+    };
+    let mut evaluation = judge::Evaluation::default();
     let llm = build_router(&args)?;
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
@@ -387,6 +411,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     for path in &fixture_paths {
         let result = run_one(
             path,
+            judge.as_ref().map(|provider| (provider, &mut evaluation)),
             &llm,
             verifier_enabled.then_some(args.verify_mode),
             &mut findings,
@@ -399,7 +424,9 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     findings.finish(&results)?;
-    let aggregate = aggregate(&results);
+    let mut aggregate = aggregate(&results);
+    aggregate.issue_score =
+        judge.map(|provider| evaluation.score(provider.completion_model_name()));
     let comparison = baseline.as_ref().map(|prior| compare(prior, &aggregate));
 
     if args.json {
@@ -410,6 +437,13 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         })?;
     } else {
         print_aggregate(&aggregate, verifier_enabled);
+    }
+    if let Some(prior) = gate {
+        aggregate
+            .issue_score
+            .as_ref()
+            .context("missing issue score")?
+            .check(prior)?;
     }
     if let (Some(path), Some(delta)) = (args.baseline.as_deref(), comparison) {
         if !args.json {
@@ -494,7 +528,7 @@ fn success_rate(agg: &Aggregate) -> Option<f64> {
     clippy::as_conversions,
     reason = "usize has no lossless conversion to f64; the cast is exact for these small tallies"
 )]
-fn ratio(numerator: usize, denominator: usize) -> f64 {
+pub fn ratio(numerator: usize, denominator: usize) -> f64 {
     if denominator == 0 {
         0.0
     } else {
@@ -696,6 +730,17 @@ fn workspace_dir(path: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Preflight one fixture at a time so large diffs can be released before review.
+fn issue_judge(paths: &[PathBuf], args: &BenchArgs) -> Result<Option<OpenAiProvider>> {
+    paths
+        .iter()
+        .any(|path| {
+            load_fixture(path).is_ok_and(|(fixture, _)| !fixture.expected_issues.is_empty())
+        })
+        .then(|| judge::provider(args))
+        .transpose()
+}
+
 /// Load the fixture and optional snapshot before starting the latency timer.
 fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
     let raw = fs::read_to_string(path).context("read fixture")?;
@@ -708,9 +753,25 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
     Ok((fixture, workspace))
 }
 
+/// Estimate the full fixture cost, including judge calls. Missing prices propagate.
+fn estimate_cost(usage: Vec<ReviewUsageEntry>) -> Option<f64> {
+    let prices = default_openai_price_table();
+    usage
+        .into_iter()
+        .map(|(_, base, model, input, output)| {
+            // The provider defaults each missing count to zero.
+            if input == 0 || output == 0 {
+                return None;
+            }
+            prices.estimate_usage_usd(&base, &model, input, output, 0)
+        })
+        .sum()
+}
+
 /// Keep normal fixture failures in the report. Recording mismatches abort comparisons.
 async fn run_one(
     path: &Path,
+    judge: Option<(&OpenAiProvider, &mut judge::Evaluation)>,
     llm: &LlmRouter,
     requested: Option<BenchVerifier>,
     findings: &mut Findings<'_>,
@@ -725,6 +786,11 @@ async fn run_one(
             })
         }
     };
+    anyhow::ensure!(
+        judge.is_some() || fixture.expected_issues.is_empty(),
+        "issue labels appeared after judge preflight for {}",
+        path.display()
+    );
     let verifier_input = findings.input(&fixture)?;
     let mode = match (requested, workspace.as_deref()) {
         (Some(BenchVerifier::Agentic), Some(_)) => VerifyMode::Agentic,
@@ -764,25 +830,35 @@ async fn run_one(
         ..FixtureResult::default()
     };
     match review {
-        Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
-        Ok(draft) => {
+        Err(err) => {
+            if let Some((provider, evaluation)) =
+                judge.filter(|_| !fixture.expected_issues.is_empty())
+            {
+                evaluation
+                    .add(provider, &fixture.expected_issues, &[], &mut Vec::new())
+                    .await?;
+            }
+            result.error = Some(format!("review LLM call failed: {err}"));
+        }
+        Ok(mut draft) => {
             if matches!(findings, Findings::Replay(_)) && !draft.verification_complete {
                 anyhow::bail!("incomplete verifier verdicts for {}", result.name);
             }
+            if let Some((provider, evaluation)) =
+                judge.filter(|_| !fixture.expected_issues.is_empty())
+            {
+                evaluation
+                    .add(
+                        provider,
+                        &fixture.expected_issues,
+                        &draft.output.findings,
+                        &mut draft.usage,
+                    )
+                    .await?;
+            }
             result.findings_initial = draft.pre_verify_count;
             result.findings_after_verify = draft.post_verify_count;
-            let prices = default_openai_price_table();
-            result.estimated_cost_usd = draft
-                .usage
-                .into_iter()
-                .map(|(_, base, model, input, output)| {
-                    // The provider defaults each missing count to zero.
-                    if input == 0 || output == 0 {
-                        return None;
-                    }
-                    prices.estimate_usage_usd(&base, &model, input, output, 0)
-                })
-                .sum();
+            result.estimated_cost_usd = estimate_cost(draft.usage);
             if !fixture.expected.is_empty() || !fixture.also_valid.is_empty() {
                 result.label_match = Some(score_against_labels(
                     &draft.output,
@@ -877,6 +953,7 @@ fn aggregate(results: &[FixtureResult]) -> Aggregate {
         p99_latency_ms: p99,
         estimated_cost_usd: results.iter().map(|result| result.estimated_cost_usd).sum(),
         label_score,
+        issue_score: None,
     }
 }
 
@@ -1071,7 +1148,7 @@ mod tests {
             ModelTier::Reasoning,
             Arc::new(CannedProvider { model: "gpt-4o" }),
         );
-        let labels = run_one(&path, &llm, None, &mut Findings::Generate)
+        let labels = run_one(&path, None, &llm, None, &mut Findings::Generate)
             .await?
             .label_match
             .context("labels")?;
@@ -1127,6 +1204,7 @@ mod tests {
             );
         let result = run_one(
             &path,
+            None,
             &llm,
             Some(BenchVerifier::Agentic),
             &mut Findings::Generate,
@@ -1167,6 +1245,7 @@ mod tests {
             median_latency_ms: mean_ms,
             p99_latency_ms: p99_ms,
             label_score: label,
+            issue_score: None,
             estimated_cost_usd: None,
         }
     }
@@ -1738,6 +1817,8 @@ mod tests {
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
             llm_cheap_model: None,
+            judge_model: None,
+            judge_base_url: None,
             record_findings: None,
             replay_findings: None,
             verify_mode: BenchVerifier::Simple,
@@ -1745,6 +1826,7 @@ mod tests {
             json: true,
             baseline: None,
             fail_on_regression: false,
+            martian_gate: false,
         }
     }
 

@@ -341,12 +341,21 @@ pub enum ReviewCommand {
 )]
 #[derive(Subcommand, Debug)]
 pub enum BenchCommand {
+    /// Cache Martian offline benchmark fixtures from GitHub.
+    ImportMartian {
+        /// Destination for fixtures and verified golden data.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Name of the optional environment variable containing a GitHub token.
+        #[arg(long, default_value = "GITHUB_TOKEN")]
+        github_token_env: String,
+    },
     /// Replay one or more PR fixtures through the LLM-review step
     /// without touching Forgejo. Reports per-fixture latency, finding
     /// counts, and self-heal attempts; aggregates over the batch.
     /// Useful for picking models, tuning prompts, and tracking
     /// regression in review behaviour over time.
-    Run(BenchArgs),
+    Run(Box<BenchArgs>),
 }
 
 #[cfg_attr(
@@ -887,6 +896,10 @@ pub enum BenchVerifier {
     )
 )]
 #[derive(clap::Args, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent command-line switches."
+)]
 pub struct BenchArgs {
     /// One or more fixture file paths or directories. Each fixture is
     /// a JSON file with the shape documented in `docs/BENCHMARKS.md`.
@@ -903,9 +916,8 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_REASONING_MODEL", default_value = "qwen2.5-coder:32b")]
     pub llm_model: String,
 
-    /// Omit `temperature` from every chat request. Set to true for `OpenAI`
-    /// reasoning models (gpt-5.x, gpt-6.x, o-series), which reject a
-    /// non-default temperature; leave unset for Ollama and gpt-4.x.
+    /// Omit `temperature` when generating and verifying findings.
+    /// The judge always sends temperature zero. Choose a compatible judge model.
     #[arg(
         long,
         env = "LLM_OMIT_TEMPERATURE",
@@ -923,6 +935,14 @@ pub struct BenchArgs {
     /// after the reasoning model and reports findings before/after.
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
+
+    /// Judge API root. A different URL receives no review API key.
+    #[arg(long)]
+    pub judge_base_url: Option<String>,
+
+    /// Judge for semantic issue labels. Defaults to the Cheap model.
+    #[arg(long)]
+    pub judge_model: Option<String>,
 
     /// Save pre-verifier findings for every fixture to a new JSON file.
     #[arg(long, conflicts_with = "replay_findings")]
@@ -960,6 +980,10 @@ pub struct BenchArgs {
     /// model changes.
     #[arg(long, requires = "baseline")]
     pub fail_on_regression: bool,
+
+    /// Fail when Martian Core F1 drops by more than five percentage points.
+    #[arg(long, requires = "baseline")]
+    pub martian_gate: bool,
 }
 
 #[expect(
