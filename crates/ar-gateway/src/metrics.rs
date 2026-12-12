@@ -91,6 +91,8 @@ pub struct Metrics {
     pub chat_commands_received: AtomicU64,
     pub chat_handler_unconfigured: AtomicU64,
 
+    /// Positive and negative reactions sampled at close.
+    reactions: [AtomicU64; 2],
     /// Final finding states by outcome and severity.
     outcomes: [[AtomicU64; SEVERITIES.len()]; OUTCOMES.len()],
     /// Completed and failed close evaluations.
@@ -389,6 +391,14 @@ impl Metrics {
             "result",
             RESULTS.map(|(_, label)| label),
             &self.evaluations,
+        );
+        render_family(
+            out,
+            "auto_review_finding_reactions_total",
+            "Reactions observed on findings at close.",
+            "polarity",
+            ["positive", "negative"],
+            &self.reactions,
         );
         let name = "auto_review_finding_outcomes_total";
         let _header = writeln!(out, "# HELP {name} Findings observed at close by outcome and severity.\n# TYPE {name} counter");
@@ -787,6 +797,12 @@ impl OutcomeObserver for MetricsObserver {
     fn judge_call(&self) {
         self.metrics.judge_calls.fetch_add(1, Ordering::Relaxed);
     }
+    #[inline]
+    fn reactions(&self, positive: u32, negative: u32) {
+        for (counter, count) in self.metrics.reactions.iter().zip([positive, negative]) {
+            counter.fetch_add(u64::from(count), Ordering::Relaxed);
+        }
+    }
 }
 
 impl ReviewObserver for MetricsObserver {
@@ -1002,6 +1018,7 @@ mod tests {
         const EXPECTED_LABELLED: &[&str] = &[
             "auto_review_finding_feedback_total",
             "auto_review_finding_outcomes_total",
+            "auto_review_finding_reactions_total",
             "auto_review_findings_posted_by_category_total",
             "auto_review_findings_posted_total",
             "auto_review_local_diff_fallbacks_total",

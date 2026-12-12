@@ -1845,3 +1845,69 @@ async fn unreadable_required_actions_jobs_time_out_without_dispatch() {
     assert!(description.contains("timed out") && description.contains("re-review"));
     assert!(fixture.recorder.jobs().is_empty());
 }
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    clippy::default_numeric_fallback,
+    reason = "fixture requires a persisted finding"
+)]
+async fn forgejo_finding_reactions_and_resolution_at_close() {
+    use ar_index::FindingStore as _;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    for (endpoint, body) in [
+        ("user", json!({"login":"bot"})),
+        (
+            "repos/o/r/pulls/7/reviews",
+            json!([{"id":42,"comments_count":1}]),
+        ),
+        (
+            "repos/o/r/pulls/7/reviews/42/comments",
+            json!([{"id":ROOT,"resolver":{"login":"user"},"path":"a.rs","body":"finding"}]),
+        ),
+        (
+            "repos/o/r/issues/comments/44/reactions",
+            json!([
+                {"content":"+1","user":{"login":"user"}},
+                {"content":"-1","user":{"login":"user2"}},
+                {"content":"-1","user":{"login":"bot"}}
+            ]),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/{endpoint}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "1")
+                    .set_body_json(body),
+            )
+            .mount(&fixture.server)
+            .await;
+    }
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let observer = MetricsObserver::new(Arc::clone(&fixture.state.metrics));
+    outcome_judge(&llm)
+        .with_observer(&observer)
+        .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+        .await
+        .unwrap();
+    let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+    assert_eq!(row.outcome, "not_addressed");
+    assert_eq!(
+        (
+            row.reactions_positive,
+            row.reactions_negative,
+            row.thread_resolved
+        ),
+        (1, 1, Some(true))
+    );
+    let text = fixture.state.metrics.render();
+    for polarity in ["positive", "negative"] {
+        assert!(text.contains(&format!(
+            "auto_review_finding_reactions_total{{polarity=\"{polarity}\"}} 1\n"
+        )));
+    }
+}

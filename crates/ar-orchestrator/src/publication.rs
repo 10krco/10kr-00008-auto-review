@@ -129,6 +129,17 @@ impl ReviewHost for PublicationHost<'_> {
         self.host.list_changed_files(owner, repo, pr_number).await
     }
 
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, HostError> {
+        self.host
+            .list_comment_reactions(owner, repo, comment_id)
+            .await
+    }
+
     async fn list_inline_review_comments(
         &self,
         owner: &str,

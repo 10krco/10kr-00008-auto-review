@@ -637,3 +637,35 @@ async fn inline_review_comments_distinguish_full_and_capped_last_page() -> TestR
     }
     Ok(())
 }
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use Result for setup"
+)]
+#[tokio::test]
+async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        let host = review_host(&server, per_repository).await?;
+        let first = vec![json!({"content":"heart","user":{"login":"alice"}}); 100];
+        let second = vec![json!({"content":"-1","user":{"login":"bob"}})];
+        for (page, rows) in [("1", first), ("2", second)] {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/comments/123/reactions"))
+                .and(header("authorization", TOKEN))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let reactions = host.list_comment_reactions("o", "r", 123).await?;
+        assert_eq!(reactions.len(), 101);
+        let last = reactions.last().ok_or("missing reaction")?;
+        assert_eq!(last.user_login, "bob");
+        assert_eq!(last.content, "-1");
+    }
+    Ok(())
+}

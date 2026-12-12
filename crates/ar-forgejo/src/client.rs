@@ -1275,6 +1275,24 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        // Forgejo returns the complete reaction list for a comment.
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/issues/comments/{comment_id}/reactions"
+            ))
+            .map_err(|error| host_error(&error))?;
+        json_get(&self.http, url)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn list_inline_review_comments(
         &self,
         owner: &str,
