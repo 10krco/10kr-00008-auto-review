@@ -1,14 +1,14 @@
 {
   "name": "cross-file-null-return",
   "pr_title": "Show the profile display name",
-  "changed_files": ["caller.py"],
-  "diff": "diff --git a/caller.py b/caller.py\n--- a/caller.py\n+++ b/caller.py\n@@ -1,4 +1,4 @@\n from profiles import find_profile\n \n def display_name(user_id):\n-    return str(user_id)\n+    return find_profile(user_id).name\n",
+  "changed_files": ["caller.rs"],
+  "diff": "diff --git a/caller.rs b/caller.rs\n--- a/caller.rs\n+++ b/caller.rs\n@@ -1,5 +1,5 @@\n mod profiles;\n \n pub fn display_name(user_id: u64) -> String {\n-    user_id.to_string()\n+    profiles::find_profile(user_id).unwrap().name.to_owned()\n }\n",
   "workspace": "workspace",
   "expected": [
     {
-      "path": "caller.py",
+      "path": "caller.rs",
       "line": 4,
-      "note": "find_profile can return None for an unknown user, so accessing .name raises AttributeError."
+      "note": "find_profile can return None for an unknown user, so unwrap panics."
     }
   ]
 }

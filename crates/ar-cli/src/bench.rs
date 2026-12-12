@@ -899,7 +899,7 @@ mod tests {
     impl LlmProvider for CannedProvider {
         async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, LlmError> {
             let content = if self.model == "gpt-4o" {
-                r#"{"summary":"review","findings":[{"path":"caller.py","line_start":4,"severity":"warning","message":"Missing profile can be None"}]}"#
+                r#"{"summary":"review","findings":[{"path":"caller.rs","line_start":4,"severity":"warning","message":"Missing profile can be None"}]}"#
             } else if req
                 .messages
                 .iter()
@@ -907,7 +907,7 @@ mod tests {
             {
                 r#"{"tool":"verdict","keep":true,"reason":"The helper can return None"}"#
             } else if req.messages.len() == 1 {
-                r#"{"tool":"read_file","path":"profiles.py","start_line":1,"end_line":6}"#
+                r#"{"tool":"read_file","path":"profiles.rs","start_line":1,"end_line":6}"#
             } else {
                 r#"{"tool":"verdict","keep":false,"reason":"No evidence"}"#
             };
