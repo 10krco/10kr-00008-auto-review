@@ -4,6 +4,8 @@ extern crate alloc;
 
 /// `bench run`: fixture-replay benchmark harness.
 mod bench;
+/// On-demand Martian benchmark importer.
+mod bench_martian;
 /// Clap definitions for every subcommand, flag and env binding.
 mod cli;
 /// Implementations of the non-bench subcommands.
@@ -59,6 +61,10 @@ async fn main() -> Result<()> {
         Command::Outcomes(OutcomesCommand::Evaluate { provider, repo, pr }) => {
             commands::evaluate_outcomes(provider, &repo, pr).await
         }
+        Command::Bench(BenchCommand::ImportMartian {
+            cache_dir,
+            github_token_env,
+        }) => bench_martian::run(cache_dir, &github_token_env).await,
         Command::Bench(BenchCommand::Run(args)) => bench::run(args).await,
         Command::Ops(OpsCommand::Doctor(args)) => commands::doctor(args).await,
         Command::Ops(OpsCommand::Status(args)) => commands::status(args).await,

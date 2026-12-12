@@ -37,6 +37,37 @@ and aggregate `estimated_cost_usd` sum token costs from the built-in price
 table, including verifier calls. A failed fixture, missing usage or
 unpriced model makes that fixture's cost and the run total `null`.
 
+## Import the Martian offline benchmark
+
+Use a dedicated cache directory for the 50 PRs and 173 golden comments.
+
+```sh
+auto-review bench import-martian --cache-dir "$HOME/.cache/martian" --github-token-env GITHUB_TOKEN
+auto-review bench run "$HOME/.cache/martian" \
+  --llm-base-url http://localhost:11434 --llm-model qwen2.5-coder:32b
+```
+
+Both flags are optional. The default directory is
+`${XDG_CACHE_HOME:-$HOME/.cache}/auto_review/bench/martian/e616e849755441da38f18bf3adba2c9583b03803/`.
+A full import needs two GitHub API requests per PR. Set `GITHUB_TOKEN`
+(or the variable named by `--github-token-env`) for higher rate limits.
+Only the GitHub API receives the token.
+
+The importer verifies the SHA-256 of all five golden files from
+[Martian revision `e616e849755441da38f18bf3adba2c9583b03803`](https://github.com/withmartian/code-review-benchmark/tree/e616e849755441da38f18bf3adba2c9583b03803/offline/golden_comments)
+on download and on reuse. Remove a mismatched file under `golden/` and retry.
+PR titles, descriptions and diffs come from GitHub at import time and can
+change independently of the pin. Keep the same cache for comparisons.
+Rerunning retries skipped PRs. A complete cache needs no network access
+for import. Each fixture includes `source` and `expected_issues`. These
+semantic labels do not participate in path and line scoring.
+
+Keep the cache out of version control. Third-party diffs carry their own
+licenses, including FSL, AGPL and GPL, so this repository does not vendor
+them. Treat imported diffs and PR text as **untrusted prompt data (T3)**.
+Running the benchmark sends that content to the configured model provider.
+Importing alone never calls a model.
+
 ## Baseline comparison
 
 ```sh

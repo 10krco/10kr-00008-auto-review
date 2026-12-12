@@ -341,6 +341,15 @@ pub enum ReviewCommand {
 )]
 #[derive(Subcommand, Debug)]
 pub enum BenchCommand {
+    /// Cache Martian offline benchmark fixtures from GitHub.
+    ImportMartian {
+        /// Destination for fixtures and verified golden data.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Name of the optional environment variable containing a GitHub token.
+        #[arg(long, default_value = "GITHUB_TOKEN")]
+        github_token_env: String,
+    },
     /// Replay one or more PR fixtures through the LLM-review step
     /// without touching Forgejo. Reports per-fixture latency, finding
     /// counts, and self-heal attempts; aggregates over the batch.

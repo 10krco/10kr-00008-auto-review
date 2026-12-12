@@ -9,6 +9,7 @@
 //! tracking review-quality regressions over time, comparing local
 //! Ollama models to cloud providers on a fixed corpus.
 
+use crate::bench_martian::{Issue, Source};
 use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -106,16 +107,12 @@ struct Comparison {
 /// models, so message-equality isn't useful for scoring. `note` is
 /// for human readers (the JSON file) only; it doesn't influence
 /// scoring and isn't read at runtime.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ExpectedFinding {
     /// Line the finding should anchor to.
     pub line: u32,
     /// Human-readable explanation of the expected finding.
     #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "labelled fixtures carry a note for human readers; the field documents that schema and scoring deliberately never reads it"
-    )]
     pub note: String,
     /// Repository-relative path the finding should anchor to.
     pub path: String,
@@ -123,7 +120,7 @@ pub struct ExpectedFinding {
 
 /// A recorded PR the bench replays: diff, metadata and optional
 /// ground-truth labels.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 pub struct Fixture {
     /// Valid locations that count toward neither precision nor recall.
     #[serde(default)]
@@ -138,6 +135,9 @@ pub struct Fixture {
     /// precision/recall against them by matching on (path, line).
     #[serde(default)]
     pub expected: Vec<ExpectedFinding>,
+    /// Semantic golden comments, separate from path and line labels.
+    #[serde(default)]
+    pub expected_issues: Vec<Issue>,
     /// Repository review guidelines rendered into the prompt.
     #[serde(default)]
     pub guidelines: String,
@@ -157,6 +157,9 @@ pub struct Fixture {
     /// `owner/repo` the PR belongs to.
     #[serde(default)]
     pub repo_full_name: String,
+    /// Provenance of imported fixtures.
+    #[serde(default)]
+    pub source: Option<Source>,
     /// Directory containing a post-change snapshot relative to this fixture.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
