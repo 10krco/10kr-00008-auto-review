@@ -140,6 +140,9 @@ pub struct WebhookComment {
     #[serde(default)]
     body: Option<String>,
     pub id: u64,
+    /// Parent comment for a reply to an inline review.
+    #[serde(default)]
+    pub in_reply_to_id: Option<u64>,
     pub user: WebhookUser,
 }
 

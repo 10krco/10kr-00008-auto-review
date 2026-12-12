@@ -275,7 +275,17 @@ impl ChatPoller {
             owned_root,
             route,
         } = chat;
-        let reply_to = owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)));
+        // The legacy reply destination can span reviews at the same line.
+        // Only a root in this review can identify a feedback target.
+        #[expect(
+            clippy::rest_pattern_accessible_field,
+            reason = "All feedback verbs require a review-specific root"
+        )]
+        let reply_to = if matches!(command, ChatCommand::Feedback { .. }) {
+            owned_root
+        } else {
+            owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)))
+        };
         let id = comment.id;
         let handler = ChatHandler {
             findings: self

@@ -15,7 +15,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use core::time::Duration;
-use serde::Deserialize;
 use tokio::time::timeout;
 
 /// Header carrying the HMAC signature.
@@ -49,20 +48,6 @@ struct CommentEvent<'event> {
     repository: &'event WebhookRepository,
     /// Account that sent the event.
     sender: &'event WebhookUser,
-}
-
-/// GitHub adds a parent ID only on replies, not on new inline threads.
-#[derive(Deserialize)]
-struct ReviewCommentReply {
-    /// Comment containing the optional parent ID.
-    comment: ReplyParent,
-}
-
-/// Parent link on an inline reply.
-#[derive(Deserialize)]
-struct ReplyParent {
-    /// GitHub comment ID of the thread parent.
-    in_reply_to_id: Option<u64>,
 }
 
 /// Chat admitted by a mention or awaiting verification of the thread parent.
@@ -249,9 +234,7 @@ async fn handle_review_comment(
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
-    let reply_parent = serde_json::from_slice::<ReviewCommentReply>(body)
-        .ok()
-        .and_then(|reply| reply.comment.in_reply_to_id);
+    let reply_parent = evt.comment.in_reply_to_id;
     handle_comment(
         state,
         github,
@@ -524,7 +507,7 @@ async fn handle_comment(
             issue_number,
             commenter_login: &commenter_login,
             bot_login: &bot_login,
-            reply_to_comment_id: None,
+            reply_to_comment_id: evt.reply_parent,
         };
         metrics.record_chat_command();
         let route = handler.resolve_route(&ctx, &command).await;
@@ -578,6 +561,7 @@ fn reject(status: StatusCode, msg: &str) -> Response {
 mod tests {
     use super::DELIVERY_HEADER;
     use crate::dedup::RecentDeliveries;
+    use crate::feedback_fixture;
     use crate::{build_router, AppState, GitHubDeps};
     use alloc::sync::Arc;
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
@@ -1201,6 +1185,9 @@ mod tests {
             serde_json::from_slice(&issue_comment_payload("Please check this", "alice", "User"))
                 .unwrap();
         match kind {
+            "feedback-reply" => {
+                payload["comment"]["body"] = "@auto-review incorrect".into();
+            }
             "mention" | "mention-reply" => {
                 payload["comment"]["body"] = "@auto-review help".into();
             }
@@ -1233,6 +1220,7 @@ mod tests {
             | "reply-in-other-repository"
             | "reply-to-deleted-comment"
             | "bot-reply"
+            | "feedback-reply"
             | "mention-reply"
             | "re-review-reply"
             | "classified-reply"
@@ -2358,6 +2346,16 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn github_feedback_uses_signed_review_parent() {
+        assert_chat_comment_jobs(
+            "feedback-reply",
+            &[],
+            "Recorded: incorrect for `ar:abcdef01`",
+        )
+        .await;
+    }
+
     async fn assert_chat_comment_jobs(kind: &str, script: &[&str], reply: &str) {
         assert_chat_comment_jobs_with_draft(kind, script, reply, None).await;
     }
@@ -2440,9 +2438,14 @@ mod tests {
             )),
             learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
         });
-        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
+        let mut state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
             .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
             .with_github(deps.clone());
+        if kind == "feedback-reply" {
+            let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+            feedback_fixture::posted_finding(&store, "github", PR_NUMBER, 123).await;
+            state.findings = Some(Arc::new(store));
+        }
         let metrics = Arc::clone(&state.metrics);
         let app = build_router(state);
         for status in [StatusCode::ACCEPTED, StatusCode::OK] {

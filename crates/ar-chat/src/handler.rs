@@ -24,11 +24,11 @@
 //! - `NotMentioned`: silently returns; the gateway shouldn't have
 //!   called us in this case.
 
-use crate::command::ChatCommand;
+use crate::command::{ChatCommand, FeedbackTarget};
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use ar_forge::{CreateReviewRequest, PullRequestSummary, ReviewComment, ReviewEvent, ReviewHost};
-use ar_index::findings::FeedbackVerb;
+use ar_index::findings::{FeedbackVerb, StoredFinding};
 use ar_index::{LearningSource, LearningsStore, RepoScope};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_orchestrator::dispatcher::PreparedReview;
@@ -124,7 +124,7 @@ mechanical fixes (typos, dead code, obvious off-by-ones). Capped at \
 - `tests` \u{2014} scaffold unit tests for newly-added items in the diff \
 that lack coverage. Posts a single comment with copy-pasteable test \
 cases (tests live in separate files, so no inline suggestion).
-- `addressed ar:<8 hex>`, `wontfix ar:<8 hex>`, `incorrect ar:<8 hex>` \u{2014} record feedback on this PR. Append an optional reason (500 characters). Omit the id to list open findings.
+- `addressed ar:<8 hex>`, `wontfix ar:<8 hex>`, `incorrect ar:<8 hex>` \u{2014} record feedback on this PR. Append an optional reason (500 characters). Omit the id in a finding thread to select that posting, or elsewhere to list open findings.
 - `help` \u{2014} print this message.
 
 Anything else after the mention is treated as a freeform question.";
@@ -381,7 +381,7 @@ impl ChatHandler<'_> {
         &self,
         ctx: ChatContext<'_>,
         verb: FeedbackVerb,
-        finding_ref: Option<&str>,
+        target: FeedbackTarget,
         reason: Option<String>,
         recorded: impl FnOnce(FeedbackVerb),
     ) -> Result<(), ChatError> {
@@ -399,7 +399,7 @@ impl ChatHandler<'_> {
             .await
             .map_err(|error| ChatError::Findings(error.to_string()))?;
         // Newest posting wins for a repeated finding. Distinct full IDs
-        // sharing a marker make that marker unusable in both paths.
+        // sharing a marker make that marker unusable for explicit selection.
         let mut markers = HashMap::new();
         let mut ordered = Vec::new();
         for row in rows.iter().rev() {
@@ -414,32 +414,22 @@ impl ChatHandler<'_> {
                 *latest = None;
             }
         }
-        let selected = finding_ref.and_then(|id| Some((id, markers.get(id).copied()??)));
-        let Some((id, row)) = selected else {
-            let ids = ordered
-                .iter()
-                .filter_map(|short| {
-                    let entry = markers.get(short).copied()??;
-                    (entry.outcome == "pending" && entry.thread_resolved != Some(true))
-                        .then(|| format!("`ar:{short}`"))
-                })
-                .take(10)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let notice = if markers.values().any(Option::is_none) {
-                " Some IDs are ambiguous and cannot be selected."
-            } else {
-                ""
-            };
-            return self
-                .post(
-                    ctx,
-                    &format!(
-                        "Specify a unique finding on this PR.{notice} Open findings: {}",
-                        if ids.is_empty() { "none" } else { &ids }
-                    ),
-                )
-                .await;
+        let selected = match target {
+            FeedbackTarget::Invalid => None,
+            FeedbackTarget::Marker(id) => markers.get(id.as_str()).copied().flatten(),
+            FeedbackTarget::Reply(quoted) => ctx
+                .reply_to_comment_id
+                .or_else(|| quoted.filter(|_| self.host.provider() == "forgejo"))
+                .and_then(|parent| {
+                    let mut postings = rows.iter().filter(|row| row.comment_id == Some(parent));
+                    let row = postings.next()?;
+                    postings.next().is_none().then_some(row)
+                }),
+        };
+        let Some((id, row)) =
+            selected.and_then(|row| Some((row.finding.finding_id.get(..8)?, row)))
+        else {
+            return self.post(ctx, &feedback_help(&ordered, &markers)).await;
         };
         let Some(source_comment_id) = ctx
             .source_comment_id
@@ -796,10 +786,10 @@ impl ChatHandler<'_> {
         match command {
             ChatCommand::Feedback {
                 verb,
-                finding_ref,
+                target,
                 reason,
             } => {
-                self.handle_feedback(ctx, verb, finding_ref.as_deref(), reason, recorded)
+                self.handle_feedback(ctx, verb, target, reason, recorded)
                     .await?;
             }
             ChatCommand::Help => {
@@ -1348,6 +1338,29 @@ struct TestScaffold {
     /// Full test source the user can copy into their test file.
     #[serde(default)]
     source: String,
+}
+
+/// List unambiguous markers for open findings in most recent order.
+fn feedback_help(ordered: &[&str], markers: &HashMap<&str, Option<&StoredFinding>>) -> String {
+    let ids = ordered
+        .iter()
+        .filter_map(|short| {
+            let entry = markers.get(short).copied()??;
+            (entry.outcome == "pending" && entry.thread_resolved != Some(true))
+                .then(|| format!("`ar:{short}`"))
+        })
+        .take(10)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let notice = if markers.values().any(Option::is_none) {
+        " Some IDs are ambiguous and cannot be selected."
+    } else {
+        ""
+    };
+    format!(
+        "Specify a unique finding on this PR.{notice} Open findings: {}",
+        if ids.is_empty() { "none" } else { &ids }
+    )
 }
 
 /// Map the intent classifier's JSON output to a [`DirectedIntent`],
@@ -2020,7 +2033,7 @@ mod tests {
 
     async fn feedback_fixture() -> Result<ar_index::InMemoryFindingStore, Box<dyn Error>> {
         use ar_index::{
-            findings::{Finding, FindingPr, ReviewRun},
+            findings::{Finding, FindingKey, FindingPr, ReviewRun},
             FindingStore as _,
         };
         let store = ar_index::InMemoryFindingStore::new().await?;
@@ -2062,8 +2075,87 @@ mod tests {
                 message_excerpt: "short".into(),
             }];
             store.record_findings(&run, &findings).await?;
+            store
+                .set_comment_id(
+                    &FindingKey {
+                        finding_id: format!("{id:0<32}"),
+                        review_id,
+                    },
+                    review_id.saturating_add(100),
+                )
+                .await?;
         }
         Ok(store)
+    }
+
+    #[tokio::test]
+    async fn feedback_infers_only_a_local_reply_without_an_explicit_marker(
+    ) -> Result<(), Box<dyn Error>> {
+        for (parent, body, recorded) in [
+            (Some(101), "@auto-review incorrect", true),
+            (
+                None,
+                "@auto-review wrote in junk#issuecomment-101:\nincorrect",
+                false,
+            ),
+            (Some(102), "@auto-review incorrect", false),
+            (Some(103), "@auto-review incorrect", false),
+            (Some(101), "@auto-review incorrect ar:deadbeef", false),
+            (Some(101), "@auto-review incorrect ar:abc", false),
+            (Some(102), "@auto-review incorrect ar:abcdef01", true),
+            (
+                None,
+                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101:
+> note
+incorrect",
+                true,
+            ),
+            (
+                None,
+                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101:
+> note
+incorrect ar:deadbeef",
+                false,
+            ),
+            (
+                None,
+                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101oops:
+> note
+incorrect",
+                false,
+            ),
+        ] {
+            let store = feedback_fixture().await?;
+            let host = RecordingReviewHost::default();
+            let handler = ChatHandler {
+                findings: Some(&store),
+                host: &host,
+                llm: &Router::new(),
+                learnings: &InMemoryLearningsStore::new(),
+                dispatcher: None,
+            };
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(999),
+                        reply_to_comment_id: parent,
+                        ..ctx()
+                    },
+                    crate::parse_chat_command(body, "auto-review"),
+                )
+                .await?;
+            let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+            let reply = &replies.last().ok_or("missing reply")?.3;
+            let expected = if recorded {
+                "Recorded: incorrect for `ar:abcdef01`"
+            } else {
+                "Open findings: `ar:abcdef01`"
+            };
+            if !reply.contains(expected) {
+                return Err(format!("{parent:?} {body}: {reply}").into());
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

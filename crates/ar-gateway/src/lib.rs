@@ -10,6 +10,8 @@ extern crate alloc;
 
 pub mod config;
 pub mod dedup;
+#[cfg(test)]
+mod feedback_fixture;
 mod forgejo_review;
 mod forgejo_submissions;
 mod github_review;
