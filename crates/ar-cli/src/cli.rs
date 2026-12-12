@@ -864,6 +864,17 @@ pub struct ValidateConfigArgs {
     pub strict: bool,
 }
 
+/// Verifier requested for benchmark fixtures.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchVerifier {
+    /// Let the verifier inspect the fixture's workspace.
+    Agentic,
+    /// Verify against the diff alone.
+    #[default]
+    Simple,
+}
+
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "clap lists subcommands and flags in --help in declaration order; sorting them alphabetically would reorder the CLI's help output"
@@ -912,6 +923,10 @@ pub struct BenchArgs {
     /// after the reasoning model and reports findings before/after.
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
+
+    /// Cheap-tier verifier. Agentic falls back to simple without a workspace.
+    #[arg(long, value_enum, default_value = "simple")]
+    pub verify_mode: BenchVerifier,
 
     /// Print the final aggregate as one line of JSON instead of the
     /// human-readable table. Lets you pipe runs into a regression

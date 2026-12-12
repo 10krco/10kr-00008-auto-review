@@ -9,16 +9,13 @@
 //! tracking review-quality regressions over time, comparing local
 //! Ollama models to cloud providers on a fixed corpus.
 
-use crate::cli::BenchArgs;
+use crate::cli::{BenchArgs, BenchVerifier};
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
-use ar_prompts::ReviewOutput;
-use ar_prompts::{
-    fence_nonce, process_nonce_salt, render_review_prompt, system_prompt, ReviewPromptInputs,
-};
+use ar_prompts::{fence_nonce, process_nonce_salt, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
-use ar_review::{generate_with_self_heal, verify_findings, HealConfig};
+use ar_review::{run_review_core, ReviewCoreArgs, VerifyMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -135,10 +132,13 @@ pub struct Fixture {
     /// `owner/repo` the PR belongs to.
     #[serde(default)]
     pub repo_full_name: String,
+    /// Directory containing a post-change snapshot relative to this fixture.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
 }
 
 /// Outcome of replaying one fixture.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "fields keep the order of the per-fixture report row: name, finding counts, latency, then error and label outcome"
@@ -258,7 +258,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
     for path in &fixture_paths {
-        let result = run_one(path, &llm, verifier_enabled).await;
+        let result = run_one(path, &llm, args.verify_mode).await;
         if !args.json {
             print_row(&result);
         }
@@ -515,39 +515,61 @@ fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
     Ok(router)
 }
 
-/// Load, review and (optionally) verify one fixture, recording any
-/// failure in the result instead of aborting the run.
-async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> FixtureResult {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) => {
-            return FixtureResult {
-                name: path.display().to_string(),
-                findings_initial: 0,
-                findings_after_verify: 0,
-                latency_ms: 0,
-                error: Some(format!("read fixture: {err}")),
-                label_match: None,
-            };
-        }
-    };
-    let fixture: Fixture = match serde_json::from_str(&raw) {
+/// Resolve a fixture-relative snapshot without exposing files outside its directory.
+fn workspace_dir(path: &Path, relative: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(relative.is_relative(), "workspace must be relative");
+    let base = path
+        .canonicalize()?
+        .parent()
+        .context("missing fixture directory")?
+        .to_owned();
+    let dir = base
+        .join(relative)
+        .canonicalize()
+        .context("resolve workspace")?;
+    anyhow::ensure!(
+        dir.is_dir() && dir != base && dir.starts_with(&base),
+        "workspace must be a directory beneath the fixture directory"
+    );
+    Ok(dir)
+}
+
+/// Load the fixture and optional snapshot before starting the latency timer.
+fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
+    let raw = fs::read_to_string(path).context("read fixture")?;
+    let fixture: Fixture = serde_json::from_str(&raw).context("parse fixture")?;
+    let workspace = fixture
+        .workspace
+        .as_deref()
+        .map(|dir| workspace_dir(path, dir))
+        .transpose()?;
+    Ok((fixture, workspace))
+}
+
+/// Record a failed fixture without aborting the run.
+async fn run_one(path: &Path, llm: &LlmRouter, requested: BenchVerifier) -> FixtureResult {
+    let (fixture, workspace) = match load_fixture(path) {
         Ok(parsed) => parsed,
         Err(err) => {
             return FixtureResult {
                 name: path.display().to_string(),
-                findings_initial: 0,
-                findings_after_verify: 0,
-                latency_ms: 0,
-                error: Some(format!("parse fixture: {err}")),
-                label_match: None,
-            };
+                error: Some(format!("{err:#}")),
+                ..FixtureResult::default()
+            }
         }
     };
-
+    let mode = match (requested, workspace.as_deref()) {
+        (BenchVerifier::Agentic, Some(_)) => VerifyMode::Agentic,
+        _ => VerifyMode::Simple,
+    };
     let nonce = fence_nonce(&fixture.name, process_nonce_salt());
     let (safe_diff, _) = withhold_credential_hunks(&fixture.diff);
-    let prompt = render_review_prompt(&ReviewPromptInputs {
+    let started = Instant::now();
+    let review = run_review_core(ReviewCoreArgs {
+        llm,
+        min_severity: ReviewSeverity::Note,
+        verify_mode: mode,
+        workspace_path: workspace.as_deref(),
         repo_full_name: &fixture.repo_full_name,
         pr_number: fixture.pr_number,
         pr_title: &fixture.pr_title,
@@ -559,58 +581,24 @@ async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> Fixtur
         repo_context: &fixture.repo_context,
         prior_discussion: "",
         fence_nonce: &nonce,
-    });
-
-    let started = Instant::now();
-    let initial =
-        match generate_with_self_heal(llm, system_prompt(), &prompt, HealConfig::default()).await {
-            Ok(output) => output,
-            Err(err) => {
-                return FixtureResult {
-                    name: fixture.name,
-                    findings_initial: 0,
-                    findings_after_verify: 0,
-                    latency_ms: started.elapsed().as_millis(),
-                    error: Some(format!("review LLM call failed: {err}")),
-                    label_match: None,
-                };
-            }
-        };
-    let findings_initial = initial.findings.len();
-
-    let scored_output = if verifier_enabled {
-        match verify_findings(llm, initial, &safe_diff).await {
-            Ok(output) => output,
-            Err(err) => {
-                return FixtureResult {
-                    name: fixture.name,
-                    findings_initial,
-                    findings_after_verify: findings_initial,
-                    latency_ms: started.elapsed().as_millis(),
-                    error: Some(format!("verifier failed: {err}")),
-                    label_match: None,
-                };
+    })
+    .await;
+    let mut result = FixtureResult {
+        name: fixture.name,
+        latency_ms: started.elapsed().as_millis(),
+        ..FixtureResult::default()
+    };
+    match review {
+        Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
+        Ok(draft) => {
+            result.findings_initial = draft.pre_verify_count;
+            result.findings_after_verify = draft.output.findings.len();
+            if !fixture.expected.is_empty() {
+                result.label_match = Some(score_against_labels(&draft.output, &fixture.expected));
             }
         }
-    } else {
-        initial
-    };
-    let after_verify = scored_output.findings.len();
-
-    let label_match = if fixture.expected.is_empty() {
-        None
-    } else {
-        Some(score_against_labels(&scored_output, &fixture.expected))
-    };
-
-    FixtureResult {
-        name: fixture.name,
-        findings_initial,
-        findings_after_verify: after_verify,
-        latency_ms: started.elapsed().as_millis(),
-        error: None,
-        label_match,
     }
+    result
 }
 
 /// Match the model's findings against the labelled `expected` set
@@ -1405,6 +1393,7 @@ mod tests {
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
             llm_cheap_model: None,
+            verify_mode: BenchVerifier::Simple,
             json: true,
             baseline: None,
             fail_on_regression: false,
