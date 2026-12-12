@@ -443,6 +443,18 @@ pub trait ReviewHost: Send + Sync {
         "forgejo"
     }
 
+    /// Resolve a quote only when its link belongs to this host and pull request.
+    #[inline]
+    fn quoted_comment_id(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _link: &str,
+    ) -> Option<u64> {
+        None
+    }
+
     /// Resolve a previously inventoried bot-owned thread. Return an error
     /// if the mutation or ownership cannot be confirmed.
     #[inline]

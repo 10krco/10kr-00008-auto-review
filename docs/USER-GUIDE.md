@@ -161,10 +161,17 @@ in your Forgejo instance for the exact handle.
 
 Use the eight hexadecimal digits from the finding on this PR. For example,
 `@auto_review fp ar:1234abcd the caller already checks this` records the
-first 500 characters of the optional reason. Omit the ID to list up to ten
-open findings. Missing, unknown and ambiguous IDs leave feedback unchanged.
-A repeat review can post the same finding again. Feedback applies to the
-latest posting. Each person can record each verb once per posting. Repeating
+first 500 characters of the optional reason. An explicit ID selects the
+latest posting of that finding, even in another finding’s thread.
+
+Reply to an inline finding on GitHub or Forgejo with `@auto-review incorrect`
+to select that specific posting. In a Forgejo quote reply, put `incorrect`
+on the first unquoted line below the quote. The link must match this PR on
+the configured Forgejo instance. If the ID or thread cannot be
+resolved uniquely, the bot lists up to ten open findings and records no vote.
+You can also request this list with `@auto-review incorrect` outside a thread.
+
+Each person can record each verb once per posting. Repeating
 a verb leaves the existing feedback and reason unchanged, even after using a
 different verb. PR author feedback takes precedence over other comments.
 Feedback does not create a learning or resolve a host thread.

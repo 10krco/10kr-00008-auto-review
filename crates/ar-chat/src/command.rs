@@ -5,6 +5,19 @@
 
 use ar_index::findings::FeedbackVerb;
 
+/// How to select the posting a feedback command refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackTarget {
+    /// An explicit but unusable marker must never fall back to the thread.
+    Invalid,
+    /// Eight hexadecimal digits from the finding.
+    Marker(String),
+    /// Link supplied by a quote header, verified by the host before use.
+    Quote(String),
+    /// Native thread parent.
+    Reply,
+}
+
 /// What a PR comment asks the bot to do.
 #[expect(
     clippy::module_name_repetitions,
@@ -28,10 +41,10 @@ pub enum ChatCommand {
     DocstringRetired,
     /// Explicit disposition of a finding on this pull request.
     Feedback {
-        /// The eight hex digits displayed in the review.
-        finding_ref: Option<String>,
         /// Optional explanation, limited to 500 characters.
         reason: Option<String>,
+        /// Explicit or inferred posting reference.
+        target: FeedbackTarget,
         /// Canonical disposition.
         verb: FeedbackVerb,
     },
@@ -80,18 +93,31 @@ pub enum ChatCommand {
 )]
 #[inline]
 #[must_use = "parsing has no side effects; the command is the only result"]
-#[expect(
-    clippy::rest_pattern_accessible_field,
-    reason = "Only the feedback variant or selected field matters here"
-)]
 pub fn parse_chat_command(body: &str, bot_name: &str) -> ChatCommand {
     let mention = format!("@{bot_name}");
     let compatibility_mention = (bot_name == "auto-review").then_some("@auto_review");
-    if let Some(correction) = parse_review_correction(body, &mention, compatibility_mention) {
-        if let Some(command @ ChatCommand::Feedback { .. }) =
-            correction.lines().next().map(classify)
+    if let Some((correction, quoted)) =
+        parse_review_correction(body, &mention, compatibility_mention)
+    {
+        if let Some(ChatCommand::Feedback {
+            verb,
+            target: parsed,
+            reason,
+        }) = correction.lines().next().map(classify)
         {
-            return command;
+            let target = match parsed {
+                FeedbackTarget::Reply => {
+                    quoted.map_or(FeedbackTarget::Invalid, FeedbackTarget::Quote)
+                }
+                FeedbackTarget::Marker(_) | FeedbackTarget::Invalid | FeedbackTarget::Quote(_) => {
+                    parsed
+                }
+            };
+            return ChatCommand::Feedback {
+                verb,
+                target,
+                reason,
+            };
         }
         return ChatCommand::ReviewCorrection(correction);
     }
@@ -145,14 +171,16 @@ fn parse_review_correction(
     body: &str,
     mention: &str,
     compatibility_mention: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let mut lines = body.lines();
     let first = lines.next()?.trim();
     let after =
         strip_mention(first, mention).or_else(|| strip_mention(first, compatibility_mention?))?;
-    if !after.trim_start().starts_with("wrote in ") {
-        return None;
-    }
+    let link = after
+        .strip_prefix(char::is_whitespace)?
+        .trim_start()
+        .strip_prefix("wrote in ")?;
+    let quoted = link.strip_suffix(':').map(str::to_owned);
     // Any quote-reply to a bot finding with non-empty prose is a correction.
     // We deliberately do NOT gate on a hardcoded keyword list here — whether
     // the reply asks for approval, disputes a finding, or just asks a question
@@ -170,7 +198,7 @@ fn parse_review_correction(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    (!correction.is_empty()).then_some(correction)
+    (!correction.is_empty()).then_some((correction, quoted))
 }
 
 /// Punctuation that may separate the mention from the command.
@@ -224,19 +252,17 @@ fn classify(rest: &str) -> ChatCommand {
 /// Only an exact marker in the argument position can select a finding.
 fn feedback(verb: FeedbackVerb, tail: &str) -> ChatCommand {
     let (first, rest) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
-    let finding_ref = first
-        .to_ascii_lowercase()
-        .strip_prefix("ar:")
-        .filter(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(str::to_owned);
-    let reason = if finding_ref.is_some() {
-        rest.trim()
-    } else {
-        tail
+    let marker = first.to_ascii_lowercase();
+    let (target, reason) = match marker.strip_prefix("ar:") {
+        Some(id) if id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            (FeedbackTarget::Marker(id.to_owned()), rest.trim())
+        }
+        Some(_) => (FeedbackTarget::Invalid, tail),
+        None => (FeedbackTarget::Reply, tail),
     };
     ChatCommand::Feedback {
         verb,
-        finding_ref,
+        target,
         reason: (!reason.is_empty()).then(|| reason.chars().take(500).collect()),
     }
 }
@@ -502,6 +528,17 @@ mod tests {
     }
 
     #[test]
+    fn quoted_feedback_requires_a_mention_boundary() {
+        assert_eq!(
+            parse_chat_command(
+                "@auto-reviewwrote in https://git/o/r/pulls/42#issuecomment-101:\nincorrect",
+                "auto-review"
+            ),
+            ChatCommand::NotMentioned
+        );
+    }
+
+    #[test]
     fn explicit_feedback_is_never_a_question_or_correction() {
         for (verb, aliases) in [
             (FeedbackVerb::Addressed, &["addressed"][..]),
@@ -521,7 +558,7 @@ mod tests {
                         parse_chat_command(&body, "auto-review"),
                         ChatCommand::Feedback {
                             verb,
-                            finding_ref: Some("1234abcd".into()),
+                            target: FeedbackTarget::Marker("1234abcd".into()),
                             reason: Some("\u{e9}".repeat(500)),
                         }
                     );
@@ -546,7 +583,7 @@ mod tests {
             assert!(matches!(
                 parse(&format!("@auto_review fp {tail}")),
                 ChatCommand::Feedback {
-                    finding_ref: None,
+                    target: FeedbackTarget::Reply | FeedbackTarget::Invalid,
                     ..
                 }
             ));
