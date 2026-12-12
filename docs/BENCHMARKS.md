@@ -31,7 +31,8 @@ Fixtures without a workspace fall back to simple verification. Both modes
 skip verification when no cheap model is configured.
 
 `--json` emits one line with aggregate fields and a `results` array. Each
-result records the selected `verify_mode_used` after fallback. Per-fixture
+result records the selected `verify_mode_used` after fallback, or `null`
+when the cheap model is disabled or the fixture fails to load. Per-fixture
 and aggregate `estimated_cost_usd` sum token costs from the built-in price
 table, including verifier calls. A failed fixture, missing usage or
 unpriced model makes that fixture's cost and the run total `null`.

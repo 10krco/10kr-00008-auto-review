@@ -5,6 +5,8 @@ use core::error::Error;
 use core::time::Duration;
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::process::Command;
 use tempfile::tempdir;
 use tokio::task::spawn_blocking;
@@ -125,11 +127,15 @@ async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_millis(12))
                 .set_body_json(
-                    json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[]}"#}}]}),
+                    json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]}"#}}]}),
                 ),
         )
         .mount(&server)
         .await;
+    Mock::given(body_partial_json(json!({"model":"gpt-4o-mini"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":r#"{"verdicts":[{"finding_index":0,"keep":false}]}"#}}]})))
+        .expect(1)
+        .mount(&server).await;
     let url = server.uri();
     let output = spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_auto-review"))
@@ -165,6 +171,8 @@ async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error
     );
     let report: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(report["successes"], 1);
+    assert_eq!(report["total_findings_initial"], 1);
+    assert_eq!(report["total_findings_after_verify"], 0);
     assert_eq!(report.get("estimated_cost_usd"), Some(&Value::Null));
     assert_eq!(
         report["results"][0].get("estimated_cost_usd"),
@@ -175,5 +183,77 @@ async fn bench_falls_back_and_obeys_latency_budget() -> Result<(), Box<dyn Error
         report["comparison"].get("estimated_cost_usd_delta"),
         Some(&Value::Null)
     );
+    Ok(())
+}
+
+/// Invalid snapshots never reach the provider, and no cheap tier means no verifier.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::default_numeric_fallback,
+    reason = "The CLI result array follows sorted fixture names. Setup errors propagate separately."
+)]
+async fn bench_without_cheap_model_skips_verification() -> Result<(), Box<dyn Error + Send + Sync>>
+{
+    let root = tempdir()?;
+    let fixtures = root.path().join("fixtures");
+    fs::create_dir_all(fixtures.join("workspace"))?;
+    fs::create_dir_all(root.path().join("outside"))?;
+    #[cfg(unix)]
+    symlink(root.path().join("outside"), fixtures.join("link"))?;
+    for (name, workspace) in [
+        ("a", "workspace"),
+        ("b", "../outside"),
+        #[cfg(unix)]
+        ("c", "link"),
+    ] {
+        fs::write(fixtures.join(format!("{name}.json")),json!({"name":name,"pr_title":"Change","workspace":workspace,"diff":"+line","changed_files":["caller.py"]}).to_string())?;
+    }
+    let server = MockServer::start().await;
+    Mock::given(body_partial_json(json!({"model":"gpt-4o"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[]}"#}}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .args([
+                "bench",
+                "run",
+                "--json",
+                "--llm-model",
+                "gpt-4o",
+                "--llm-base-url",
+                &url,
+                "--verify-mode",
+                "agentic",
+            ])
+            .arg(fixtures)
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL")
+            .output()
+    })
+    .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["successes"], 1);
+    assert_eq!(report["failures"], if cfg!(unix) { 2 } else { 1 });
+    let rows = &report["results"];
+    assert!(rows[1]["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("beneath")));
+    #[cfg(unix)]
+    assert!(rows[2]["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("beneath")));
+    assert_eq!(rows[0].get("verify_mode_used"), Some(&Value::Null));
     Ok(())
 }

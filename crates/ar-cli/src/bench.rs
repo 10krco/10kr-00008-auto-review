@@ -277,7 +277,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
     for path in &fixture_paths {
-        let result = run_one(path, &llm, args.verify_mode).await;
+        let result = run_one(path, &llm, verifier_enabled.then_some(args.verify_mode)).await;
         if !args.json {
             print_row(&result);
         }
@@ -602,7 +602,7 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
 }
 
 /// Record a failed fixture without aborting the run.
-async fn run_one(path: &Path, llm: &LlmRouter, requested: BenchVerifier) -> FixtureResult {
+async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>) -> FixtureResult {
     let (fixture, workspace) = match load_fixture(path) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -614,7 +614,7 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: BenchVerifier) -> Fixt
         }
     };
     let mode = match (requested, workspace.as_deref()) {
-        (BenchVerifier::Agentic, Some(_)) => VerifyMode::Agentic,
+        (Some(BenchVerifier::Agentic), Some(_)) => VerifyMode::Agentic,
         _ => VerifyMode::Simple,
     };
     let nonce = fence_nonce(&fixture.name, process_nonce_salt());
@@ -641,7 +641,7 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: BenchVerifier) -> Fixt
     let mut result = FixtureResult {
         name: fixture.name,
         latency_ms: started.elapsed().as_millis(),
-        verify_mode_used: Some(match mode {
+        verify_mode_used: requested.map(|_| match mode {
             VerifyMode::Agentic => BenchVerifier::Agentic,
             VerifyMode::Simple => BenchVerifier::Simple,
         }),
@@ -941,7 +941,7 @@ mod tests {
                     model: "gpt-4o-mini",
                 }),
             );
-        let result = run_one(&path, &llm, BenchVerifier::Agentic).await;
+        let result = run_one(&path, &llm, Some(BenchVerifier::Agentic)).await;
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(
             result.label_match.as_ref().map(|labels| labels.matched),
