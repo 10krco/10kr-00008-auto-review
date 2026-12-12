@@ -10,17 +10,33 @@
 //! Ollama models to cloud providers on a fixed corpus.
 
 use crate::cli::{BenchArgs, BenchVerifier};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
 use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
-use ar_prompts::{fence_nonce, process_nonce_salt, ReviewOutput, ReviewSeverity};
+use ar_prompts::{fence_nonce, process_nonce_salt, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::ignored::withhold_credential_hunks;
-use ar_review::{run_review_core, ReviewCoreArgs, VerifyMode};
+use ar_review::review_core::{benchmark_review, FindingInput};
+use ar_review::{ReviewCoreArgs, VerifyMode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Fixture names are unique within a recording.
+type Recordings = BTreeMap<String, Recording>;
+
+/// State shared by fixtures in a single benchmark run.
+enum Findings<'path> {
+    /// Ordinary benchmark.
+    Generate,
+    /// New recording path and pending results.
+    Record(&'path Path, Recordings),
+    /// Remaining recorded findings.
+    Replay(Recordings),
+}
 
 /// Run-level summary of a bench run; also the `--json` output and the
 /// `--baseline` input format.
@@ -109,6 +125,9 @@ pub struct ExpectedFinding {
 /// ground-truth labels.
 #[derive(Debug, Deserialize, Default)]
 pub struct Fixture {
+    /// Valid locations that count toward neither precision nor recall.
+    #[serde(default)]
+    pub also_valid: Vec<ExpectedFinding>,
     /// Changed file paths, as the orchestrator would list them.
     #[serde(default)]
     pub changed_files: Vec<String>,
@@ -213,6 +232,15 @@ struct LabelScore {
     recall: f64,
 }
 
+/// Verifier input for a particular revision of a fixture.
+#[derive(Deserialize, Serialize)]
+struct Recording {
+    /// Reject stale inputs after a diff changes.
+    diff_sha256: String,
+    /// Ordered findings before the verifier sees them.
+    findings: Vec<ReviewFinding>,
+}
+
 /// Keep aggregate keys at the top level so reports remain usable as baselines.
 #[derive(Serialize)]
 struct Report<'run> {
@@ -224,6 +252,77 @@ struct Report<'run> {
     comparison: Option<&'run Comparison>,
     /// One entry per fixture, including errors.
     results: &'run [FixtureResult],
+}
+
+impl<'path> Findings<'path> {
+    /// Save only a complete run, preserving any existing file.
+    fn finish(self, results: &[FixtureResult]) -> Result<()> {
+        if let Self::Record(path, records) = self {
+            if let Some(error) = results.iter().find_map(|row| row.error.as_ref()) {
+                anyhow::bail!("cannot save an incomplete recording: {error}");
+            }
+            let file = fs::File::create_new(path).context("create findings recording")?;
+            serde_json::to_writer_pretty(file, &records).context("write findings recording")?;
+        }
+        Ok(())
+    }
+
+    /// Bind one fixture to exactly one recording entry.
+    fn input(&mut self, fixture: &Fixture) -> Result<FindingInput<'_>> {
+        let name = &fixture.name;
+        let digest = || hex::encode(Sha256::digest(fixture.diff.as_bytes()));
+        match *self {
+            Self::Generate => Ok(FindingInput::Generate),
+            Self::Record(_, ref mut records) => {
+                anyhow::ensure!(
+                    !records.contains_key(name),
+                    "duplicate fixture name: {name}"
+                );
+                let record = records.entry(name.clone()).or_insert_with(|| Recording {
+                    diff_sha256: digest(),
+                    findings: Vec::new(),
+                });
+                Ok(FindingInput::Record(&mut record.findings))
+            }
+            Self::Replay(ref mut records) => {
+                let record = records
+                    .remove(name)
+                    .with_context(|| format!("no unused recording for {name}"))?;
+                anyhow::ensure!(
+                    record.diff_sha256 == digest(),
+                    "fixture diff changed: {name}"
+                );
+                Ok(FindingInput::Replay(record.findings))
+            }
+        }
+    }
+
+    /// Read the archive once and exclude it from fixture discovery.
+    fn open(args: &'path BenchArgs, paths: &mut Vec<PathBuf>) -> Result<Self> {
+        if let Some(path) = args.replay_findings.as_deref() {
+            anyhow::ensure!(
+                args.llm_cheap_model
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty()),
+                "set --llm-cheap-model (LLM_CHEAP_MODEL) for replay"
+            );
+            let file = path.canonicalize().context("locate findings recording")?;
+            paths.retain(|fixture| fixture.canonicalize().ok().as_ref() != Some(&file));
+            let bytes = fs::read(file).context("read findings recording")?;
+            return Ok(Self::Replay(
+                serde_json::from_slice(&bytes).context("parse findings recording")?,
+            ));
+        }
+        if let Some(path) = args.record_findings.as_deref() {
+            anyhow::ensure!(
+                !path.try_exists()?,
+                "recording already exists: {}",
+                path.display()
+            );
+            return Ok(Self::Record(path, Recordings::new()));
+        }
+        Ok(Self::Generate)
+    }
 }
 
 impl Comparison {
@@ -249,7 +348,8 @@ impl Comparison {
 /// `bench run`: replay every fixture, print per-fixture rows and the
 /// aggregate (or the JSON aggregate), and compare against a baseline.
 pub async fn run(args: BenchArgs) -> Result<()> {
-    let fixture_paths = expand_fixture_paths(&args.fixtures)?;
+    let mut fixture_paths = expand_fixture_paths(&args.fixtures)?;
+    let mut findings = Findings::open(&args, &mut fixture_paths)?;
     if fixture_paths.is_empty() {
         anyhow::bail!("no fixtures matched the supplied paths");
     }
@@ -287,13 +387,20 @@ pub async fn run(args: BenchArgs) -> Result<()> {
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixture_paths.len());
     for path in &fixture_paths {
-        let result = run_one(path, &llm, verifier_enabled.then_some(args.verify_mode)).await;
+        let result = run_one(
+            path,
+            &llm,
+            verifier_enabled.then_some(args.verify_mode),
+            &mut findings,
+        )
+        .await?;
         if !args.json {
             print_row(&result);
         }
         results.push(result);
     }
 
+    findings.finish(&results)?;
     let aggregate = aggregate(&results);
     let comparison = baseline.as_ref().map(|prior| compare(prior, &aggregate));
 
@@ -603,18 +710,24 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Option<PathBuf>)> {
     Ok((fixture, workspace))
 }
 
-/// Record a failed fixture without aborting the run.
-async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>) -> FixtureResult {
+/// Keep normal fixture failures in the report. Recording mismatches abort comparisons.
+async fn run_one(
+    path: &Path,
+    llm: &LlmRouter,
+    requested: Option<BenchVerifier>,
+    findings: &mut Findings<'_>,
+) -> Result<FixtureResult> {
     let (fixture, workspace) = match load_fixture(path) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return FixtureResult {
+            return Ok(FixtureResult {
                 name: path.display().to_string(),
                 error: Some(format!("{err:#}")),
                 ..FixtureResult::default()
-            }
+            })
         }
     };
+    let verifier_input = findings.input(&fixture)?;
     let mode = match (requested, workspace.as_deref()) {
         (Some(BenchVerifier::Agentic), Some(_)) => VerifyMode::Agentic,
         _ => VerifyMode::Simple,
@@ -622,23 +735,26 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>)
     let nonce = fence_nonce(&fixture.name, process_nonce_salt());
     let (safe_diff, _) = withhold_credential_hunks(&fixture.diff);
     let started = Instant::now();
-    let review = run_review_core(ReviewCoreArgs {
-        llm,
-        min_severity: ReviewSeverity::Note,
-        verify_mode: mode,
-        workspace_path: workspace.as_deref(),
-        repo_full_name: &fixture.repo_full_name,
-        pr_number: fixture.pr_number,
-        pr_title: &fixture.pr_title,
-        pr_body: &fixture.pr_body,
-        diff: &safe_diff,
-        changed_files: &fixture.changed_files,
-        previous_review_sha: None,
-        guidelines: &fixture.guidelines,
-        repo_context: &fixture.repo_context,
-        prior_discussion: "",
-        fence_nonce: &nonce,
-    })
+    let review = benchmark_review(
+        ReviewCoreArgs {
+            llm,
+            min_severity: ReviewSeverity::Note,
+            verify_mode: mode,
+            workspace_path: workspace.as_deref(),
+            repo_full_name: &fixture.repo_full_name,
+            pr_number: fixture.pr_number,
+            pr_title: &fixture.pr_title,
+            pr_body: &fixture.pr_body,
+            diff: &safe_diff,
+            changed_files: &fixture.changed_files,
+            previous_review_sha: None,
+            guidelines: &fixture.guidelines,
+            repo_context: &fixture.repo_context,
+            prior_discussion: "",
+            fence_nonce: &nonce,
+        },
+        verifier_input,
+    )
     .await;
     let mut result = FixtureResult {
         name: fixture.name,
@@ -652,6 +768,14 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>)
     match review {
         Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
         Ok(draft) => {
+            // Production keeps candidates on provider failure. A replay with no
+            // successful completion cannot be compared as a zero-cost verdict.
+            if matches!(findings, Findings::Replay(_))
+                && draft.pre_verify_count > 0
+                && draft.usage.is_empty()
+            {
+                anyhow::bail!("no verifier response for {}", result.name);
+            }
             result.findings_initial = draft.pre_verify_count;
             result.findings_after_verify = draft.post_verify_count;
             let prices = default_openai_price_table();
@@ -667,19 +791,27 @@ async fn run_one(path: &Path, llm: &LlmRouter, requested: Option<BenchVerifier>)
                 })
                 .sum();
             if !fixture.expected.is_empty() {
-                result.label_match = Some(score_against_labels(&draft.output, &fixture.expected));
+                result.label_match = Some(score_against_labels(
+                    &draft.output,
+                    &fixture.expected,
+                    &fixture.also_valid,
+                ));
             }
         }
     }
-    result
+    Ok(result)
 }
 
 /// Match the model's findings against the labelled `expected` set
 /// by (path, line) coordinates. A model finding is "matched" if it
 /// shares a (path, line) with some expected entry that hasn't been
-/// claimed yet; otherwise it's "spurious". Expected entries that
+/// claimed yet. Other findings are spurious unless listed in `also_valid`. Expected entries that
 /// nothing claimed are "missed".
-fn score_against_labels(output: &ReviewOutput, expected: &[ExpectedFinding]) -> LabelMatch {
+fn score_against_labels(
+    output: &ReviewOutput,
+    expected: &[ExpectedFinding],
+    also_valid: &[ExpectedFinding],
+) -> LabelMatch {
     let mut claimed: Vec<bool> = vec![false; expected.len()];
     let mut matched: usize = 0;
     let mut spurious: usize = 0;
@@ -694,7 +826,12 @@ fn score_against_labels(output: &ReviewOutput, expected: &[ExpectedFinding]) -> 
         if let Some((_, taken)) = hit {
             *taken = true;
             matched = matched.saturating_add(1);
-        } else {
+            continue;
+        }
+        if !also_valid
+            .iter()
+            .any(|label| label.path == finding.path && label.line == finding.line_start)
+        {
             spurious = spurious.saturating_add(1);
         }
     }
@@ -926,6 +1063,58 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Test setup propagates errors before asserting the score."
+    )]
+    async fn bench_loader_excludes_also_valid_from_precision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("labels.json");
+        fs::write(
+            &path,
+            r#"{"name":"labels","pr_title":"test","diff":"+after","changed_files":["caller.rs"],"expected":[{"path":"caller.rs","line":5}],"also_valid":[{"path":"caller.rs","line":4}]}"#,
+        )?;
+        let llm = LlmRouter::new().with(
+            ModelTier::Reasoning,
+            Arc::new(CannedProvider { model: "gpt-4o" }),
+        );
+        let labels = run_one(&path, &llm, None, &mut Findings::Generate)
+            .await?
+            .label_match
+            .context("labels")?;
+        assert_eq!((labels.matched, labels.missed, labels.spurious), (0, 1, 0));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Fixture reads propagate errors before asserting the schema."
+    )]
+    fn bench_ships_labelled_workspaces() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/fixtures");
+        for case in [
+            "caller-contract",
+            "module-invariant",
+            "trait-implementation",
+            "config-consumer",
+            "lock-order",
+        ] {
+            let (fixture, workspace) = load_fixture(&root.join(case).join("fixture.json"))?;
+            assert!(workspace.is_some());
+            assert_eq!(fixture.expected.len(), 1);
+            for label in fixture.expected {
+                assert!(fixture.changed_files.contains(&label.path));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Generation without a recording cannot encounter a recording mismatch."
+    )]
     async fn bench_cross_file_null_return() {
         const BASELINE: f64 = 0.000_671;
         const CHEAP_CALL: f64 = 0.000_021;
@@ -943,7 +1132,14 @@ mod tests {
                     model: "gpt-4o-mini",
                 }),
             );
-        let result = run_one(&path, &llm, Some(BenchVerifier::Agentic)).await;
+        let result = run_one(
+            &path,
+            &llm,
+            Some(BenchVerifier::Agentic),
+            &mut Findings::Generate,
+        )
+        .await
+        .expect("generate");
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(
             result.label_match.as_ref().map(|labels| labels.matched),
@@ -1315,7 +1511,7 @@ mod tests {
                 note: "model didn't see this".into(),
             },
         ];
-        let label_match = score_against_labels(&output, &expected);
+        let label_match = score_against_labels(&output, &expected, &[]);
         // First model finding matches first expected. Second model
         // finding is spurious. Second expected is missed.
         assert_eq!(label_match.expected, 2);
@@ -1362,7 +1558,7 @@ mod tests {
             line: 1,
             note: String::new(),
         }];
-        let label_match = score_against_labels(&output, &expected);
+        let label_match = score_against_labels(&output, &expected, &[]);
         assert_eq!(label_match.matched, 1);
         assert_eq!(label_match.spurious, 1);
         assert_eq!(label_match.missed, 0);
@@ -1549,6 +1745,8 @@ mod tests {
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
             llm_cheap_model: None,
+            record_findings: None,
+            replay_findings: None,
             verify_mode: BenchVerifier::Simple,
             latency_budget_ms: 5000,
             json: true,

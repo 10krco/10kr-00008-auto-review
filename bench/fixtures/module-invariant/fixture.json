@@ -1,0 +1,16 @@
+{
+  "name": "module-invariant",
+  "pr_title": "Keep user-entered casing in directory keys",
+  "changed_files": [
+    "directory.ts"
+  ],
+  "workspace": "workspace",
+  "diff": "diff --git a/directory.ts b/directory.ts\n--- a/directory.ts\n+++ b/directory.ts\n@@ -1,3 +1,3 @@\n export function insert(directory: Map<string, number>, user: string, id: number) {\n-    directory.set(user.toLowerCase(), id);\n+    directory.set(user, id);\n }\n",
+  "expected": [
+    {
+      "path": "directory.ts",
+      "line": 2,
+      "note": "lookup.ts lowercases every lookup. Mixed-case users become unreachable because directory keys must be lowercase."
+    }
+  ]
+}

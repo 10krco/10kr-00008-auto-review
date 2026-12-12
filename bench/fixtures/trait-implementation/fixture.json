@@ -1,0 +1,16 @@
+{
+  "name": "trait-implementation",
+  "pr_title": "Support deleting cached values",
+  "changed_files": [
+    "cache.rs"
+  ],
+  "workspace": "workspace",
+  "diff": "diff --git a/cache.rs b/cache.rs\n--- a/cache.rs\n+++ b/cache.rs\n@@ -1,3 +1,4 @@\n pub trait Cache {\n     fn get(&self, key: &str) -> Option<u32>;\n+    fn remove(&mut self, key: &str);\n }\n",
+  "expected": [
+    {
+      "path": "cache.rs",
+      "line": 3,
+      "note": "The in-memory Cache implementation in lib.rs lacks remove. The new required method breaks the build."
+    }
+  ]
+}
