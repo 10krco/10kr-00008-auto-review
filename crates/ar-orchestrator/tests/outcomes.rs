@@ -1147,3 +1147,126 @@ async fn judge_superseded_comparison_cannot_reserve_or_publish() -> Result<(), B
     );
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::default_numeric_fallback,
+    reason = "assert persisted reactions using JSON wire numbers"
+)]
+async fn github_finding_reactions_preserve_feedback_and_survive_errors(
+) -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    // Feedback can arrive after close reconciliation has claimed a head
+    // but before the automatic evaluator has saved a verdict.
+    store.begin_evaluation(&pr, "last", "merged").await?;
+    store
+        .record_feedback(
+            &FindingKey {
+                finding_id: "gone".into(),
+                review_id: 1,
+            },
+            &Feedback {
+                actor_is_author: true,
+                actor_login: "author".into(),
+                created_at: 11,
+                reason: None,
+                source_comment_id: 8,
+                verb: FeedbackVerb::Addressed,
+            },
+        )
+        .await?;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"slug":"reviewer","id":1})),
+        )
+        .mount(&server)
+        .await;
+    for (name, id, response) in [
+        (
+            "gone",
+            44,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"content":"heart","user":{"login":"alice"}},
+                {"content":"hooray","user":{"login":"alice"}},
+                {"content":"rocket","user":{"login":"bob"}},
+                {"content":"confused","user":{"login":"bob"}},
+                {"content":"eyes","user":{"login":"bob"}},
+                {"content":"+1","user":{"login":"Reviewer[bot]"}}
+            ])),
+        ),
+        ("near", 45, ResponseTemplate::new(403)),
+    ] {
+        store
+            .set_comment_id(
+                &FindingKey {
+                    finding_id: name.into(),
+                    review_id: 1,
+                },
+                id,
+            )
+            .await?;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/pulls/comments/{id}/reactions")))
+            .and(header("authorization", "Bearer installation"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    let rows = store.findings_for_pr(&pr).await?;
+    let feedback = rows
+        .iter()
+        .find(|row| row.comment_id == Some(44))
+        .ok_or("missing feedback")?;
+    assert_eq!(feedback.outcome, "addressed");
+    assert_eq!(
+        (
+            feedback.reactions_positive,
+            feedback.reactions_negative,
+            feedback.thread_resolved
+        ),
+        (3, 1, None)
+    );
+    let near = rows
+        .iter()
+        .find(|row| row.comment_id == Some(45))
+        .ok_or("missing finding")?;
+    assert_eq!((near.reactions_positive, near.reactions_negative), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finding_reactions_storage_failure_preserves_evaluation() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("signals.sqlite");
+    let store = ar_index::SqliteFindingStore::open(&db).await?;
+    let pr = populate(&store).await?;
+    store
+        .set_comment_id(
+            &FindingKey {
+                finding_id: "near".into(),
+                review_id: 1,
+            },
+            45,
+        )
+        .await?;
+    let pool = sqlx::SqlitePool::connect(db.to_str().ok_or("path")?).await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_sample BEFORE UPDATE OF reactions_positive ON review_findings
+                BEGIN SELECT RAISE(FAIL, 'sample rejected'); END",
+    )
+    .execute(&pool)
+    .await?;
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    Ok(())
+}

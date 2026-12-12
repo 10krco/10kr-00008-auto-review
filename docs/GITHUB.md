@@ -34,6 +34,11 @@ GitHub Apps → New GitHub App**) or under your user account.
   | Commit statuses | Read & write | read CI statuses and publish `auto_review` |
   | Metadata | Read | required by GitHub |
 
+  GitHub lists **Pull requests: Read** as sufficient to
+  [list reactions on review comments](https://docs.github.com/en/rest/reactions/reactions#list-reactions-for-a-pull-request-review-comment).
+  The existing grant covers this request. This is based on GitHub's
+  documentation and has not been tested with a read-only installation.
+
 - **Subscribe to events:** *Pull request* for automatic review, plus
   *Issue comment* and *Pull request review comment* for chat commands.
   *Pull request* also delivers close and merge events for finding evaluation.

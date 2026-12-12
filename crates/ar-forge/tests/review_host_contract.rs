@@ -190,6 +190,9 @@ async fn default_inline_review_comments_is_an_error() {
     host.list_inline_review_comments("owner", "repo", 7)
         .await
         .expect_err("unsupported hosts cannot report an empty inventory");
+    host.list_comment_reactions("owner", "repo", 7)
+        .await
+        .expect_err("unsupported reactions must be distinguishable from an empty list");
 }
 
 #[tokio::test]
