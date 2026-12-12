@@ -768,13 +768,8 @@ async fn run_one(
     match review {
         Err(err) => result.error = Some(format!("review LLM call failed: {err}")),
         Ok(draft) => {
-            // Production keeps candidates on provider failure. A replay with no
-            // successful completion cannot be compared as a zero-cost verdict.
-            if matches!(findings, Findings::Replay(_))
-                && draft.pre_verify_count > 0
-                && draft.usage.is_empty()
-            {
-                anyhow::bail!("no verifier response for {}", result.name);
+            if matches!(findings, Findings::Replay(_)) && !draft.verification_complete {
+                anyhow::bail!("incomplete verifier verdicts for {}", result.name);
             }
             result.findings_initial = draft.pre_verify_count;
             result.findings_after_verify = draft.post_verify_count;

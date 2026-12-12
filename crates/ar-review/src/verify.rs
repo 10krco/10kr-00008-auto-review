@@ -23,6 +23,8 @@ use std::collections::HashSet;
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) struct Verification {
+    /// Every candidate, regardless of severity, received exactly one verdict.
+    pub complete: bool,
     /// Output after dropping contradicted findings.
     pub output: ReviewOutput,
     /// Retained blockers with no positive verifier verdict.
@@ -38,7 +40,11 @@ impl Verification {
             .filter(|finding| finding.severity == ReviewSeverity::Error)
             .cloned()
             .collect();
-        Self { output, uncertain }
+        Self {
+            complete: output.findings.is_empty(),
+            output,
+            uncertain,
+        }
     }
 }
 
@@ -126,6 +132,9 @@ fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Ver
         .filter(|verdict| verdict.keep)
         .map(|verdict| verdict.finding_index)
         .collect();
+    let complete = verdicts.len() == output.findings.len()
+        && (0..output.findings.len())
+            .all(|index| dropped_indices.contains(&index) || kept_indices.contains(&index));
     let mut uncertain = Vec::new();
     let kept: Vec<_> = output
         .findings
@@ -157,6 +166,7 @@ fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Ver
             ..output
         },
         uncertain,
+        complete,
     }
 }
 

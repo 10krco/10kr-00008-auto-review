@@ -144,10 +144,12 @@ pub(super) async fn verify_agentic_with_evidence(
     let mut kept: Vec<ReviewFinding> = Vec::with_capacity(findings.len());
     let mut dropped: usize = 0;
     let mut uncertain = Vec::new();
+    let mut complete = true;
     for finding in findings {
         match verify_one(router, &finding, workspace_path, diff, DEFAULT_MAX_TURNS).await {
             Verdict::Keep => kept.push(finding),
             Verdict::Uncertain => {
+                complete = false;
                 if finding.severity == ReviewSeverity::Error {
                     uncertain.push(finding.clone());
                 }
@@ -172,6 +174,7 @@ pub(super) async fn verify_agentic_with_evidence(
             findings: kept,
         },
         uncertain,
+        complete,
     }
 }
 

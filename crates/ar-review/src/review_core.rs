@@ -94,6 +94,8 @@ pub struct ReviewDraft {
     pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
     pub usage: Vec<ReviewUsageEntry>,
+    /// Whether all candidates received a verdict, including non-blockers.
+    pub verification_complete: bool,
     /// `pre_verify_count - post_verify_count`, saturating.
     pub verifier_dropped: usize,
 }
@@ -208,6 +210,7 @@ async fn run_stages(
     Ok(ReviewDraft {
         output,
         uncertain: verification.uncertain,
+        verification_complete: verification.complete,
         pre_verify_count,
         post_verify_count,
         verifier_dropped: pre_verify_count.saturating_sub(post_verify_count),

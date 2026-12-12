@@ -141,7 +141,9 @@ to `diff_sha256` and `findings`. Treat it like review data and replay only
 trusted recordings. Replay requires a cheap model, checks the name and
 diff digest, skips generation and charges only verifier calls. Keep the
 workspace, labels and provider settings fixed across each pair. A missing
-workspace still selects simple verification.
+workspace still selects simple verification. Replay stops if any candidate
+lacks a verdict, even after a successful tool call. Retry that trial with the
+same recording once the verifier is available.
 
 ## Decision protocol
 
