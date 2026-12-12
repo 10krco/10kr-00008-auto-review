@@ -12,8 +12,10 @@ pub enum FeedbackTarget {
     Invalid,
     /// Eight hexadecimal digits from the finding.
     Marker(String),
-    /// Native thread parent, or the quoted Forgejo comment when absent.
-    Reply(Option<u64>),
+    /// Link supplied by a quote header, verified by the host before use.
+    Quote(String),
+    /// Native thread parent.
+    Reply,
 }
 
 /// What a PR comment asks the bot to do.
@@ -91,27 +93,31 @@ pub enum ChatCommand {
 )]
 #[inline]
 #[must_use = "parsing has no side effects; the command is the only result"]
-#[expect(
-    clippy::rest_pattern_accessible_field,
-    reason = "Only the feedback variant or selected field matters here"
-)]
 pub fn parse_chat_command(body: &str, bot_name: &str) -> ChatCommand {
     let mention = format!("@{bot_name}");
     let compatibility_mention = (bot_name == "auto-review").then_some("@auto_review");
     if let Some((correction, quoted)) =
         parse_review_correction(body, &mention, compatibility_mention)
     {
-        if let Some(mut command @ ChatCommand::Feedback { .. }) =
-            correction.lines().next().map(classify)
+        if let Some(ChatCommand::Feedback {
+            verb,
+            target: parsed,
+            reason,
+        }) = correction.lines().next().map(classify)
         {
-            if let &mut ChatCommand::Feedback {
-                target: FeedbackTarget::Reply(ref mut anchor),
-                ..
-            } = &mut command
-            {
-                *anchor = quoted;
-            }
-            return command;
+            let target = match parsed {
+                FeedbackTarget::Reply => {
+                    quoted.map_or(FeedbackTarget::Invalid, FeedbackTarget::Quote)
+                }
+                FeedbackTarget::Marker(_) | FeedbackTarget::Invalid | FeedbackTarget::Quote(_) => {
+                    parsed
+                }
+            };
+            return ChatCommand::Feedback {
+                verb,
+                target,
+                reason,
+            };
         }
         return ChatCommand::ReviewCorrection(correction);
     }
@@ -165,7 +171,7 @@ fn parse_review_correction(
     body: &str,
     mention: &str,
     compatibility_mention: Option<&str>,
-) -> Option<(String, Option<u64>)> {
+) -> Option<(String, Option<String>)> {
     let mut lines = body.lines();
     let first = lines.next()?.trim();
     let after =
@@ -174,18 +180,7 @@ fn parse_review_correction(
         .strip_prefix(char::is_whitespace)?
         .trim_start()
         .strip_prefix("wrote in ")?;
-    let quoted = link
-        .strip_suffix(':')
-        .and_then(|url| url.split_once("#issuecomment-"))
-        .filter(|&(url, id)| {
-            url.strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .is_some_and(|path| !path.is_empty() && !path.starts_with('/'))
-                && !url.contains(char::is_whitespace)
-                && !url.contains('#')
-                && id.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        .and_then(|(_, id)| id.parse().ok());
+    let quoted = link.strip_suffix(':').map(str::to_owned);
     // Any quote-reply to a bot finding with non-empty prose is a correction.
     // We deliberately do NOT gate on a hardcoded keyword list here — whether
     // the reply asks for approval, disputes a finding, or just asks a question
@@ -263,7 +258,7 @@ fn feedback(verb: FeedbackVerb, tail: &str) -> ChatCommand {
             (FeedbackTarget::Marker(id.to_owned()), rest.trim())
         }
         Some(_) => (FeedbackTarget::Invalid, tail),
-        None => (FeedbackTarget::Reply(None), tail),
+        None => (FeedbackTarget::Reply, tail),
     };
     ChatCommand::Feedback {
         verb,
@@ -588,7 +583,7 @@ mod tests {
             assert!(matches!(
                 parse(&format!("@auto_review fp {tail}")),
                 ChatCommand::Feedback {
-                    target: FeedbackTarget::Reply(None) | FeedbackTarget::Invalid,
+                    target: FeedbackTarget::Reply | FeedbackTarget::Invalid,
                     ..
                 }
             ));

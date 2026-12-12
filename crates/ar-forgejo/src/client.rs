@@ -1418,6 +1418,25 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    fn quoted_comment_id(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        link: &str,
+    ) -> Option<u64> {
+        let prefix = format!(
+            "{}{owner}/{repo}/pulls/{pr_number}#issuecomment-",
+            self.base
+        );
+        let id = link.strip_prefix(&prefix)?;
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        id.parse().ok()
+    }
+
+    #[inline]
     async fn resolve_owned_review_thread(
         &self,
         owner: &str,

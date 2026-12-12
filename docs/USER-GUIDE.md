@@ -166,7 +166,8 @@ latest posting of that finding, even in another finding’s thread.
 
 Reply to an inline finding on GitHub or Forgejo with `@auto-review incorrect`
 to select that specific posting. In a Forgejo quote reply, put `incorrect`
-on the first unquoted line below the quote. If the ID or thread cannot be
+on the first unquoted line below the quote. The link must match this PR on
+the configured Forgejo instance. If the ID or thread cannot be
 resolved uniquely, the bot lists up to ten open findings and records no vote.
 You can also request this list with `@auto-review incorrect` outside a thread.
 

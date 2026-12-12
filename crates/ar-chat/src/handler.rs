@@ -414,17 +414,19 @@ impl ChatHandler<'_> {
                 *latest = None;
             }
         }
+        let by_comment = |parent| {
+            let mut postings = rows.iter().filter(|row| row.comment_id == Some(parent));
+            let row = postings.next()?;
+            postings.next().is_none().then_some(row)
+        };
         let selected = match target {
             FeedbackTarget::Invalid => None,
             FeedbackTarget::Marker(id) => markers.get(id.as_str()).copied().flatten(),
-            FeedbackTarget::Reply(quoted) => ctx
-                .reply_to_comment_id
-                .or_else(|| quoted.filter(|_| self.host.provider() == "forgejo"))
-                .and_then(|parent| {
-                    let mut postings = rows.iter().filter(|row| row.comment_id == Some(parent));
-                    let row = postings.next()?;
-                    postings.next().is_none().then_some(row)
-                }),
+            FeedbackTarget::Quote(link) => self
+                .host
+                .quoted_comment_id(ctx.owner, ctx.repo, ctx.issue_number, &link)
+                .and_then(by_comment),
+            FeedbackTarget::Reply => ctx.reply_to_comment_id.and_then(by_comment),
         };
         let Some((id, row)) =
             selected.and_then(|row| Some((row.finding.finding_id.get(..8)?, row)))
@@ -2031,7 +2033,9 @@ mod tests {
         }
     }
 
-    async fn feedback_fixture() -> Result<ar_index::InMemoryFindingStore, Box<dyn Error>> {
+    async fn feedback_fixture(
+        repeated: bool,
+    ) -> Result<ar_index::InMemoryFindingStore, Box<dyn Error>> {
         use ar_index::{
             findings::{Finding, FindingKey, FindingPr, ReviewRun},
             FindingStore as _,
@@ -2043,7 +2047,10 @@ mod tests {
             ("other", 42, 3, "ffeeddaa"),
             ("widgets", 42, 4, "001122330"),
             ("widgets", 42, 5, "001122331"),
-        ] {
+        ]
+        .into_iter()
+        .chain(repeated.then_some(("widgets", 42, 6, "abcdef01")))
+        {
             let run = ReviewRun {
                 pr: FindingPr {
                     provider: "forgejo".into(),
@@ -2089,6 +2096,56 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert stored outcomes while propagating fixture errors"
+    )]
+    async fn feedback_reply_selects_the_original_posting_unless_overridden(
+    ) -> Result<(), Box<dyn Error>> {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        for (body, selected) in [
+            ("@auto-review incorrect", 1),
+            ("@auto-review incorrect ar:abcdef01", 6),
+        ] {
+            let store = feedback_fixture(true).await?;
+            let host = RecordingReviewHost::default();
+            let handler = ChatHandler {
+                findings: Some(&store),
+                host: &host,
+                llm: &Router::new(),
+                learnings: &InMemoryLearningsStore::new(),
+                dispatcher: None,
+            };
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(999),
+                        reply_to_comment_id: Some(101),
+                        ..ctx()
+                    },
+                    crate::parse_chat_command(body, "auto-review"),
+                )
+                .await?;
+            let rows = store
+                .findings_for_pr(&FindingPr {
+                    provider: "forgejo".into(),
+                    owner: "alice".into(),
+                    repo: "widgets".into(),
+                    pr_number: 42,
+                })
+                .await?;
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.outcome == "dismissed_incorrect")
+                    .map(|row| row.review_id)
+                    .collect::<Vec<_>>(),
+                [selected]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn feedback_infers_only_a_local_reply_without_an_explicit_marker(
     ) -> Result<(), Box<dyn Error>> {
         for (parent, body, recorded) in [
@@ -2107,13 +2164,6 @@ mod tests {
                 None,
                 "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101:
 > note
-incorrect",
-                true,
-            ),
-            (
-                None,
-                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101:
-> note
 incorrect ar:deadbeef",
                 false,
             ),
@@ -2125,7 +2175,7 @@ incorrect",
                 false,
             ),
         ] {
-            let store = feedback_fixture().await?;
+            let store = feedback_fixture(false).await?;
             let host = RecordingReviewHost::default();
             let handler = ChatHandler {
                 findings: Some(&store),
@@ -2165,7 +2215,7 @@ incorrect",
     )]
     async fn feedback_only_acknowledges_new_rows() -> Result<(), Box<dyn Error>> {
         use ar_index::{findings::FindingPr, FindingStore as _};
-        let store = feedback_fixture().await?;
+        let store = feedback_fixture(false).await?;
         let host = RecordingReviewHost::default();
         let handler = ChatHandler {
             findings: Some(&store),
@@ -2227,7 +2277,7 @@ incorrect",
     async fn feedback_only_changes_the_referenced_finding_on_this_pr() -> Result<(), Box<dyn Error>>
     {
         use ar_index::{findings::FindingPr, FindingStore as _};
-        let store = feedback_fixture().await?;
+        let store = feedback_fixture(false).await?;
         let host = RecordingReviewHost::default();
         let handler = ChatHandler {
             findings: Some(&store),

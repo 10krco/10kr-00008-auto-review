@@ -487,10 +487,30 @@ async fn forgejo_inline_feedback_uses_polled_thread_root() {
 }
 
 #[tokio::test]
+async fn forgejo_quoted_feedback_requires_this_instance_and_pr() {
+    for link in [
+        "https://?#issuecomment-44",
+        "https://other.example/o/r/pulls/7#issuecomment-44",
+        "{forge}/o/r/pulls/8#issuecomment-44",
+        "{forge}/o/other/pulls/7#issuecomment-44",
+        "{forge}/o/r/pulls/7#issuecomment-44oops",
+    ] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            &format!("@auto-review wrote in {link}:\n> old\nincorrect"),
+            &[],
+            "Open findings: `ar:abcdef01`",
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn forgejo_quoted_feedback_uses_anchor() {
     assert_forgejo_chat_comment_jobs(
         POLICY,
-        "@auto-review wrote in https://git/o/r/pulls/7#issuecomment-44:\n> old\nincorrect",
+        "@auto-review wrote in {forge}/o/r/pulls/7#issuecomment-44:\n> old\nincorrect",
         &[],
         "Recorded: incorrect",
         false,
@@ -788,7 +808,7 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     let recorded = reply == "Recorded: incorrect";
     let inline_only = matches!(poller_only, Some(Poll::Inline | Poll::OtherReview));
     let repeat = recorded && !inline_only;
-    if recorded || inline_only {
+    if recorded || inline_only || reply.starts_with("Open findings: `ar:") {
         posted_finding(fixture.state.findings.as_deref().unwrap()).await;
     }
     if draft_allowed.is_some() {
@@ -821,7 +841,7 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
         learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
     };
     let mut payload = comment_payload();
-    payload["comment"]["body"] = body.into();
+    payload["comment"]["body"] = body.replace("{forge}", &fixture.server.uri()).into();
     let cursors = SharedCommentCursors::default();
     if let Some(inline) = poller_only {
         poll_before_delayed_webhook(&fixture, &chat, &cursors, &payload, inline).await;
