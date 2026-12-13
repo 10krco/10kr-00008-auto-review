@@ -1,8 +1,8 @@
 //! Match new candidates against the bot's earlier inline findings.
 
 use crate::mapping::{
-    finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
-    REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
+    finding_fingerprints, finding_to_comment, parse_marker, unique_findings, Marker,
+    EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
 };
 use crate::pipeline::ReviewArgs;
 use crate::scope::posted_range;
@@ -150,6 +150,8 @@ impl History {
             findings.retain(fallback);
             return;
         }
+        // An occurrence that cannot be posted must never consume a report.
+        *findings = unique_findings(findings).cloned().collect();
         labels.reserved_ids.clone_from(&self.ids);
         // Canonical order breaks otherwise equivalent ties independently
         // of the order in which the model returned candidates.
@@ -191,15 +193,11 @@ impl Annotations {
             self.deduplicated.push(finding.severity);
             return false;
         }
-        // Mapping retains only the first equal candidate. Keep its
-        // predecessor and disposition together through ranking.
-        if self.predecessor(finding).is_none() {
-            self.predecessors.push((
-                finding.clone(),
-                report.id,
-                matches!(report.state, State::Addressed),
-            ));
-        }
+        self.predecessors.push((
+            finding.clone(),
+            report.id,
+            matches!(report.state, State::Addressed),
+        ));
         true
     }
 

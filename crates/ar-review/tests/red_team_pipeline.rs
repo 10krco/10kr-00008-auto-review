@@ -2314,8 +2314,13 @@ async fn repeated_findings_use_current_severity_even_for_resolved_conversations(
     ] {
         let mut prior = with_inline("bot", original.clone(), Some(1));
         prior.inline.first_mut().expect("inline").resolved = Some(true);
-        let (host, outcome, _, _) =
-            submit_with_history("", vec![candidate(severity)], prior, None).await;
+        let (host, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(severity), candidate(severity)],
+            prior,
+            None,
+        )
+        .await;
         let review = host.posted_reviews.into_inner().expect("review").remove(0);
         assert_eq!(outcome.deduplicated_count, 1);
         assert_eq!(review.comments.len(), 0);

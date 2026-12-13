@@ -397,6 +397,29 @@ pub fn map_review(
     request
 }
 
+/// Keep the first occurrence of each finding we can publish.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn unique_findings(findings: &[ReviewFinding]) -> impl Iterator<Item = &ReviewFinding> {
+    let mut seen_findings = Vec::new();
+    findings.iter().filter(move |&finding| {
+        let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
+            .then_some((finding.path.as_str(), finding.side, finding.line_start));
+        let message = finding
+            .original_message
+            .as_deref()
+            .unwrap_or(&finding.message);
+        let key = (finding.severity, message, anchor);
+        if seen_findings.contains(&key) {
+            return false;
+        }
+        seen_findings.push(key);
+        true
+    })
+}
+
 /// Render unverified blockers with a request for clarifying evidence.
 #[expect(
     clippy::pub_with_shorthand,
@@ -412,24 +435,12 @@ pub(super) fn map_review_with_evidence(
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
 ) -> (CreateReviewRequest, MergeRecommendation, MappedFindings) {
     let mut findings = MappedFindings::default();
-    let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
     let mut outside_patch = Vec::new();
     let ranges = right_side_ranges(posting.diff);
     let mut suggestions = Vec::new();
     let mut inline = Vec::new();
-    for finding in &out.findings {
-        let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
-            .then_some((finding.path.as_str(), finding.side, finding.line_start));
-        let message = finding
-            .original_message
-            .as_deref()
-            .unwrap_or(&finding.message);
-        let key = (finding.severity, message, anchor);
-        if seen_findings.contains(&key) {
-            continue;
-        }
-        seen_findings.push(key);
+    for finding in unique_findings(&out.findings) {
         if finding.severity != ReviewSeverity::Error {
             suggestions.push(finding);
         } else if finding.line_start == 0 {
