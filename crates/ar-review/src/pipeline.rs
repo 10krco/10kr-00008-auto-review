@@ -30,8 +30,8 @@ use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSumm
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
-    fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, ReviewOutput,
-    ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
+    fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, GuidelineBlocks,
+    ReviewOutput, ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
 };
 use globset::GlobSet;
 use serde::Deserialize;
@@ -1088,6 +1088,21 @@ async fn approval_flags(
     flags
 }
 
+/// Share a single source budget across YAML and workspace guidance.
+async fn guideline_blocks(
+    workspace: Option<&PreparedWorkspace>,
+    files: &[String],
+    yaml: &str,
+    nonce: &str,
+) -> GuidelineBlocks {
+    let (mut blocks, yaml_status) = GuidelineBlocks::new(yaml, nonce);
+    tracing::debug!(?yaml_status, "repository guidelines");
+    if let Some(prepared) = workspace {
+        prepared.append_guidelines(files, &mut blocks, nonce).await;
+    }
+    blocks
+}
+
 /// Review the full PR, allowing thread reconciliation to inspect pinned Git
 /// objects in the prepared workspace. The push delta remains walkthrough-only.
 ///
@@ -1122,7 +1137,7 @@ pub async fn review_pull_request_with_history(
     let raw_diff = full_review_diff(&args).await?;
     let changed_files = review_files(&args).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let changed_filenames: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
+    let paths: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
         .into_iter()
         .map(|file| file.filename)
         .collect();
@@ -1142,8 +1157,8 @@ pub async fn review_pull_request_with_history(
             pr_title: args.pr_title,
             pr_body: args.pr_body,
             diff: &diff,
-            changed_files: &changed_filenames,
-            guidelines: args.guidelines,
+            changed_files: &paths,
+            guidelines: guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
             repo_context: args.repo_context,
             previous_review_sha: args.previous_review_sha,
             prior_discussion: &prior_discussion,
