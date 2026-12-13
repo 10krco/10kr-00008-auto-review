@@ -522,6 +522,8 @@ pub trait ReviewHost: Send + Sync {
 pub struct ReviewComment {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_position: Option<u32>,

@@ -95,3 +95,40 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
         .body
         .ends_with(&format!("a={anchor} t={text} -->")));
 }
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public mapping contract")]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the assertion checks the comment count first"
+)]
+fn native_range_requires_one_right_side_hunk() {
+    let finding = |start, end, message: &str| ReviewFinding {
+        original_message: None,
+        path: "a.rs".into(),
+        line_start: start,
+        side: FindingSide::New,
+        line_end: Some(end),
+        severity: ReviewSeverity::Error,
+        message: message.into(),
+        title: String::new(),
+        category: ar_prompts::FindingCategory::Correctness,
+    };
+    let output = ReviewOutput {
+        summary: String::new(),
+        walkthrough: String::new(),
+        mermaid: String::new(),
+        findings: vec![finding(1, 9, "crosses gap"), finding(9, 10, "valid range")],
+    };
+    let patch =
+        "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\n@@ -8 +9,2 @@\n+added\n context\n";
+    let request = output_to_review_request(
+        &output,
+        &Posting::new("github", "org/repo", 7, "deadbeef", patch),
+    );
+    assert_eq!(request.comments.len(), 1);
+    assert!(request.body.contains("crosses gap"));
+    assert_eq!(request.comments[0].new_position, Some(9));
+    assert!(request.comments[0].body.contains("**Lines 9\u{2013}10:**"));
+    assert_eq!(request.comments[0].new_line_end, Some(10));
+}

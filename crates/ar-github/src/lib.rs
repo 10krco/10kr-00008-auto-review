@@ -2118,9 +2118,14 @@ impl<'req> From<&'req ar_forge::CreateReviewRequest> for GitHubCreateReviewReque
                     (None, Some(line)) => (line, DiffSide::Left),
                     (None, None) => return None,
                 };
+                let end = comment
+                    .new_line_end
+                    .filter(|end| comment.new_position.is_some() && *end > line);
                 Some(GitHubReviewComment {
                     path: comment.path.as_str(),
-                    line,
+                    line: end.unwrap_or(line),
+                    start_line: end.map(|_| line),
+                    start_side: end.map(|_| DiffSide::Right),
                     side,
                     body: comment.body.as_str(),
                 })
@@ -2142,6 +2147,12 @@ impl<'req> From<&'req ar_forge::CreateReviewRequest> for GitHubCreateReviewReque
 )]
 #[derive(Debug, Serialize)]
 struct GitHubReviewComment<'req> {
+    /// First line of a multi-line finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u32>,
+    /// Only new-side ranges can have a start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_side: Option<DiffSide>,
     /// File path the comment is anchored to.
     path: &'req str,
     /// File line number the comment is anchored to.

@@ -2,7 +2,7 @@
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::config::ReviewSettings;
-use crate::diff::{anchor_text, char_boundary_prefix};
+use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges};
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
@@ -311,6 +311,8 @@ pub(super) fn map_review_with_evidence(
     let mut posted = Vec::new();
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
+    let mut outside_patch = Vec::new();
+    let ranges = right_side_ranges(posting.diff);
     let mut suggestions = Vec::new();
     let mut inline = Vec::new();
     for finding in &out.findings {
@@ -329,11 +331,16 @@ pub(super) fn map_review_with_evidence(
             suggestions.push(finding);
         } else if finding.line_start == 0 {
             file_blockers.push(finding);
+        } else if finding.side == FindingSide::New && !ranges.contains(finding) {
+            outside_patch.push(finding);
         } else {
             inline.push(finding);
         }
     }
-    let blockers = inline.len().saturating_add(file_blockers.len());
+    let blockers = inline
+        .len()
+        .saturating_add(file_blockers.len())
+        .saturating_add(outside_patch.len());
     let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments);
     let mut comments = Vec::new();
     for finding in selected {
@@ -383,12 +390,12 @@ pub(super) fn map_review_with_evidence(
         ..MappedFindings::default()
     };
     append_overflow(&mut findings, &overflow, uncertain);
-    append_summary_findings(
-        &mut findings,
-        "File-level blockers",
-        file_blockers,
-        uncertain,
-    );
+    for (heading, group) in [
+        ("Blockers outside the diff hunks", outside_patch),
+        ("File-level blockers", file_blockers),
+    ] {
+        append_summary_findings(&mut findings, heading, group, uncertain);
+    }
     append_summary_findings(&mut findings, "Non-blocking suggestions", suggestions, &[]);
 
     (
@@ -606,6 +613,9 @@ pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
         path: finding.path.clone(),
         body: finding_body(finding).replace("<!--", r"<\!--"),
         old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
+        new_line_end: finding
+            .line_end
+            .filter(|end| finding.side == FindingSide::New && *end > finding.line_start),
         new_position: (finding.side != FindingSide::Old).then_some(finding.line_start),
     }
 }
@@ -695,7 +705,11 @@ mod tests {
     use std::fs;
 
     fn request_for_head(out: &ReviewOutput, head: &str) -> CreateReviewRequest {
-        output_to_review_request(out, &Posting::new("forgejo", "org/repo", 1, head, ""))
+        let patch = format!(
+            "diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1,1500 @@\n{}",
+            "+line\n".repeat(1500)
+        );
+        output_to_review_request(out, &Posting::new("forgejo", "org/repo", 1, head, &patch))
     }
 
     #[test]
@@ -707,7 +721,11 @@ mod tests {
         last.path = format!("{prefix}a  |b");
         last.message = "check|this\n</details>".into();
         items.push(last);
-        let req = request_for_head(&output("", items), "head");
+        let patch = format!("diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1,6 @@\n{}diff --git a/{prefix}a  |b b/{prefix}a  |b\n@@ -6,0 +7 @@\n+last\n","+line\n".repeat(6));
+        let req = output_to_review_request(
+            &output("", items),
+            &Posting::new("forgejo", "org/repo", 1, "head", &patch),
+        );
         assert_eq!(req.comments.len(), 6);
         assert!(req.body.contains("Blocking findings: 7."));
         assert!(req.body.contains(&format!(
@@ -818,7 +836,7 @@ mod tests {
         );
         let posting = Posting {
             comparison: None,
-            diff: "",
+            diff: "diff --git a/src/x.rs b/src/x.rs\n@@ -1,0 +2,2 @@\n+x\n+y\n",
             head_sha: "abc",
             hint: false,
             max_inline_comments: ReviewSettings::DEFAULT_MAX_INLINE_COMMENTS,

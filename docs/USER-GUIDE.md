@@ -135,8 +135,11 @@ The title is a short headline kept on one line. When a finding has no title,
 the bold title and dash are omitted and the comment follows the label
 and blocking status directly (`🟡 **Warning:** (non-blocking) …`).
 
-Multi-line ranges render as `**Lines N–M:**` (after the title, when present)
-because Forgejo's inline-comment schema doesn't carry an end line.
+Multi-line findings keep the **Lines N–M:** label after the title. GitHub
+highlights the full range on the new side of the diff. Forgejo 16 and later
+highlight up to 50 additional lines. Older versions and longer Forgejo ranges
+use the first line. New-side blockers that extend outside a single diff hunk
+appear in the review body.
 
 ## Talking to the bot
 

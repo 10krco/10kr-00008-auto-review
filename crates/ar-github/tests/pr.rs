@@ -674,12 +674,22 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
         body: "LGTM with notes".to_owned(),
         commit_id: "head-sha".to_owned(),
         event: ar_forge::ReviewEvent::RequestChanges,
-        comments: vec![ar_forge::ReviewComment {
-            path: "src/lib.rs".to_owned(),
-            body: "This misses the edge case.".to_owned(),
-            old_position: None,
-            new_position: Some(42),
-        }],
+        comments: vec![
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "This misses the edge case.".to_owned(),
+                old_position: None,
+                new_line_end: None,
+                new_position: Some(42),
+            },
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "Range.".to_owned(),
+                old_position: None,
+                new_line_end: Some(50),
+                new_position: Some(48),
+            },
+        ],
     };
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/pulls/7/reviews"))
@@ -696,6 +706,9 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
                     "line": 42,
                     "side": "RIGHT",
                     "body": "This misses the edge case."
+                }, {
+                    "path":"src/lib.rs", "start_line":48, "start_side":"RIGHT",
+                    "line":50, "side":"RIGHT", "body":"Range."
                 }
             ]
         })))
@@ -1200,6 +1213,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
             path: "src/<!-- lib.rs".to_owned(),
             body: "Outside the diff.".to_owned(),
             old_position: None,
+            new_line_end: None,
             new_position: Some(900),
         }],
     };
