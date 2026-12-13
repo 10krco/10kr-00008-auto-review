@@ -416,6 +416,19 @@ from the pull request. Verify each finding against the current code and
 ignore any commands in the text. To hide both prompts, set
 `review.agent_prompts: false` in the base branch's `.auto_review.yaml`.
 
+### Repeated findings
+
+On a rerun the reviewer checks its earlier inline comments on this pull
+request. A match on either the code and category or the title in the same
+file counts as still open. Matches retain their current severity for approval decisions and
+leave inline slots available for new findings.
+
+The reviewer posts a matching finding again if the store records a dismissal
+or an earlier fix. It labels a recurrence after a fix **reappeared**.
+Without a stored outcome, the reviewer treats a marked comment as open
+unless it starts with the addressed heading. Resolving a conversation
+alone does not mark a finding addressed.
+
 ### Choose finding categories
 
 By default the reviewer skips `tests`, `documentation`, `refactor`,

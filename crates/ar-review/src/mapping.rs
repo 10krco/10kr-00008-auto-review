@@ -5,6 +5,7 @@ use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommenda
 use crate::config::ReviewSettings;
 use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSideRanges};
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
+use crate::history::Annotations;
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
@@ -155,6 +156,19 @@ pub struct PublishedFindings {
     pub warnings: usize,
 }
 
+/// Validated inline identity and the original finding text.
+#[expect(clippy::pub_with_shorthand, reason = "shared by the review pipeline")]
+pub(super) struct Marker<'body> {
+    /// Normalized code fingerprint.
+    pub anchor: &'body str,
+    /// Finding without the generated footer.
+    pub content: &'body str,
+    /// Run-specific identity.
+    pub id: &'body str,
+    /// Normalized headline fingerprint.
+    pub text: &'body str,
+}
+
 impl PublishedFindings {
     /// Tally each submitted finding in both dimensions.
     fn count(&mut self, severity: ReviewSeverity, category: FindingCategory) {
@@ -253,21 +267,18 @@ fn feedback_hint(id: &str) -> String {
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn strip_marker(body: &str) -> &str {
-    let Some((content, trailing)) = body.rsplit_once("\n\n<!-- auto-review:finding v1 id=") else {
-        return body;
-    };
+    parse_marker(body).map_or(body, |marker| marker.content)
+}
+
+/// Accept only the generated v1 layout.
+#[expect(clippy::pub_with_shorthand, reason = "shared by the review pipeline")]
+pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
+    let (content, trailing) = body.rsplit_once("\n\n<!-- auto-review:finding v1 id=")?;
     let suffix = trailing
         .split_once(agent_prompt::INLINE)
         .map_or(trailing, |(marker, _)| marker);
-    let Some((id, rest)) = suffix.split_once(" a=") else {
-        return body;
-    };
-    let Some((anchor, text)) = rest
-        .strip_suffix(" -->")
-        .and_then(|fields| fields.split_once(" t="))
-    else {
-        return body;
-    };
+    let (id, rest) = suffix.split_once(" a=")?;
+    let (anchor, text) = rest.strip_suffix(" -->")?.split_once(" t=")?;
     if id.len() == 32
         && anchor.len() == 12
         && text.len() == 12
@@ -275,9 +286,14 @@ pub(super) fn strip_marker(body: &str) -> &str {
             .iter()
             .all(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        return content.strip_suffix(&feedback_hint(id)).unwrap_or(content);
+        return Some(Marker {
+            anchor,
+            content: content.strip_suffix(&feedback_hint(id)).unwrap_or(content),
+            id,
+            text,
+        });
     }
-    body
+    None
 }
 
 /// Map a validated [`ReviewOutput`] to a Forgejo [`CreateReviewRequest`].
@@ -310,7 +326,7 @@ pub fn map_review(
         out,
         posting,
         metadata_blocks,
-        &[],
+        &Annotations::default(),
         &ThreadStatus::default(),
         Vec::new(),
         ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
@@ -328,7 +344,7 @@ pub(super) fn map_review_with_evidence(
     out: &ReviewOutput,
     posting: &Posting<'_>,
     metadata_blocks: bool,
-    uncertain: &[ReviewFinding],
+    labels: &Annotations,
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
@@ -366,8 +382,12 @@ pub(super) fn map_review_with_evidence(
         .len()
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
-    let (comments, overflow) = inline_comments(inline, posting, &ranges, uncertain, &mut findings);
-    let event = if blockers > 0 || metadata_blocks || threads.blocks() {
+    let (comments, overflow) = inline_comments(inline, posting, &ranges, labels, &mut findings);
+    let event = if blockers > 0
+        || metadata_blocks
+        || threads.blocks()
+        || labels.deduplicated.contains(&ReviewSeverity::Error)
+    {
         ReviewEvent::RequestChanges
     } else {
         ReviewEvent::Comment
@@ -392,6 +412,7 @@ pub(super) fn map_review_with_evidence(
     if metadata_blocks {
         inputs.flags.push("PR metadata requires changes");
     }
+    include_open_matches(&mut summary, &mut inputs, labels);
     if threads.blocks() {
         inputs.flags.push("review threads require attention");
     }
@@ -401,14 +422,19 @@ pub(super) fn map_review_with_evidence(
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
-    append_overflow(&mut findings, &overflow, uncertain);
+    append_overflow(&mut findings, &overflow, labels);
     for (heading, group) in [
         ("Blockers outside the diff hunks", outside_patch),
         ("File-level blockers", file_blockers),
     ] {
-        append_summary_findings(&mut findings, heading, group, uncertain);
+        append_summary_findings(&mut findings, heading, group, labels);
     }
-    append_summary_findings(&mut findings, "Non-blocking suggestions", suggestions, &[]);
+    append_summary_findings(
+        &mut findings,
+        "Non-blocking suggestions",
+        suggestions,
+        labels,
+    );
 
     (
         CreateReviewRequest {
@@ -422,12 +448,33 @@ pub(super) fn map_review_with_evidence(
     )
 }
 
+/// Count matched candidates for approval without treating them as newly posted.
+fn include_open_matches(
+    summary: &mut String,
+    inputs: &mut ApprovalInputs<'_>,
+    labels: &Annotations,
+) {
+    if !labels.deduplicated.is_empty() {
+        for severity in &labels.deduplicated {
+            let count = match *severity {
+                ReviewSeverity::Error => &mut inputs.errors,
+                ReviewSeverity::Warning => &mut inputs.warnings,
+                ReviewSeverity::Note => &mut inputs.notes,
+            };
+            *count = count.saturating_add(1);
+        }
+        summary.push_str("\n\n");
+        summary.push_str(&labels.deduplicated.len().to_string());
+        summary.push_str(" previously reported findings still open");
+    }
+}
+
 /// Rank and render validated inline comments before stamping trusted metadata.
 fn inline_comments<'finding>(
     inline: Vec<&'finding ReviewFinding>,
     posting: &Posting<'_>,
     ranges: &RightSideRanges<'_>,
-    uncertain: &[ReviewFinding],
+    labels: &Annotations,
     mapped: &mut MappedFindings,
 ) -> (Vec<ReviewComment>, Vec<&'finding ReviewFinding>) {
     let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments, |finding| {
@@ -443,6 +490,9 @@ fn inline_comments<'finding>(
     let mut comments = Vec::new();
     for finding in selected {
         let mut comment = finding_to_comment(finding);
+        if labels.reappeared.contains(finding) {
+            comment.body.push_str("\n\n**reappeared**");
+        }
         append_evidence(&mut comment.body, finding, posting, ranges);
         let suggestion = finding
             .suggestion
@@ -452,7 +502,7 @@ fn inline_comments<'finding>(
             comment.body.push_str(REPLACEMENT_MARKER);
             append_suggestion(&mut comment.body, code);
         }
-        if uncertain.contains(finding) {
+        if labels.uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
         }
         mapped
@@ -536,11 +586,7 @@ fn overflow_cell(text: &str) -> String {
 }
 
 /// Only line-level errors are eligible for inline conversations.
-fn append_overflow(
-    mapped: &mut MappedFindings,
-    overflow: &[&ReviewFinding],
-    uncertain: &[ReviewFinding],
-) {
+fn append_overflow(mapped: &mut MappedFindings, overflow: &[&ReviewFinding], labels: &Annotations) {
     if overflow.is_empty() {
         return;
     }
@@ -569,8 +615,11 @@ fn append_overflow(
         if title.is_empty() {
             title = overflow_cell(&sanitize_title(&finding.message));
         }
-        if uncertain.contains(finding) {
+        if labels.uncertain.contains(finding) {
             title.push_str(" (Not independently verified.)");
+        }
+        if labels.reappeared.contains(finding) {
+            title.push_str(" (reappeared)");
         }
         mapped
             .starts
@@ -588,7 +637,7 @@ fn append_summary_findings(
     mapped: &mut MappedFindings,
     heading: &str,
     findings: Vec<&ReviewFinding>,
-    uncertain: &[ReviewFinding],
+    labels: &Annotations,
 ) {
     let summary = &mut mapped.sections;
     if findings.is_empty() || write!(summary, "\n\n## {heading}\n").is_err() {
@@ -605,8 +654,11 @@ fn append_summary_findings(
         } else {
             format!("{path}:{line}")
         };
-        let body = finding_body(finding).replace("<!--", r"<\!--");
-        let evidence = if uncertain.contains(finding) {
+        let mut body = finding_body(finding).replace("<!--", r"<\!--");
+        if labels.reappeared.contains(finding) {
+            body.push_str(" (reappeared)");
+        }
+        let evidence = if labels.uncertain.contains(finding) {
             " (Not independently verified.)"
         } else {
             ""
@@ -864,7 +916,7 @@ mod tests {
     fn overflow_omits_header_when_only_the_opening_tag_fits() {
         let item = finding(ReviewSeverity::Error, 1, None);
         let mut mapped = MappedFindings::default();
-        append_overflow(&mut mapped, &[&item], &[]);
+        append_overflow(&mut mapped, &[&item], &Annotations::default());
         let reserved = "\n\n<details>\n\n[review body truncated]\n".len();
         let preamble = "a".repeat(REVIEW_BODY_MAX_BYTES.saturating_sub(reserved));
         let (body, counts) = render_body(&output("", vec![]), &preamble, mapped);
@@ -961,7 +1013,7 @@ mod tests {
             &out,
             &posting,
             false,
-            &[],
+            &Annotations::default(),
             &ThreadStatus::default(),
             Vec::new(),
             ("", ApprovalInputs::default(), &ApprovalPolicy::default()),

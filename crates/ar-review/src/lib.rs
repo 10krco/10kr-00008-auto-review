@@ -19,6 +19,7 @@ pub mod diff;
 pub mod error;
 pub mod fingerprint;
 pub mod heal;
+mod history;
 pub mod host;
 pub mod ignored;
 pub mod mapping;
@@ -59,7 +60,7 @@ pub use crate::{
     ignored::{build_glob_set, filter_changed_files, filter_diff_paths},
     mapping::{output_to_review_request, PostedFinding, Posting},
     pipeline::{
-        review_pull_request, review_pull_request_with_increment,
+        review_pull_request, review_pull_request_with_history, review_pull_request_with_increment,
         review_pull_request_with_workspace, ReviewArgs, ReviewOutcome, VerifyMode,
     },
     rag_context::format_repo_context,
