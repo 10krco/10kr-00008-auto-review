@@ -697,11 +697,11 @@ Review behaviour comes from two sources:
   review proceeds.
 - **Operator environment variables** such as `AR_SEVERITY_FLOOR`.
 
-Base-branch repository config overrides operator defaults. Operator variables
-are defaults only: they apply when the repository config has no key for the
-same behaviour. Once a repository key exists for a behaviour (for example a
-future repository severity-floor key alongside `AR_SEVERITY_FLOOR`), the
-repository value wins. No operator variable caps or overrides a repository key.
+Base-branch repository config overrides operator defaults. An explicit
+`review.severity_floor` wins over both the profile and the environment.
+Otherwise `quiet` sets `warning` and `thorough` sets `note`. Only
+`standard` (the default) inherits the operator's floor. See
+[Review profiles](./USER-GUIDE.md#review-profiles) for category and inline limits.
 This is a maintainer decision recorded in
 [ADR-0024](./ADR-0024-base-branch-trusted-repository-instruction-files.md).
 
@@ -835,7 +835,11 @@ This version identifies findings but does not record the disposition of replies.
 
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
-Default is `warning`: every Note-severity finding is dropped
+| Environment variable | Values | Default | Applies when |
+| --- | --- | --- | --- |
+| `AR_SEVERITY_FLOOR` | `note`, `warning`, `error` | `warning` | The profile is `standard` and the repository omits `review.severity_floor` |
+
+With the default settings, every Note-severity finding is dropped
 before posting. Notes function as the LLM's reasoning
 scratchpad — externalising observations about the diff makes
 the review pass more thorough — but they're pure noise on the

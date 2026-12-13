@@ -1,8 +1,22 @@
 //! Category policy shared by prompt generation and deterministic filtering.
 
-use crate::config::ReviewSettings;
+use crate::config::{Profile, ReviewSettings};
 use alloc::collections::BTreeMap;
 use ar_prompts::{FindingCategory, ReviewFinding, ReviewOutput, ReviewSeverity};
+
+/// Effective thresholds and label for one review.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) struct NoisePolicy {
+    /// Minimum severity to verify and post.
+    pub floor: ReviewSeverity,
+    /// Maximum new inline conversations.
+    pub max_inline_comments: usize,
+    /// Label for the review body.
+    pub profile: &'static str,
+}
 
 /// Counts of candidates actually removed, independent of severity and verification.
 #[derive(Debug, Clone, Default)]
@@ -35,6 +49,32 @@ impl Suppressed {
     #[must_use = "returns the count without side effects"]
     pub fn total(&self) -> usize {
         self.counts.values().sum()
+    }
+}
+
+/// Explicit repository values override profile defaults. Only standard
+/// inherits the operator's severity floor.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) fn effective_policy(
+    settings: &ReviewSettings,
+    env_floor: ReviewSeverity,
+) -> NoisePolicy {
+    let (profile, floor, cap) = match settings.profile() {
+        Profile::Quiet => ("quiet", ReviewSeverity::Warning, 3),
+        Profile::Standard => (
+            "standard",
+            env_floor,
+            ReviewSettings::DEFAULT_MAX_INLINE_COMMENTS,
+        ),
+        Profile::Thorough => ("thorough", ReviewSeverity::Note, 20),
+    };
+    NoisePolicy {
+        floor: settings.severity_floor().unwrap_or(floor),
+        max_inline_comments: settings.max_inline_comments().unwrap_or(cap),
+        profile,
     }
 }
 
@@ -116,6 +156,39 @@ pub(crate) fn rank_and_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "table entries are valid review settings"
+    )]
+    fn profile_defaults_and_explicit_overrides() {
+        use ReviewSeverity::{Error, Note, Warning};
+        for (yaml, env, floor, cap) in [
+            ("{}", Error, Error, 6),
+            ("{profile: standard}", Note, Note, 6),
+            ("{profile: quiet}", Note, Warning, 3),
+            ("{profile: thorough}", Error, Note, 20),
+            ("{severity_floor: note}", Error, Note, 6),
+            ("{profile: quiet, severity_floor: error}", Note, Error, 3),
+            (
+                "{profile: thorough, severity_floor: warning, max_inline_comments: 0}",
+                Error,
+                Warning,
+                0,
+            ),
+        ] {
+            let policy = effective_policy(
+                &serde_yaml::from_str(yaml).expect("valid review settings"),
+                env,
+            );
+            assert_eq!(
+                (policy.floor, policy.max_inline_comments),
+                (floor, cap),
+                "{yaml}"
+            );
+        }
+    }
 
     #[test]
     fn ranking_is_stable_and_severity_takes_priority() {

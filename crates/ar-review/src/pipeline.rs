@@ -13,6 +13,7 @@ use crate::mapping::{
     finding_to_comment, map_review_with_evidence, render_body, PostedFinding, Posting,
     PublishedFindings,
 };
+use crate::noise::effective_policy;
 use crate::outstanding::{latest_bot_review, try_dismiss, DismissFailure};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -153,7 +154,7 @@ pub struct ReviewArgs<'args> {
     /// Whether the local incremental diff exceeded its read limit.
     pub increment_truncated: bool,
     pub llm: &'args LlmRouter,
-    /// Drop findings below this severity before posting. The operator
+    /// The standard profile inherits this severity floor. The operator
     /// default is `Warning`, configurable via `AR_SEVERITY_FLOOR`.
     /// `Note` posts everything, `Warning` suppresses note-only nits,
     /// and `Error` posts only errors.
@@ -899,6 +900,7 @@ fn posting_context<'run>(
     args: &'run ReviewArgs<'_>,
     repo_full: &'run str,
     diff: &'run str,
+    max_inline_comments: usize,
     workspace: Option<&'run PreparedWorkspace>,
 ) -> Posting<'run> {
     Posting {
@@ -908,7 +910,7 @@ fn posting_context<'run>(
         diff,
         head_sha: args.head_sha,
         hint: args.finding_feedback_hint,
-        max_inline_comments: args.review.max_inline_comments(),
+        max_inline_comments,
         owner_repo: repo_full,
         pr: args.pr_number,
         provider: args.provider,
@@ -1145,9 +1147,11 @@ pub async fn review_pull_request_with_workspace(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
+    let noise = effective_policy(&args.review, args.min_severity);
+    let cap = noise.max_inline_comments;
     let (mut req, recommendation, mapped) = map_review_with_evidence(
         &output,
-        &posting_context(&args, &repo_full, &diff, workspace),
+        &posting_context(&args, &repo_full, &diff, cap, workspace),
         metadata_blocker.is_some(),
         &draft.uncertain,
         &thread_status,
@@ -1162,9 +1166,11 @@ pub async fn review_pull_request_with_workspace(
         &mut req,
     )
     .await;
+    req.body.push_str("\n\nReview profile: ");
+    req.body.push_str(noise.profile);
+    draft.suppressed.append_summary(&mut req.body);
     let (body, mut findings) = render_body(&output, &req.body, mapped);
     req.body = body;
-    draft.suppressed.append_summary(&mut req.body);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
         append_pre_merge_checks(&mut req.body, &validation);
@@ -2060,6 +2066,7 @@ mod tests {
             review.body.len()
         );
         assert!(review.body.contains("[review body truncated]"));
+        assert!(review.body.contains("profile: standard"));
         let (before_walkthrough, _) = review
             .body
             .split_once("## Walkthrough")

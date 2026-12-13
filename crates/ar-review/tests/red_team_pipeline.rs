@@ -1294,6 +1294,7 @@ fn judge_evidence_is_opt_in() -> Result<(), Box<dyn Error>> {
 )]
 fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
     use ar_review::config::parse_repo_config_strict;
+    parse_repo_config_strict("review: {profile: quiet, severity_floor: error}")?;
     parse_repo_config_strict(
         "review: {max_inline_comments: 0, allow_categories: [tests], suppress_categories: [ci_coverage]}",
     )?;
@@ -1307,6 +1308,10 @@ fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
         "max_inline_comments: -1",
         "max_inline_comments: 1.5",
         "max_inline_comments: null",
+        "profile: unknown",
+        "profile: null",
+        "severity_floor: warn",
+        "severity_floor: null",
     ] {
         if parse_repo_config_strict(&format!("review: {{{invalid}}}")).is_ok() {
             return Err(format!("accepted invalid review policy {invalid}").into());
@@ -1485,7 +1490,7 @@ async fn submit_candidates(
     Arc<ScriptedProvider>,
     Arc<ScriptedProvider>,
 ) {
-    let config = ar_review::parse_repo_config(yaml).expect("runtime config");
+    let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
     let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
     let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
@@ -1524,7 +1529,7 @@ async fn submit_candidates(
         previous_review_sha: None,
         verify_mode: ar_review::VerifyMode::Simple,
         workspace_path: None,
-        min_severity: ReviewSeverity::Note,
+        min_severity: ReviewSeverity::Warning,
         pr_metadata_check: ar_review::config::PrMetadataCheck {
             enabled: false,
             ..Default::default()
@@ -1634,4 +1639,46 @@ fn concise_findings_preserve_punctuation_and_bound_paths() {
     );
     assert!(!request.body.contains(&path));
     assert_eq!(request.body.matches("Wait\u{2026}").count(), 1);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public review submission with scripted model and verifier"
+)]
+async fn review_profiles() {
+    let line_start: u32 = 1;
+    for (settings, profile, kept, inline, note, tests) in [
+        ("profile: quiet", "quiet", 4, 3, false, false),
+        ("profile: thorough", "thorough", 7, 6, true, true),
+        ("profile: standard", "standard", 5, 5, false, false),
+        ("profile: unknown", "standard", 5, 5, false, false),
+        ("profile: unknown, max_inline_comments: 1", "standard", 5, 1, false, false),
+        ("profile: quiet, severity_floor: note, max_inline_comments: 2, allow_categories: [tests], suppress_categories: [compatibility]", "quiet", 5, 2, true, true),
+    ] {
+        let findings = [
+            ("correctness", "error"),
+            ("security", "error"),
+            ("reliability", "error"),
+            ("compatibility", "error"),
+            ("performance", "error"),
+            ("tests", "error"),
+            ("security", "note"),
+        ].into_iter().map(|(category,severity)| serde_json::json!({
+            "category": category, "title": format!("{category} {severity}"), "message": format!("candidate-{category}-{severity}"), "path": "src/lib.rs",
+            "line_start": line_start, "severity": severity
+        })).collect();
+        let (host, outcome, _, verifier) = submit_candidates(&format!("review: {{{settings}}}"), findings).await;
+        assert_eq!(outcome.findings_count, kept, "{settings}");
+        let requests = verifier.requests();
+        let candidates = &requests.first().expect("verification").messages.first().expect("prompt").content;
+        assert_eq!(candidates.contains("candidate-security-note"), note);
+        assert_eq!(candidates.contains("candidate-tests-error"), tests);
+        let posted = host.posted_reviews.lock().expect("reviews");
+        let review = posted.first().expect("review");
+        assert_eq!(review.comments.len(), inline, "{settings}");
+        assert!(review.body.contains(&format!("profile: {profile}")));
+        assert_eq!(review.body.contains("candidate-security-note"), note, "{settings}");
+    }
 }
