@@ -250,7 +250,9 @@ done
 ```
 
 Recording runs the normal pipeline and saves the ordered findings after
-the first severity floor, before any verifier drops. Use a fresh output
+category filtering and the first severity floor, before any verifier drops.
+Replay preserves the recorded candidates even if today’s category defaults
+would exclude some. Record again to evaluate a new category policy. Use a fresh output
 path outside the fixture tree. The JSON object maps unique fixture names
 to `diff_sha256` and `findings`. Treat it like review data and replay only
 trusted recordings. Replay requires a cheap model, checks the name and

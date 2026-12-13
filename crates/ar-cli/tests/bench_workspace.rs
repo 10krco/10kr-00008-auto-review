@@ -444,7 +444,7 @@ async fn bench_replay_requires_a_verdict_for_every_candidate(
     }).to_string())?;
     fs::write(root.path().join("record.json"),json!({"caller":{
         "diff_sha256":"a195d2a1323e444deabe568f4de41e35bc34f9f5842e813fcb5e573fcfe3162b",
-        "findings":[{"path":"caller.py","line_start":1,"severity":"warning","message":"missing check"}]
+        "findings":[{"path":"caller.py","line_start":1,"severity":"warning","category":"style","message":"missing check"}]
     }}).to_string())?;
     for (mode, content, expected_calls) in [
         ("agentic", r#"{"tool":"read_file","path":"caller.py"}"#, 2),

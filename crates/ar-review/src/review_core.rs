@@ -174,15 +174,15 @@ async fn run_stages(
     let diff = args.diff;
 
     let mut suppressed = Suppressed::default();
+    // A recording fixes the verifier inputs, including older category choices.
+    let replay = matches!(input, FindingInput::Replay(_));
     let mut output = if let FindingInput::Replay(findings) = input {
-        let mut replay = ReviewOutput {
+        ReviewOutput {
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
             findings,
-        };
-        apply_category_filter(&mut replay, &args.review, &mut suppressed);
-        replay
+        }
     } else {
         let mut generated = generate_review(&args, &llm, increment).await?;
         apply_category_filter(&mut generated, &args.review, &mut suppressed);
@@ -207,7 +207,9 @@ async fn run_stages(
     let post_verify_count = output.findings.len();
     // Idempotent second pass after verification in case verifier rewrites
     // severity in future implementations.
-    apply_category_filter(&mut output, &args.review, &mut suppressed);
+    if !replay {
+        apply_category_filter(&mut output, &args.review, &mut suppressed);
+    }
     apply_severity_floor(&mut output, args.min_severity);
 
     // Last-mile path guard: the LLM may have emitted a finding
