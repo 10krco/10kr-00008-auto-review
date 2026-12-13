@@ -173,6 +173,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<String, ar_forge::HostError> {
+        if self.changed_code && self.duplicate_lines {
+            return Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,3 @@\n-old\n+edited\n+edited\n+modified\n".to_owned());
+        }
         if self.changed_code {
             return Ok(
                 "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+modified\n".to_owned(),
@@ -2967,4 +2970,57 @@ async fn repeated_findings_identify_legacy_siblings_by_stored_review() {
         .expect("record");
     let (_, outcome, _, _) = submit_with_history("", findings, host, Some(&store)).await;
     assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "same-start reports with different outcomes"
+)]
+async fn repeated_findings_prefer_matching_range_end() {
+    const LINE: u32 = 1;
+    let candidate = |end: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"line_end":end,"severity":"error","category":"correctness","title":"Original","message":message});
+    for host_end in [true, false] {
+        let mut host = RecordingHost {
+            changed_code: true,
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        for end in [2, 3] {
+            let prior = RecordingHost {
+                duplicate_lines: true,
+                ..RecordingHost::default()
+            };
+            let (initial, _, _, _) =
+                submit_with_history("", vec![candidate(end, "A")], prior, None).await;
+            let body = initial
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body;
+            let mut comment = with_inline("bot", body, Some(1)).inline.remove(0);
+            comment.id = u64::from(end);
+            comment.line_end = host_end.then_some(u64::from(end));
+            if end == 2 {
+                comment.body = format!("\u{2705} **Addressed in abc1234**\n\n{}", comment.body);
+            }
+            host.inline.push(comment);
+        }
+        let (next, outcome, _, _) =
+            submit_with_history("", vec![candidate(2, "B")], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 0);
+        assert!(next
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body
+            .contains("reappeared"));
+    }
 }

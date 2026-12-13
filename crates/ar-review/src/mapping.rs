@@ -9,8 +9,8 @@ use crate::history::Annotations;
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
-use crate::threads::{stamp_comparison, ThreadStatus};
-use crate::workspace::is_valid_git_sha;
+use crate::threads::{comparison_footer, stamp_comparison, ThreadStatus};
+
 use crate::workspace_tools::{check_relative_path, has_evidence_line};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::markdown::{append_suggestion, escape_fences};
@@ -162,8 +162,12 @@ pub struct PublishedFindings {
 pub(super) struct Marker<'body> {
     /// Normalized code fingerprint.
     pub anchor: &'body str,
+    /// Comparison base for incremental reviews.
+    pub comparison: Option<&'body str>,
     /// Finding without the generated footer.
     pub content: &'body str,
+    /// Original range end for hosts reporting only a start.
+    pub end: Option<u64>,
     /// Run-specific identity.
     pub id: &'body str,
     /// Original position when neither host nor store has a range.
@@ -261,6 +265,10 @@ fn stamp(
         .body
         .push_str("\n\n<!-- auto-review:position v1 line=");
     comment.body.push_str(&line_start.to_string());
+    if let Some(end) = line_end {
+        comment.body.push_str(" end=");
+        comment.body.push_str(&end.to_string());
+    }
     comment.body.push_str(" -->");
     if posting.hint {
         comment.body.push_str(&feedback_hint(&id));
@@ -287,15 +295,6 @@ fn feedback_hint(id: &str) -> String {
     format!("\n\n<sub>ar:{id:.8} \u{b7} reply @auto-review addressed | wontfix | incorrect</sub>")
 }
 
-/// Strip the v1 marker, matching hint and optional trailing agent prompt.
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt normalizes restricted visibility"
-)]
-pub(super) fn strip_marker(body: &str) -> &str {
-    parse_marker(body).map_or(body, |marker| marker.content)
-}
-
 /// Accept only the generated v1 layout.
 #[expect(clippy::pub_with_shorthand, reason = "shared by the review pipeline")]
 pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
@@ -316,27 +315,28 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
         let position = prose
             .rsplit_once("\n\n<!-- auto-review:position v1 line=")
             .and_then(|(body_text, value)| {
-                let line = value.strip_suffix(" -->")?.parse::<u64>().ok()?;
-                Some((body_text, line))
+                let range = value.strip_suffix(" -->")?;
+                let (line, end) = if let Some((start, last)) = range.split_once(" end=") {
+                    (start, Some(last.parse::<u64>().ok()?))
+                } else {
+                    (range, None)
+                };
+                Some((body_text, line.parse::<u64>().ok()?, end))
             });
         let original = position.map_or(prose, |entry| entry.0);
-        let link = original
+        // Early incremental reposts wrote the comparison after the link.
+        let (without_base, legacy) = comparison_footer(original);
+        let link = without_base
             .rsplit_once("\n\n<!-- auto-review:replaces v1 comment=")
-            .and_then(|(text_body, value)| {
-                // Early incremental reposts wrote comparison provenance
-                // between the predecessor and position footers.
-                let reference = value
-                    .rsplit_once("\n\n<!-- auto_review:comparison-base:v1:")
-                    .and_then(|(reference, comparison)| {
-                        is_valid_git_sha(comparison.strip_suffix(" -->")?).then_some(reference)
-                    })
-                    .unwrap_or(value);
-                let previous = reference.strip_suffix(" -->")?.parse::<u64>().ok()?;
-                Some((text_body, previous))
+            .and_then(|(body_text, value)| {
+                Some((body_text, value.strip_suffix(" -->")?.parse::<u64>().ok()?))
             });
+        let (concern, current) = comparison_footer(link.map_or(without_base, |entry| entry.0));
         return Some(Marker {
             anchor,
-            content: link.map_or(original, |entry| entry.0),
+            comparison: legacy.or(current),
+            content: concern,
+            end: position.and_then(|entry| entry.2),
             line: position.map(|entry| entry.1),
             predecessor: link.map(|entry| entry.1),
             id,
@@ -1085,7 +1085,7 @@ mod tests {
         assert!(comment.body.contains(&entry.id));
         assert!(!comment.body.contains("<sub>"));
         assert_eq!(
-            strip_marker(&comment.body),
+            parse_marker(&comment.body).expect("marker").content,
             finding_to_comment(out.findings.first().expect("blocker")).body
         );
     }
@@ -1119,9 +1119,7 @@ mod tests {
         let marker =
             parse_marker(&request.comments.first().expect("comment").body).expect("marker");
         assert_eq!(marker.predecessor, Some(7));
-        assert!(marker.content.ends_with(
-            "<!-- auto_review:comparison-base:v1:0123456789012345678901234567890123456789 -->"
-        ));
+        assert_eq!(marker.comparison, posting.comparison);
     }
 
     fn output(summary: &str, findings: Vec<ReviewFinding>) -> ReviewOutput {
@@ -1474,7 +1472,7 @@ mod tests {
             category: ar_prompts::FindingCategory::Correctness,
         };
         let req = request_for_head(&output("ok", vec![finding]), "x");
-        let comment_body = strip_marker(&req.comments[0].body);
+        let comment_body = parse_marker(&req.comments[0].body).map_or("", |marker| marker.content);
         assert!(comment_body.ends_with(&format!("{}\u{2026}", "x".repeat(599))));
     }
 

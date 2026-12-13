@@ -2,6 +2,7 @@
 
 use crate::mapping::{finding_fingerprints, finding_to_comment, parse_marker, Marker};
 use crate::pipeline::ReviewArgs;
+use crate::scope::posted_range;
 use alloc::collections::VecDeque;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
@@ -35,6 +36,8 @@ struct Occurrence<'body> {
 /// One prior occurrence with its optional current host position.
 #[derive(Clone, Copy)]
 struct Report {
+    /// Last line of this occurrence.
+    end: Option<u64>,
     /// Host comment identity.
     id: u64,
     /// One-based start line, when known.
@@ -84,7 +87,12 @@ impl History {
     }
 
     /// Prefer the original position to a copy of the code elsewhere.
-    fn choices(&self, line: u64, pair: &(String, String), message: &str) -> Vec<Choice> {
+    fn choices(
+        &self,
+        (line, end): (u64, u64),
+        pair: &(String, String),
+        message: &str,
+    ) -> Vec<Choice> {
         let exact = self.pairs.get(pair);
         let anchor = self.anchors.get(&pair.0);
         let title = self.texts.get(&pair.1);
@@ -104,6 +112,8 @@ impl History {
             for report in reports.into_iter().flatten() {
                 if (position.is_none() || position == report.line) && seen.insert(report.id) {
                     choices.push(Choice {
+                        same_range: report.line == Some(line)
+                            && report.end.or(report.line) == Some(end),
                         same_message: self
                             .messages
                             .get(&report.id)
@@ -139,7 +149,10 @@ impl History {
             .enumerate()
             .map(|(index, finding)| {
                 (
-                    u64::from(finding.line_start),
+                    {
+                        let (line, end) = posted_range(diff, finding);
+                        (u64::from(line), u64::from(end.unwrap_or(line)))
+                    },
                     finding_fingerprints(diff, args.workspace_path, finding),
                     finding_to_comment(finding).body,
                     index,
@@ -189,12 +202,14 @@ struct Choice {
     report: Report,
     /// Equal rendered message after ignoring headings.
     same_message: bool,
+    /// Equal start and end lines.
+    same_range: bool,
     /// Index in the preference order returned by `History::choices`.
     tier: usize,
 }
 
 /// Changes to match counts, compared lexicographically, strongest first.
-type Gain = ([isize; 6], isize);
+type Gain = ([isize; 6], isize, isize);
 
 /// One-to-one maximum weight assignment of reports to candidates.
 #[derive(Default)]
@@ -231,13 +246,15 @@ impl Matching {
                 if let Some(count) = score.0.get_mut(choice.tier) {
                     *count = count.saturating_add(1);
                 }
-                score.1 = score.1.saturating_add(isize::from(choice.same_message));
+                score.1 = score.1.saturating_add(isize::from(choice.same_range));
+                score.2 = score.2.saturating_add(isize::from(choice.same_message));
                 if let Some(&owner) = self.owners.get(&choice.report.id) {
                     if let Some(prior) = self.selected.get(&owner) {
                         if let Some(count) = score.0.get_mut(prior.tier) {
                             *count = count.saturating_sub(1);
                         }
-                        score.1 = score.1.saturating_sub(isize::from(prior.same_message));
+                        score.1 = score.1.saturating_sub(isize::from(prior.same_range));
+                        score.2 = score.2.saturating_sub(isize::from(prior.same_message));
                     }
                     if gains.get(&owner).is_none_or(|old| score > *old) {
                         gains.insert(owner, score);
@@ -352,18 +369,18 @@ pub(super) async fn load(
                 }),
             });
         let outcome = stored.map(|row| row.outcome.as_str());
-        let (line, end) = if comment.line.is_some() {
-            (comment.line, comment.line_end)
-        } else {
-            stored.map_or((marker.line, None), |row| {
-                (
-                    Some(u64::from(row.finding.line_start)),
-                    row.finding.line_end.map(u64::from),
-                )
-            })
-        };
+        let stored_line = stored.map(|row| u64::from(row.finding.line_start));
+        let line = comment.line.or(stored_line).or(marker.line);
+        let end = comment.line_end.or_else(|| {
+            let original = stored_line.or(marker.line)?;
+            let last = stored
+                .and_then(|row| row.finding.line_end.map(u64::from))
+                .or(marker.end)?;
+            line?.checked_add(last.checked_sub(original)?)
+        });
         let state = disposition(outcome, marker.content);
         let report = Report {
+            end,
             id: comment.id,
             line,
             state,
