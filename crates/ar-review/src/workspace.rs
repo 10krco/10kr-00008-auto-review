@@ -1148,6 +1148,49 @@ where
     Ok((out, false))
 }
 
+/// Resolve one literal path for the synchronous comment mapper. Require the
+/// supplied repository itself, never an enclosing repository. Check the size
+/// before reading the immutable blob, independently of edits in the checkout.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn evidence_text(root: &Path, head: &str, path: &str, max_bytes: u64) -> Option<String> {
+    if !is_valid_git_sha(head) {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let output = hermetic_git_command()
+            .as_std_mut()
+            .current_dir(root)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args([
+                "--git-dir=.git",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+            ])
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let listing = git(&["ls-tree", "-lz", "--full-tree", head, "--", path])?;
+    let (entry, name) = str::from_utf8(&listing)
+        .ok()?
+        .strip_suffix('\0')?
+        .split_once('\t')?;
+    let mut fields = entry.split_ascii_whitespace();
+    if name != path || !matches!(fields.next()?, "100644" | "100755") || fields.next()? != "blob" {
+        return None;
+    }
+    let oid = fields.next()?;
+    if !is_valid_git_sha(oid) || fields.next()?.parse::<u64>().ok()? > max_bytes {
+        return None;
+    }
+    String::from_utf8(git(&["cat-file", "blob", oid])?).ok()
+}
+
 /// A `git` command isolated from system, global and environment config and
 /// credential helpers, killed when dropped.
 fn hermetic_git_command() -> Command {

@@ -431,7 +431,7 @@ fn inline_comments<'finding>(
     let mut comments = Vec::new();
     for finding in selected {
         let mut comment = finding_to_comment(finding);
-        append_evidence(&mut comment.body, finding, posting.workspace, ranges);
+        append_evidence(&mut comment.body, finding, posting, ranges);
         if let Some(code) = finding
             .suggestion
             .as_deref()
@@ -454,7 +454,7 @@ fn inline_comments<'finding>(
 fn append_evidence(
     body: &mut String,
     finding: &ReviewFinding,
-    workspace: Option<&Path>,
+    posting: &Posting<'_>,
     ranges: &RightSideRanges<'_>,
 ) {
     let mut opened = false;
@@ -473,8 +473,8 @@ fn append_evidence(
         {
             continue;
         }
-        let verified = match workspace {
-            Some(root) => has_evidence_line(root, path, line),
+        let verified = match posting.workspace {
+            Some(root) => has_evidence_line(root, posting.head_sha, path, line),
             None => check_relative_path(path).is_ok() && ranges.proves_line(path, line),
         };
         if !verified {

@@ -104,7 +104,8 @@ The bot never applies a suggestion.
 
 Expand **Why this was flagged** on an inline comment to see up to three
 supporting locations and the model's explanation of each. The reviewer
-checks line numbers against the checkout. Without a checkout, it shows
+checks that each path is a regular file in the checkout and verifies line
+numbers against the reviewed Git commit. Without a checkout, it shows
 only locations where the patch confirms both the line number and a regular
 file mode. For example, when GitHub returns individual patches for a large
 pull request, those patches omit file modes and the reviewer skips citations.

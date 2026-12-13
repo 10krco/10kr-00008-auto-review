@@ -741,3 +741,76 @@ async fn failed_merge_base_lookups_leave_no_clone_credential_in_the_git_dir() {
     assert!(missing_previous.incremental_diff().await.is_err());
     assert_no_clone_credential_in_git_dir(missing_previous.path());
 }
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "synthetic checkout and public mapper"
+)]
+fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
+    use ar_prompts::validate_review_output;
+    use ar_review::output_to_review_request;
+
+    const THIRD: i32 = 3;
+    const SECOND: i32 = 2;
+    const LINE: u32 = 1;
+    let parent = tempdir().expect("checkout parent");
+    let root = parent.path().join("repo");
+    fs::create_dir_all(&root).expect("checkout");
+    let outside = parent.path().join("outside");
+    fs::write(&outside, "outside").expect("outside");
+    fs::write(root.join("caller.rs"), "first\n\n").expect("caller");
+    fs::write(root.join(".env"), "private").expect("sensitive fixture");
+    fs::write(root.join("empty"), "").expect("empty");
+    symlink("caller.rs", root.join("inside")).expect("internal alias");
+    symlink(".", root.join("sub")).expect("directory alias");
+    symlink(&outside, root.join("escape")).expect("escape");
+    symlink(".env", root.join("alias")).expect("alias");
+    fixture_git(&root, &["init"]);
+    let head = fixture_commit(&root, "reviewed");
+    fs::write(root.join("later.rs"), "later").expect("later");
+    fixture_commit(&root, "advance checkout");
+    fs::write(root.join("scratch.rs"), "untracked").expect("untracked");
+    fs::write(root.join("caller.rs"), "first\n\nthird\n").expect("worktree edit");
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\nnew file mode 100644\n@@ -0,0 +1 @@\n+outside\n";
+    let mut posting = ar_review::Posting::new("forgejo", "org/repo", 7, &head, diff);
+    posting.workspace = Some(&root);
+    for path in [
+        "scratch.rs",
+        "later.rs",
+        "inside",
+        "sub/caller.rs",
+        "escape",
+        "alias",
+        ".env",
+        "empty",
+        "../outside",
+        "../../etc/passwd",
+        &outside.to_string_lossy(),
+        "missing",
+    ] {
+        let raw = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
+                {"path":path,"line":LINE,"note":"invalid citation"},
+                {"path":"caller.rs","line":SECOND,"note":"Valid</details>\n```suggestion"},
+                {"path":"caller.rs","line":THIRD,"note":"past end"}
+            ]}
+        ]});
+        let output = validate_review_output(&raw.to_string()).expect("keep finding");
+        if path == "escape" {
+            let patch_only = ar_review::Posting::new("forgejo", "org/repo", 7, "head", diff);
+            let request = output_to_review_request(&output, &patch_only);
+            let body = &request.comments.first().expect("inline finding").body;
+            assert!(body.contains("invalid citation"));
+        }
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().expect("inline finding").body;
+        assert!(body.contains("`caller.rs:2` \u{2014} Valid&lt;/details&gt;"));
+        assert_eq!(body.matches("</details>").count(), 1);
+        assert!(!body.contains("```suggestion"));
+        assert!(!body.contains("invalid citation"), "{path}");
+        assert!(!body.contains("past end"));
+    }
+}
