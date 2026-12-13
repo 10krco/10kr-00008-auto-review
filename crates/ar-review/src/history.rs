@@ -469,12 +469,27 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
     // only once across reviews. Distinct siblings within one review
     // are known to represent separate occurrences.
     if next.marker.predecessor.is_none() {
-        if let Some(index) = siblings.iter().rposition(|prior| {
-            let same_review = next.review.is_some() && next.review == prior.review;
-            // New publishers link reposts explicitly and reserve older IDs.
-            // Only a copied identity or a legacy marker implies a repeat.
-            !same_review && (next.marker.line.is_none() || prior.marker.id == next.marker.id)
-        }) {
+        // A forced review may repeat just one of several equal-range
+        // concerns. The ID survives on the same head, the prose can
+        // disambiguate a changed head, and recency breaks residual ties.
+        let message = message_text(next.marker.content);
+        let predecessor = siblings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, prior)| {
+                let same_review = next.review.is_some() && next.review == prior.review;
+                let same_id = prior.marker.id == next.marker.id;
+                if same_review || (next.marker.line.is_some() && !same_id) {
+                    return None;
+                }
+                Some((
+                    same_id,
+                    message_text(prior.marker.content) == message,
+                    index,
+                ))
+            })
+            .max();
+        if let Some((_, _, index)) = predecessor {
             siblings.remove(index);
         }
     }

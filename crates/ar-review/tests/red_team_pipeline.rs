@@ -3024,3 +3024,46 @@ async fn repeated_findings_prefer_matching_range_end() {
             .contains("reappeared"));
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "partial repost of legacy siblings"
+)]
+async fn repeated_findings_retain_the_untouched_legacy_sibling() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (_, origin, _, _) = submit_candidates("", vec![candidate("A")]).await;
+    let original = origin.posted.first().expect("finding");
+    let legacy = |id: u64, message: &str| {
+        format!("**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={id:032x} a={} t={} -->",original.fp_anchor,original.fp_text)
+    };
+    for repeated in [legacy(1, "Reworded"), legacy(3, "A")] {
+        let mut host = with_inline("bot", legacy(1, "A"), Some(1));
+        let mut sibling = with_inline(
+            "bot",
+            format!("\u{2705} **Addressed in abc1234**\n\n{}", legacy(2, "B")),
+            Some(1),
+        )
+        .inline
+        .remove(0);
+        sibling.id = 2;
+        let mut latest = with_inline("bot", repeated, Some(2)).inline.remove(0);
+        latest.id = 3;
+        host.inline.extend([sibling, latest]);
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate("A"), candidate("B")], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let posted = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        assert!(posted.contains("**Original** \u{2014} B\n"));
+        assert!(posted.contains("reappeared"));
+    }
+}
