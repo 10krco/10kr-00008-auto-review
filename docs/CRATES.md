@@ -79,6 +79,15 @@ treated as a low-value category. Serialized findings always include both
 fields. The review event and severity floor are derived from `severity` only;
 `category` does not change them.
 
+## Repository guidelines
+
+`ar-orchestrator` passes the base branch and repository settings into
+`ar-review` workspace preparation. The workspace pins a Git tree before
+removing the remote. `guidelines` selects files from its metadata for
+the filtered changed paths. `ar-prompts` fences and budgets the YAML
+guidelines first and each selected file in order. Debug logs record
+the source disposition and fetched revision.
+
 ## `ar-review` local pull-request diff
 
 `prepare_workspace_from_clone_url(clone_url, head_sha, base_sha,

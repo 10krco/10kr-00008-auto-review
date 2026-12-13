@@ -16,8 +16,8 @@ use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
 use ar_llm::{ModelTier, Router as LlmRouter};
 use ar_prompts::{
-    render_review_prompt_with_increment, system_prompt, ReviewFinding, ReviewOutput,
-    ReviewPromptInputs, ReviewSeverity,
+    render_review_prompt_with_increment, system_prompt, GuidelineBlocks, ReviewFinding,
+    ReviewOutput, ReviewPromptInputs, ReviewSeverity,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -62,7 +62,7 @@ pub struct ReviewCoreArgs<'args> {
     /// Per-run nonce for the untrusted-data fences in the review prompt;
     /// the caller shares it with any other prompt it fences in the same run.
     pub fence_nonce: &'args str,
-    pub guidelines: &'args str,
+    pub guidelines: GuidelineBlocks,
     pub llm: &'args LlmRouter,
     /// Operator floor inherited by the standard profile.
     pub min_severity: ReviewSeverity,
@@ -261,7 +261,7 @@ async fn generate_review(
             pr_body: args.pr_body,
             diff: args.diff,
             changed_files: args.changed_files,
-            guidelines: args.guidelines,
+            guidelines: args.guidelines.clone(),
             repo_context: args.repo_context,
             previous_review_sha: args.previous_review_sha,
             prior_discussion: args.prior_discussion,
@@ -359,7 +359,7 @@ mod tests {
             pr_body: "body",
             diff: "diff --git a/src/a.rs b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
             changed_files: &changed_files,
-            guidelines: "",
+            guidelines: GuidelineBlocks::default(),
             repo_context: "",
             previous_review_sha: None,
             prior_discussion: "",

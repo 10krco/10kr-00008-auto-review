@@ -18,6 +18,7 @@ pub mod context_builder;
 pub mod diff;
 pub mod error;
 pub mod fingerprint;
+mod guidelines;
 pub mod heal;
 pub mod host;
 pub mod ignored;

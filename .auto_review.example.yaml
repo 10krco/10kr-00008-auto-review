@@ -50,6 +50,13 @@ pr_metadata_check:
     - "Security-sensitive changes must describe the threat model impact."
     - "Schema migrations must mention rollback risk."
 
+# Optional base-branch files, from root to the nearest changed directory.
+# Disable to retain only YAML guidance. See "Repository guidelines".
+guideline_files:
+  enabled: true
+  sources: [agents_md, claude_md]
+  agents_md: full
+
 # Free-form project conventions. They reach the model as fenced untrusted
 # data in the review prompt (see "How guidelines reach the model" in
 # docs/USER-GUIDE.md): they shape what the reviewer flags, not how it

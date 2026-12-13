@@ -21,6 +21,7 @@ const KNOWN_KEYS: &[&str] = &[
     "automatic_review",
     "enabled",
     "github_automatic_review",
+    "guideline_files",
     "guidelines",
     "ignored_paths",
     "pr_metadata_check",
@@ -183,6 +184,10 @@ pub struct RepoConfig {
     #[serde(default)]
     github_automatic_review: serde_yaml::Value,
 
+    /// Optional instruction files from the base branch.
+    #[serde(default = "empty_guideline_mapping")]
+    guideline_files: serde_yaml::Value,
+
     /// Repo-author free-form project conventions ("we never use raw
     /// SQL", "always prefer immutable types", etc.). They reach the
     /// review prompt inside a `guidelines` untrusted-data fence, so they
@@ -208,6 +213,51 @@ pub struct RepoConfig {
     /// Decode separately so invalid categories cannot reset admission controls.
     #[serde(default)]
     review: serde_yaml::Value,
+}
+
+/// Available base-branch conventions.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Source {
+    /// Read AGENTS.md.
+    AgentsMd,
+    /// Read CLAUDE.md including .claude/CLAUDE.md at root.
+    ClaudeMd,
+}
+
+/// How to interpret AGENTS.md.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AgentsMode {
+    /// Include all sections, subject to the shared prompt budget.
+    #[default]
+    Full,
+}
+
+/// Optional repository conventions.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GuidelineFiles {
+    /// Sections of AGENTS.md to use.
+    pub agents_md: AgentsMode,
+    /// Whether to fetch files from the base branch.
+    pub enabled: bool,
+    /// File families to include in fixed precedence order.
+    pub sources: Vec<Source>,
+}
+
+impl Default for GuidelineFiles {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            agents_md: AgentsMode::Full,
+            enabled: true,
+            sources: vec![Source::AgentsMd, Source::ClaudeMd],
+        }
+    }
 }
 
 impl RepoConfig {
@@ -279,6 +329,22 @@ impl RepoConfig {
         }
     }
 
+    /// Decode optional guidance independently of review admission.
+    ///
+    /// # Errors
+    ///
+    /// Reject invalid mappings, source names and modes.
+    #[inline]
+    pub fn guideline_files(&self) -> Result<GuidelineFiles, serde_yaml::Error> {
+        let value = &self.guideline_files;
+        if !value.is_mapping() {
+            return Err(serde_yaml::Error::custom(
+                "guideline_files must be a mapping",
+            ));
+        }
+        serde_yaml::from_value(value.clone())
+    }
+
     /// Whether `login` can request a chat approval. An empty
     /// `override_approvers` list authorizes nobody. Matching is case-insensitive.
     #[inline]
@@ -335,6 +401,7 @@ impl Default for RepoConfig {
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
+            guideline_files: empty_guideline_mapping(),
             guidelines: String::new(),
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
@@ -494,6 +561,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Only an absent field uses defaults. Explicit YAML null remains invalid.
+fn empty_guideline_mapping() -> serde_yaml::Value {
+    serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+}
+
 /// Missing overrides inherit the profile. Explicit nulls are invalid.
 fn explicit<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
 where
@@ -524,6 +596,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
     config.approval()?;
     config.decode_review()?;
+    config.guideline_files()?;
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)
@@ -559,6 +632,19 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
             }
         }
 
+        if let Some(files) = map
+            .get("guideline_files")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for key in files.keys() {
+                let name = key.as_str().ok_or_else(|| {
+                    serde_yaml::Error::custom("guideline_files keys must be strings")
+                })?;
+                if !["enabled", "sources", "agents_md"].contains(&name) {
+                    unknown.push(format!("guideline_files.{name}"));
+                }
+            }
+        }
         if let Some(review) = map.get("review").and_then(serde_yaml::Value::as_mapping) {
             for key in review.keys() {
                 let name = key
