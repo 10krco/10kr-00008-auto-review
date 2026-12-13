@@ -314,7 +314,7 @@ impl ChatHandler<'_> {
         pr: &PullRequestSummary,
         source: u64,
     ) -> Result<(), ChatError> {
-        match self.policy_recommendation_after_refresh(ctx, pr).await {
+        match self.policy_recommendation_after_refresh(ctx, pr, None).await {
             Some(RecordedRecommendation::Ready(id)) if id == source => (),
             Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
             _ =>
@@ -329,7 +329,9 @@ impl ChatHandler<'_> {
             .await
             .is_ok_and(|threads| threads.is_empty());
         if clear
-            && self.policy_recommendation_after_refresh(ctx, pr).await
+            && self
+                .policy_recommendation_after_refresh(ctx, pr, Some(receipt))
+                .await
                 == Some(RecordedRecommendation::Ready(source))
         {
             return Ok(());
@@ -649,7 +651,7 @@ impl ChatHandler<'_> {
         }
 
         let source = if policy_request {
-            match self.policy_recommendation(ctx, &pr).await {
+            match self.policy_recommendation(ctx, &pr, None).await {
                 Some(RecordedRecommendation::Ready(id)) if !pr.author_login.eq_ignore_ascii_case(ctx.bot_login) => Some(id),
                 Some(RecordedRecommendation::Ready(_)) => return self.post(ctx, "I can't approve a PR authored by the review bot.").await,
                 Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
@@ -1200,12 +1202,24 @@ impl ChatHandler<'_> {
         &self,
         ctx: ChatContext<'_>,
         pr: &PullRequestSummary,
+        receipt: Option<u64>,
     ) -> Option<RecordedRecommendation> {
         let reviews = self
             .host
             .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
             .await
             .ok()?;
+        // An otherwise complete response can still predate the write.
+        if let Some(id) = receipt {
+            reviews.iter().find(|review| {
+                review.id == id
+                    && review.user.login.eq_ignore_ascii_case(ctx.bot_login)
+                    && review.commit_id.as_deref() == Some(pr.head.sha.as_str())
+                    && review.state.eq_ignore_ascii_case("APPROVED")
+                    && !review.dismissed
+                    && review.body.trim() == CHAT_APPROVAL_RECEIPT
+            })?;
+        }
         latest_bot_recommendation(&reviews, ctx.bot_login, pr)
     }
 
@@ -1214,6 +1228,7 @@ impl ChatHandler<'_> {
         &self,
         ctx: ChatContext<'_>,
         pr: &PullRequestSummary,
+        receipt: Option<u64>,
     ) -> Option<RecordedRecommendation> {
         let current = self
             .host
@@ -1230,7 +1245,7 @@ impl ChatHandler<'_> {
             && current.base.ref_name == pr.base.ref_name
             && current.base.sha == pr.base.sha
         {
-            self.policy_recommendation(ctx, pr).await
+            self.policy_recommendation(ctx, pr, receipt).await
         } else {
             None
         }

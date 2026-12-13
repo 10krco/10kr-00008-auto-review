@@ -740,16 +740,30 @@ mod policy {
                 .mount(server)
                 .await;
         }
+        let mut visible = inventory.to_vec();
+        if initial.is_none() {
+            Mock::given(method("GET"))
+                .and(path(reviews))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", inventory.len().to_string())
+                        .set_body_json(inventory),
+                )
+                .up_to_n_times(3)
+                .mount(server)
+                .await;
+            visible.push(chat_receipt(u64::MAX));
+        }
         Mock::given(method("GET"))
             .and(path(reviews))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .insert_header("x-total-count", inventory.len().to_string())
-                    .set_body_json(inventory),
+                    .insert_header("x-total-count", visible.len().to_string())
+                    .set_body_json(&visible),
             )
             .mount(server)
             .await;
-        for review in inventory {
+        for review in &visible {
             let comments = format!("{reviews}/{}/comments", review["id"]);
             let clean = Mock::given(method("GET"))
                 .and(path(comments.clone()))
@@ -771,6 +785,15 @@ mod policy {
             )
             .mount(server)
             .await;
+    }
+
+    fn chat_receipt(id: u64) -> serde_json::Value {
+        use ar_review::outstanding::CHAT_APPROVAL_RECEIPT;
+        serde_json::json!({
+            "id": id, "user": {"login": "Auto-Review"}, "state": "APPROVED",
+            "commit_id": "deadbeef", "comments_count": u64::MIN,
+            "body": CHAT_APPROVAL_RECEIPT
+        })
     }
 
     // Digest of the standard fixture title and body, with the title byte length prefixed.
@@ -1190,7 +1213,7 @@ mod policy {
                 "pr-author",
                 "carol",
                 "approval: {mode: on}",
-                from_ref(&withdrawn),
+                &[withdrawn.clone(), chat_receipt(u64::MAX)],
                 Some((&[policy_review(1, "Ready")], change)),
                 None,
             )
@@ -1271,5 +1294,34 @@ mod policy {
                 .is_some_and(|body| body.contains(reason)),
             "{response}"
         );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON fixture")]
+    async fn chat_policy_withdraws_when_exact_live_receipt_is_not_visible() {
+        let ready = policy_review(1, "Ready");
+        let mut invalid = vec![vec![ready.clone()], vec![ready.clone(), chat_receipt(2)]];
+        for (field, value) in [
+            ("user", serde_json::json!({"login":"someone"})),
+            ("commit_id", "other".into()),
+            ("state", "COMMENT".into()),
+            ("dismissed", true.into()),
+            ("body", "different".into()),
+        ] {
+            let mut receipt = chat_receipt(u64::MAX);
+            receipt[field] = value;
+            invalid.push(vec![ready.clone(), receipt]);
+        }
+        for inventory in invalid {
+            let _result = policy_with_first_read(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                &inventory,
+                Some((from_ref(&ready), Change::DuringApproval)),
+                None,
+            )
+            .await;
+        }
     }
 }
