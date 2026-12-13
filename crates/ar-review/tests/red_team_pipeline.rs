@@ -2347,3 +2347,43 @@ async fn repeated_findings_follow_the_latest_matching_report() {
         );
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun with shared title and distinct anchors"
+)]
+async fn repeated_findings_reserve_each_report_for_one_anchor() {
+    const LINE: u32 = 1;
+    let candidate = |category: &str, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":category,"title":"Original","message":message});
+    let existing = candidate("correctness", "Existing occurrence");
+    let fresh = candidate("security", "New occurrence");
+    let (initial, _, _, _) = submit_candidates("", vec![existing.clone()]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for findings in [vec![fresh.clone(), existing.clone()], vec![existing, fresh]] {
+        let (host, outcome, _, _) = submit_with_history(
+            "",
+            findings,
+            with_inline("bot", original.clone(), Some(1)),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let review = host.posted_reviews.into_inner().expect("review").remove(0);
+        assert_eq!(review.comments.len(), 1);
+        assert!(review
+            .comments
+            .first()
+            .expect("comment")
+            .body
+            .contains("New occurrence"));
+    }
+}

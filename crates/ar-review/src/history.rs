@@ -7,7 +7,7 @@ use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
 
 /// How to handle a repeat of a previous report.
@@ -51,36 +51,66 @@ impl History {
         discussion.insert_str(0, &self.titles);
     }
 
-    /// The newest report matching either fingerprint decides the outcome.
-    /// Return None to defer to legacy thread matching.
-    pub(super) fn keep(
+    /// Reserve exact anchors before title-only matches, regardless of model order.
+    /// Each report can account for at most one current occurrence.
+    pub(super) fn reconcile(
         &self,
         args: &ReviewArgs<'_>,
         diff: &str,
-        finding: &ReviewFinding,
+        findings: &mut Vec<ReviewFinding>,
         labels: &mut Annotations,
-    ) -> Option<bool> {
+        fallback: impl Fn(&ReviewFinding) -> bool,
+    ) {
         if self.anchors.is_empty() {
-            return None;
+            findings.retain(fallback);
+            return;
         }
-        let (anchor, text) = finding_fingerprints(diff, args.workspace_path, finding);
-        let (_, state) = self
-            .anchors
-            .get(&anchor)
-            .into_iter()
-            .chain(self.texts.get(&text))
-            .max_by_key(|entry| entry.0)
-            .copied()?;
+        let mut reserved = HashSet::new();
+        let candidates: Vec<_> = findings
+            .iter()
+            .map(|finding| {
+                let (anchor, text) = finding_fingerprints(diff, args.workspace_path, finding);
+                let exact = self.anchors.get(&anchor).copied();
+                if let Some((id, _)) = exact {
+                    reserved.insert(id);
+                }
+                (exact, self.texts.get(&text).copied())
+            })
+            .collect();
+        let mut matches = candidates.into_iter();
+        let mut used = HashSet::new();
+        findings.retain(|finding| {
+            let Some((exact, title)) = matches.next() else {
+                return fallback(finding);
+            };
+            let available = title.filter(|entry| !reserved.contains(&entry.0));
+            let report = exact
+                .into_iter()
+                .chain(available)
+                .filter(|entry| !used.contains(&entry.0))
+                .max_by_key(|entry| entry.0);
+            let Some((id, state)) = report else {
+                return fallback(finding);
+            };
+            used.insert(id);
+            labels.keep(finding, state)
+        });
+    }
+}
+
+impl Annotations {
+    /// Apply a single matched report without changing its fingerprint.
+    fn keep(&mut self, finding: &ReviewFinding, state: State) -> bool {
         match state {
             State::Open => {
-                labels.deduplicated.push(finding.severity);
-                Some(false)
+                self.deduplicated.push(finding.severity);
+                false
             }
             State::Addressed => {
-                labels.reappeared.push(finding.clone());
-                Some(true)
+                self.reappeared.push(finding.clone());
+                true
             }
-            State::Dismissed => Some(true),
+            State::Dismissed => true,
         }
     }
 }

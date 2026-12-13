@@ -956,10 +956,7 @@ async fn reconcile_findings(
 ) -> ThreadStatus {
     let (output, history, labels) = candidates;
     let mut status = reconcile(args, llm, diff, nonce, workspace).await;
-    output.findings.retain(|finding| {
-        if let Some(keep) = history.keep(args, diff, finding, labels) {
-            return keep;
-        }
+    history.reconcile(args, diff, &mut output.findings, labels, |finding| {
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
             || !status.already_posted(args, &finding_to_comment(finding))
