@@ -414,12 +414,21 @@ pub(super) fn map_review_with_evidence(
 
 /// Keep model text on one row and outside the surrounding HTML.
 fn overflow_cell(text: &str) -> String {
-    text.replace(char::is_control, " ")
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\\', r"\\")
-        .replace('|', r"\|")
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\\' | '|' | '[' | ']' | '_' | '*' | '`' | '~' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ if ch.is_control() => escaped.push(' '),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 /// Only line-level errors are eligible for inline conversations.
@@ -447,6 +456,11 @@ fn append_overflow(
         }
         let path = overflow_cell(&finding.path);
         let line = finding.line_start;
+        let side = if finding.side == FindingSide::Old {
+            " (old)"
+        } else {
+            ""
+        };
         let mut title = overflow_cell(&sanitize_title(&finding.title));
         if title.is_empty() {
             title = overflow_cell(&sanitize_title(&finding.message));
@@ -457,7 +471,7 @@ fn append_overflow(
         mapped
             .starts
             .push((summary.len(), finding.severity, finding.category));
-        if writeln!(summary, "- error | {path}:{line} | {title}").is_err() {
+        if writeln!(summary, "- error | {path}:{line}{side} | {title}").is_err() {
             break;
         }
     }
@@ -532,30 +546,24 @@ pub(super) fn render_body(
     let visible = if body.len() > REVIEW_BODY_MAX_BYTES {
         let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
         let close = "\n\n</details>";
-        let inside_overflow = start < prefix_budget.saturating_sub(close.len())
-            && prefix_budget < start.saturating_add(mapped.overflow_end);
-        let budget = if inside_overflow {
-            prefix_budget.saturating_sub(close.len())
-        } else {
-            prefix_budget
-        };
-        let prefix_bytes = char_boundary_prefix(&body, budget).len();
-        body.truncate(prefix_bytes);
-        if inside_overflow {
-            // A partial row must not count as a published finding.
-            let boundary = body.rfind('\n').unwrap_or(start);
-            if boundary > start.saturating_add(2) {
-                body.truncate(boundary);
-                body.push_str(close);
+        let visible_content =
+            if start < prefix_budget && prefix_budget < start.saturating_add(mapped.overflow_end) {
+                // Reserve the closing tag and publish only complete rows.
+                let budget = prefix_budget.saturating_sub(close.len()).max(start);
+                let prefix = char_boundary_prefix(&body, budget);
+                let boundary = prefix.rfind('\n').unwrap_or(start);
+                if boundary > start.saturating_add(2) {
+                    body.truncate(boundary);
+                    body.push_str(close);
+                    boundary
+                } else {
+                    body.truncate(start);
+                    start
+                }
             } else {
-                body.truncate(start);
-            }
-        }
-        let visible_content = if inside_overflow {
-            body.len().saturating_sub(close.len())
-        } else {
-            prefix_bytes
-        };
+                body.truncate(char_boundary_prefix(&body, prefix_budget).len());
+                body.len()
+            };
         body.push_str(TRUNCATION_NOTE);
         visible_content
     } else {
@@ -721,6 +729,33 @@ mod tests {
             r"error | {prefix}a  \|b:7 | check\|this &lt;/details&gt;"
         )));
         assert_eq!(req.body.matches("</details>").count(), 1);
+    }
+
+    #[test]
+    fn overflow_preserves_literal_markdown_and_deletion_locations() {
+        let mut removed = finding(ReviewSeverity::Error, 7, None);
+        removed.side = FindingSide::Old;
+        removed.path = "pkg/__init__/[report](notes.md)".into();
+        removed.title = "![chart](image.png) *bold* `name` ~old~".into();
+        let mut posting = Posting::new("forgejo", "org/repo", 1, "head", "");
+        posting.max_inline_comments = 0;
+        let request = output_to_review_request(&output("", vec![removed]), &posting);
+        assert_eq!(request.comments.len(), 0);
+        assert!(request.body.contains(
+            r"error | pkg/\_\_init\_\_/\[report\](notes.md):7 (old) | !\[chart\](image.png) \*bold\* \`name\` \~old\~"
+        ));
+    }
+
+    #[test]
+    fn overflow_omits_header_when_only_the_opening_tag_fits() {
+        let item = finding(ReviewSeverity::Error, 1, None);
+        let mut mapped = MappedFindings::default();
+        append_overflow(&mut mapped, &[&item], &[]);
+        let reserved = "\n\n<details>\n\n[review body truncated]\n".len();
+        let preamble = "a".repeat(REVIEW_BODY_MAX_BYTES.saturating_sub(reserved));
+        let (body, counts) = render_body(&output("", vec![]), &preamble, mapped);
+        assert!(!body.contains("<details>"));
+        assert_eq!(counts.errors, 0);
     }
 
     #[test]
