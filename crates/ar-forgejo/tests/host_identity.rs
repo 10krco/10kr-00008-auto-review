@@ -3,7 +3,7 @@
 use ar_forge::{HostCapabilities, ReviewHost};
 use ar_forgejo::Client;
 use serde_json::json;
-use wiremock::matchers::{body_json, header, method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[expect(
@@ -226,27 +226,34 @@ async fn failed_user_lookup_is_an_error() {
     reason = "JSON values are untyped fixture numbers"
 )]
 async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
-    for (version, end, ranged) in [
-        ("15.0.1", 52, false),
-        ("16.0.0", 52, true),
-        ("16.0.0", 53, false),
+    let suggestion = "check\n\n````suggestion\nfix ```\n````";
+    let literal = "check\n\n````text\nfix ```\n````";
+    for (version, end, ranged, body) in [
+        ("15.0.1", 52, false, suggestion),
+        ("16.0.0", 52, true, suggestion),
+        ("18.0.0", 52, true, suggestion),
+        ("unknown", 52, false, literal),
+        ("", 52, false, literal),
+        ("18.0.0", 53, false, literal),
+        ("unknown", 2, false, suggestion),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/version"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":version})))
+            .respond_with(if version.is_empty() {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"version":version}))
+            })
             .mount(&server)
             .await;
         let comment = if ranged {
-            json!({"path":"x","body":"check","new_position":2,"extra_lines_count":50})
+            json!({"path":"x","body":body,"new_position":2,"extra_lines_count":50})
         } else {
-            json!({"path":"x","body":"check","new_position":2})
+            json!({"path":"x","body":body,"new_position":2})
         };
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
-            .and(body_json(json!({
-                "body":"review","event":"COMMENT","commit_id":"head","comments":[comment]
-            })))
             .respond_with(
                 ResponseTemplate::new(201).set_body_json(json!({"id":99,"state":"COMMENT"})),
             )
@@ -259,7 +266,7 @@ async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
             commit_id: "head".into(),
             comments: vec![ar_forge::ReviewComment {
                 path: "x".into(),
-                body: "check".into(),
+                body: suggestion.into(),
                 new_position: Some(2),
                 new_line_end: Some(end),
                 old_position: None,
@@ -268,6 +275,19 @@ async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
         client
             .create_review("o", "r", 7, &request)
             .await
-            .expect("review matches Forgejo schema");
+            .expect("review submitted");
+        let requests = server.received_requests().await.expect("wire requests");
+        let posted = requests
+            .last()
+            .expect("POST")
+            .body_json::<serde_json::Value>()
+            .expect("review JSON");
+        assert_eq!(
+            posted,
+            json!({
+                "body":"review","event":"COMMENT","commit_id":"head","comments":[comment]
+            }),
+            "Forgejo version {version:?}, end {end}"
+        );
     }
 }

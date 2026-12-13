@@ -59,7 +59,8 @@ impl ThreadStatus {
                             .strip_prefix(&comment.body)
                             .and_then(|tail| tail.strip_prefix("\n\n```"))
                             .is_some_and(|tail| {
-                                tail.trim_start_matches('`').starts_with("suggestion\n")
+                                let fence = tail.trim_start_matches('`');
+                                fence.starts_with("suggestion\n") || fence.starts_with("text\n")
                             })
                 })
         })
