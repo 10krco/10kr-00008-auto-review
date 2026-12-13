@@ -189,8 +189,13 @@ pub fn latest_bot_recommendation(
     let review = reviews
         .iter()
         .filter(|review| {
+            // A dismissed approval withdraws consent until a new review.
+            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
+                && review.commit_id.as_deref() == Some(head)
+                && !review.dismissed
+                && review.state.eq_ignore_ascii_case("APPROVED");
             review.user.login.eq_ignore_ascii_case(bot_login)
-                && review.body.trim() != CHAT_APPROVAL_RECEIPT
+                && !live_receipt
                 && review
                     .commit_id
                     .as_deref()

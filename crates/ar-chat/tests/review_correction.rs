@@ -954,4 +954,29 @@ mod policy {
             chat_policy_response("carol", "approval: {mode: on}", &[source, receipt]).await;
         assert!(endpoint.ends_with("/comments"), "{response}");
     }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed JSON fixtures and response fields"
+    )]
+    async fn chat_policy_denies_dismissed_receipts_until_a_new_ready() {
+        let source = policy_review(1, "Ready");
+        let (_, approval) =
+            chat_policy_response("carol", "approval: {mode: on}", from_ref(&source)).await;
+        for (state, dismissed) in [("APPROVED", true), ("DISMISSED", false)] {
+            let mut receipt = policy_review(2, "Ready");
+            receipt["state"] = state.into();
+            receipt["dismissed"] = dismissed.into();
+            receipt["body"] = approval["body"].clone();
+            let mut inventory = vec![source.clone(), receipt];
+            let (denied, reason) =
+                chat_policy_response("carol", "approval: {mode: on}", &inventory).await;
+            assert!(denied.ends_with("/comments"), "{reason}");
+            inventory.push(policy_review(3, "Ready"));
+            let (accepted, review) =
+                chat_policy_response("carol", "approval: {mode: on}", &inventory).await;
+            assert!(accepted.ends_with("/reviews"), "{review}");
+        }
+    }
 }
