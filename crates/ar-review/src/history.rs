@@ -403,13 +403,10 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
 /// Distinct siblings can share an anchor even without host review IDs.
 fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
     if next.marker.predecessor.is_none() {
-        if let Some(index) = siblings
-            .iter()
-            .rposition(|prior| match (prior.review, next.review) {
-                (Some(before), Some(after)) => before != after,
-                _ => next.report.line.is_some() || prior.marker.id == next.marker.id,
-            })
-        {
+        if let Some(index) = siblings.iter().rposition(|prior| {
+            let same_review = next.review.is_some() && next.review == prior.review;
+            !same_review && (next.report.line.is_some() || prior.marker.id == next.marker.id)
+        }) {
             siblings.remove(index);
         }
     }

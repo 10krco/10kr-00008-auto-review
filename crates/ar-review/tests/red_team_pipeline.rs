@@ -2493,6 +2493,16 @@ async fn repeated_findings_preserve_identical_lines() {
             .len(),
         1
     );
+    let mut separate = RecordingHost {
+        duplicate_lines: true,
+        inline: unknown.inline.clone(),
+        ..RecordingHost::default()
+    };
+    for comment in &mut separate.inline {
+        comment.review_id = Some(comment.id);
+    }
+    let (_, independent, _, _) = submit_with_history("", findings.clone(), separate, None).await;
+    assert_eq!(independent.deduplicated_count, 2);
     let (_, unpositioned, _, _) = submit_with_history("", findings.clone(), unknown, None).await;
     assert_eq!(unpositioned.deduplicated_count, 2);
     let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
