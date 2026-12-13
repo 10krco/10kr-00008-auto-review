@@ -7,6 +7,7 @@ use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
+use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
@@ -32,8 +33,8 @@ use ar_forge::{
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
-    fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, ReviewOutput,
-    ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
+    fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, GuidelineBlocks,
+    ReviewOutput, ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
 };
 use globset::GlobSet;
 use serde::Deserialize;
@@ -82,6 +83,8 @@ pub enum VerifyMode {
 pub struct ReviewOutcome {
     /// Unique inline and body findings in [`FindingCategory::ALL`] order.
     pub category_counts: [usize; FindingCategory::ALL.len()],
+    /// Candidates matching open inline findings from prior reviews.
+    pub deduplicated_count: usize,
     /// Per-severity breakdown of the findings actually posted.
     /// Sums to `findings_count`. Used to enrich the commit-status
     /// description with "1 error, 3 warnings, 1 note" rather than
@@ -880,7 +883,8 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 async fn prior_discussion(
     args: &ReviewArgs<'_>,
     bot: &str,
-) -> (String, Option<u64>, SummaryTarget) {
+    store: Option<&dyn ar_index::FindingStore>,
+) -> (String, Option<u64>, History, SummaryTarget) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -919,7 +923,10 @@ async fn prior_discussion(
         .filter(|_| complete)
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
         .map(|review| review.id);
-    (render_prior_pr_discussion(&comments), prior, summary_id)
+    let history = history::load(args, bot, store).await;
+    let mut discussion = render_prior_pr_discussion(&comments);
+    history.add_titles(&mut discussion);
+    (discussion, prior, history, summary_id)
 }
 
 /// Keep the decision and pre-merge failures on each immutable review.
@@ -1123,12 +1130,13 @@ async fn reconcile_findings(
     llm: &LlmRouter,
     diff: &str,
     nonce: &str,
-    output: &mut ReviewOutput,
+    candidates: (&mut ReviewOutput, &History, &mut Annotations),
     metadata_blocks: bool,
     workspace: Option<&PreparedWorkspace>,
 ) -> ThreadStatus {
+    let (output, history, labels) = candidates;
     let mut status = reconcile(args, llm, diff, nonce, workspace).await;
-    output.findings.retain(|finding| {
+    history.reconcile(args, diff, &mut output.findings, labels, |finding| {
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
             || !status.already_posted(args, &finding_to_comment(finding))
@@ -1260,6 +1268,21 @@ async fn approval_flags(
     flags
 }
 
+/// Share a single source budget across YAML and workspace guidance.
+async fn guideline_blocks(
+    workspace: Option<&PreparedWorkspace>,
+    files: &[String],
+    yaml: &str,
+    nonce: &str,
+) -> GuidelineBlocks {
+    let (mut blocks, yaml_status) = GuidelineBlocks::new(yaml, nonce);
+    tracing::debug!(?yaml_status, "repository guidelines");
+    if let Some(prepared) = workspace {
+        prepared.append_guidelines(files, &mut blocks, nonce).await;
+    }
+    blocks
+}
+
 /// Review the full PR, allowing thread reconciliation to inspect pinned Git
 /// objects in the prepared workspace. The push delta remains walkthrough-only.
 ///
@@ -1273,13 +1296,28 @@ pub async fn review_pull_request_with_workspace(
     increment: Option<&str>,
     workspace: Option<&PreparedWorkspace>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    review_pull_request_with_history(args, increment, workspace, None).await
+}
+
+/// Review the PR using persisted finding outcomes when available.
+///
+/// # Errors
+///
+/// Returns the same errors as [`review_pull_request`].
+#[inline]
+pub async fn review_pull_request_with_history(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> Result<ReviewOutcome, ReviewError> {
     log_review_target(&args);
     let (llm, usage) = router_with_usage_log(args.llm);
 
     let raw_diff = full_review_diff(&args).await?;
     let changed_files = review_files(&args).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let changed_filenames: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
+    let paths: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
         .into_iter()
         .map(|file| file.filename)
         .collect();
@@ -1289,7 +1327,8 @@ pub async fn review_pull_request_with_workspace(
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = args.host.bot_login().await.unwrap_or_default();
     let guard = publication_lock(&args).lock_owned().await;
-    let (prior_discussion, prior, summary_id) = prior_discussion(&args, &bot_login).await;
+    let (prior_discussion, prior, history, summary_id) =
+        prior_discussion(&args, &bot_login, store).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
         ReviewCoreArgs {
@@ -1300,8 +1339,8 @@ pub async fn review_pull_request_with_workspace(
             pr_title: args.pr_title,
             pr_body: args.pr_body,
             diff: &diff,
-            changed_files: &changed_filenames,
-            guidelines: args.guidelines,
+            changed_files: &paths,
+            guidelines: guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
             repo_context: args.repo_context,
             previous_review_sha: args.previous_review_sha,
             prior_discussion: &prior_discussion,
@@ -1319,12 +1358,16 @@ pub async fn review_pull_request_with_workspace(
         .await
         .filter(|validation| metadata_failure_blocks(&args, validation));
 
+    let labels = &mut Annotations {
+        uncertain: draft.uncertain,
+        ..Annotations::default()
+    };
     let thread_status = reconcile_findings(
         &args,
         &llm,
         &diff,
         &fence_nonce,
-        &mut output,
+        (&mut output, &history, labels),
         metadata_blocker.is_some(),
         workspace,
     )
@@ -1338,7 +1381,7 @@ pub async fn review_pull_request_with_workspace(
         &output,
         &posting_context(&args, &repo_full, &diff, cap, workspace),
         metadata_blocker.is_some(),
-        &draft.uncertain,
+        labels,
         &thread_status,
         withheld_paths,
         (&config_advisory, inputs, policy),
@@ -1359,9 +1402,11 @@ pub async fn review_pull_request_with_workspace(
     drop(guard);
     bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
+    let review_id = created.id;
 
     Ok(review_outcome(
-        created.id,
+        review_id,
+        labels.deduplicated.len(),
         findings,
         draft.suppressed.total(),
         draft.truncated_count,
@@ -1429,6 +1474,7 @@ async fn bind_comment_ids(
 /// Carry the submitted review counts and usage to the orchestrator.
 fn review_outcome(
     review_id: u64,
+    deduplicated_count: usize,
     findings: PublishedFindings,
     suppressed_count: usize,
     truncated_count: usize,
@@ -1436,6 +1482,7 @@ fn review_outcome(
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     ReviewOutcome {
+        deduplicated_count,
         truncated_count,
         suppressed_count,
         category_counts: findings.category_counts,

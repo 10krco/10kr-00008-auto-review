@@ -7,11 +7,13 @@ use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullR
 use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::ApprovalPolicy;
+use ar_review::config::GuidelineFiles;
+use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
-    pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_workspace, BaseRef,
-    FindingCategory, LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs,
-    ReviewError, VerifyMode, WorkspaceError,
+    pr_is_skippable, review_pull_request_with_history, BaseRef, FindingCategory, LocalDiff,
+    MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError, VerifyMode,
+    WorkspaceError,
 };
 use async_trait::async_trait;
 use core::future::{ready, Future};
@@ -1057,7 +1059,7 @@ async fn run_review_input(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = review_pull_request_with_workspace(
+    let review_result = review_pull_request_with_history(
         ReviewArgs {
             review: config.review(),
             provider: forgejo.provider(),
@@ -1095,6 +1097,7 @@ async fn run_review_input(
         },
         incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
+        findings,
     )
     .await;
 
@@ -1255,27 +1258,41 @@ async fn prepare_workspace_context(
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
-    let workspace = match clone_head_workspace(host, job, &base_ref.sha, incremental_from).await {
-        Ok(workspace) => workspace,
-        Err(err) => {
+    let guidance = loaded
+        .warning
+        .is_none()
+        .then(|| config.guideline_files().ok())
+        .flatten()
+        .unwrap_or_else(|| {
             tracing::warn!(
-                repo = format!("{}/{}", job.owner, job.repo),
-                pr = job.pr_number,
-                error = %err,
-                "workspace prep failed; using the host's diff and continuing without workspace \
-                 context"
+                "unavailable configuration or invalid guideline_files, skipping optional guidance"
             );
-            return WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
-                approval,
-                changed_files: None,
-                config,
-                diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
-                raw_diff: String::new(),
-                repo_context: String::new(),
-                workspace: None,
-            }));
-        }
-    };
+            let mut disabled = GuidelineFiles::default();
+            disabled.enabled = false;
+            disabled
+        });
+    let workspace =
+        match clone_head_workspace(host, job, base_ref, incremental_from, &guidance).await {
+            Ok(workspace) => workspace,
+            Err(err) => {
+                tracing::warn!(
+                    repo = format!("{}/{}", job.owner, job.repo),
+                    pr = job.pr_number,
+                    error = %err,
+                    "workspace prep failed; using the host's diff and continuing without workspace \
+                     context"
+                );
+                return WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
+                    approval,
+                    changed_files: None,
+                    config,
+                    diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
+                    raw_diff: String::new(),
+                    repo_context: String::new(),
+                    workspace: None,
+                }));
+            }
+        };
     // The review diff comes from the workspace (merge base to head), so no
     // host diff limit applies. Without a local diff, fetch the host's diff
     // once for the RAG context build; failure there just means we skip
@@ -1359,9 +1376,11 @@ async fn job_review_context(
 async fn clone_head_workspace(
     host: &dyn ReviewHost,
     job: &ReviewJob,
-    base_sha: &str,
+    base_ref: &BaseRef,
     incremental_from: Option<&str>,
+    config: &GuidelineFiles,
 ) -> Result<PreparedWorkspace, WorkspacePrepError> {
+    let base_sha = base_ref.sha.as_str();
     let clone_url = host
         .clone_url(&job.owner, &job.repo)
         .await
@@ -1376,7 +1395,15 @@ async fn clone_head_workspace(
         );
     }
     let previous = incremental_from.filter(|sha| is_valid_git_sha(sha));
-    Ok(prepare_workspace_from_clone_url(&clone_url, &job.head_sha, base, previous).await?)
+    Ok(prepare_with_guidelines(
+        &clone_url,
+        &job.head_sha,
+        base,
+        previous,
+        &base_ref.name,
+        config,
+    )
+    .await?)
 }
 
 /// The pull request's diff and changed files computed in `workspace`,
@@ -2031,8 +2058,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     /// commit adding `base_only` files that the pull request does not
     /// contain. Served over `file://` so the workspace can fetch both tips.
     struct PrRepo {
-        _dir: tempfile::TempDir,
         base_sha: String,
+        dir: tempfile::TempDir,
         head_sha: String,
         url: String,
     }
@@ -2262,7 +2289,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 Readback::Stalled => pending().await,
                 Readback::Shuffled => {
                     let requests = self.review_requests.lock().unwrap();
-                    let comments = &requests[0].3.comments;
+                    let Some(request) = requests.first() else {
+                        return Ok(Vec::new());
+                    };
+                    let comments = &request.3.comments;
                     assert_eq!(comments.len(), 3);
                     let comment =
                         |id, author: &str, review_id, index: usize| ar_forge::InlineReviewComment {
@@ -2707,8 +2737,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let url = format!("file://{}", dir.path().display());
         (
             PrRepo {
-                _dir: dir,
                 base_sha,
+                dir,
                 head_sha,
                 url,
             },
@@ -4016,6 +4046,105 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             base_sha: None,
             force: false,
         }
+    }
+
+    #[tokio::test]
+    async fn guideline_default_requires_confirmed_config_absence() {
+        let pr = pr_repo_with(
+            &[("README.md", "base")],
+            &[("src/lib.rs", "pub fn bill() {}\n")],
+            &[("AGENTS.md", "ROOT-RULE")],
+        );
+        assert!(Command::new("git")
+            .current_dir(pr.dir.path())
+            .args(["branch", "trunk", &pr.base_sha])
+            .status()
+            .unwrap()
+            .success());
+        for (error, yaml, expected) in [
+            (None, None, true),
+            (Some("API error 500: upstream unavailable"), None, false),
+            (None, Some("enabled: ["), false),
+            (None, Some("guideline_files: null"), false),
+            (None, Some("guideline_files: {enabled: false}"), false),
+        ] {
+            let mut host = RecordingReviewHost {
+                file_error: error.map(str::to_owned),
+                changed_filename: Some("src/lib.rs"),
+                ..RecordingReviewHost::default()
+            }
+            .with_head_clone_url(&pr.url)
+            .with_pr_head_sha(&pr.head_sha)
+            .with_pr_base_sha(&pr.base_sha);
+            if let Some(body) = yaml {
+                host = host.with_base_file("trunk", ".auto_review.yaml", body);
+            }
+            let provider = Arc::new(CannedProvider::new(vec![]));
+            run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
+            let prompt = provider.last_user_prompt().expect("review continues");
+            assert_eq!(prompt.contains("ROOT-RULE"), expected, "{error:?} {yaml:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
+        let pr = pr_repo_with(
+            &[("README.md", "base")],
+            &[("services/billing/x.rs", "pub fn bill() {}\n")],
+            &[
+                ("AGENTS.md", "ROOT-RULE"),
+                ("CLAUDE.md", "ROOT-CLAUDE"),
+                (".claude/CLAUDE.md", "HIDDEN-CLAUDE"),
+                ("services/CLAUDE.md", "SERVICE-RULE"),
+                ("services/billing/AGENTS.md", "BILLING-RULE"),
+                ("other/AGENTS.md", "UNRELATED-RULE"),
+            ],
+        );
+        assert!(Command::new("git")
+            .current_dir(pr.dir.path())
+            .args(["branch", "trunk", &pr.base_sha])
+            .status()
+            .unwrap()
+            .success());
+        let host = RecordingReviewHost {
+            changed_filename: Some("services/billing/x.rs"),
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&pr.url)
+        .with_pr_head_sha(&pr.head_sha)
+        .with_pr_base_sha(&pr.base_sha)
+        .with_base_file("trunk", ".auto_review.yaml", "guidelines: YAML-RULE");
+        let provider = Arc::new(CannedProvider::new(vec![]));
+        let llm = router_with(Arc::clone(&provider));
+        run_review_job(
+            &host,
+            &llm,
+            "",
+            "",
+            &InMemoryReviewHistory::new(),
+            None,
+            None,
+            None,
+            None,
+            job_at(&pr.head_sha),
+        )
+        .await;
+        let prompt = provider.last_user_prompt().expect("LLM called");
+        let mut remaining = prompt.as_str();
+        for rule in [
+            "YAML-RULE",
+            "ROOT-RULE",
+            "ROOT-CLAUDE",
+            "HIDDEN-CLAUDE",
+            "SERVICE-RULE",
+            "BILLING-RULE",
+        ] {
+            remaining = remaining
+                .split_once(rule)
+                .unwrap_or_else(|| panic!("missing {rule} in {prompt}"))
+                .1;
+        }
+        assert!(!prompt.contains("UNRELATED-RULE"));
     }
 
     #[tokio::test]
@@ -5705,6 +5834,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            deduplicated_count: 0,
             truncated_count: 0,
             suppressed_count: 0,
             posted: Vec::new(),

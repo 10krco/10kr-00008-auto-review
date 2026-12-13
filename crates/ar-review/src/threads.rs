@@ -1,6 +1,6 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
-use crate::mapping::{strip_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
+use crate::mapping::{parse_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
 use crate::pipeline::ReviewArgs;
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
@@ -207,7 +207,15 @@ pub(super) async fn reconcile(
 
 /// Read provenance only from the final footer of a verified bot comment.
 fn split_comparison(comment: &str) -> (&str, Option<&str>) {
-    let body = strip_marker(comment);
+    parse_marker(comment).map_or_else(
+        || comparison_footer(comment),
+        |marker| (marker.content, marker.comparison),
+    )
+}
+
+/// Read a comparison at the end of an otherwise unparsed footer.
+#[expect(clippy::pub_with_shorthand, reason = "shared with the review mapper")]
+pub(super) fn comparison_footer(body: &str) -> (&str, Option<&str>) {
     let parsed = body
         .rsplit_once(COMPARISON_FOOTER)
         .and_then(|(finding, suffix)| {
@@ -326,4 +334,25 @@ async fn assess(
                 })
             }),
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_comparison;
+    use crate::mapping::parse_marker;
+
+    #[test]
+    fn repeated_findings_retain_both_metadata_orders() {
+        let sha = "0123456789012345678901234567890123456789";
+        let comparison = format!("\n\n<!-- auto_review:comparison-base:v1:{sha} -->");
+        let link = "\n\n<!-- auto-review:replaces v1 comment=7 -->";
+        for metadata in [format!("{comparison}{link}"), format!("{link}{comparison}")] {
+            let body=format!("Concern{metadata}\n\n<!-- auto-review:position v1 line=1 -->\n\n<!-- auto-review:finding v1 id=00000000000000000000000000000001 a=000000000002 t=000000000003 -->");
+            assert_eq!(
+                parse_marker(&body).and_then(|marker| marker.predecessor),
+                Some(7)
+            );
+            assert_eq!(split_comparison(&body), ("Concern", Some(sha)));
+        }
+    }
 }

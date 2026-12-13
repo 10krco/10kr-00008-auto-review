@@ -814,3 +814,28 @@ fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
         assert!(!body.contains("past end"));
     }
 }
+
+/// T3b: invalid branch names never select guidance.
+#[tokio::test]
+#[expect(
+    clippy::absolute_paths,
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public integration fixture"
+)]
+async fn invalid_guideline_branch_preserves_workspace() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = pull_request_repo(root.path());
+    let workspace = ar_review::workspace::prepare_with_guidelines(
+        &repo.credentialed_url,
+        &repo.head_sha,
+        None,
+        None,
+        "main..other",
+        &ar_review::config::GuidelineFiles::default(),
+    )
+    .await
+    .expect("workspace");
+    assert!(workspace.path().join("lib.rs").exists());
+    assert!(!workspace.path().join(".git/refs/ar/base").exists());
+}
