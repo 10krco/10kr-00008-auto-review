@@ -149,11 +149,10 @@ pub struct ReviewArgs<'args> {
     /// Whether the local incremental diff exceeded its read limit.
     pub increment_truncated: bool,
     pub llm: &'args LlmRouter,
-    /// Drop findings below this severity before posting. `Note`
-    /// (default) posts everything. `Warning` suppresses Note-only
-    /// nits. `Error` suppresses everything below high-confidence
-    /// problems — useful for low-noise operations on big diffs
-    /// where stylistic notes drown out real issues.
+    /// Drop findings below this severity before posting. The operator
+    /// default is `Warning`, configurable via `AR_SEVERITY_FLOOR`.
+    /// `Note` posts everything, `Warning` suppresses note-only nits,
+    /// and `Error` posts only errors.
     pub min_severity: ReviewSeverity,
     pub owner: &'args str,
     pub pr_body: &'args str,

@@ -72,7 +72,7 @@ const AUTOFIX_MAX_PATCHES: usize = 5;
 
 /// System prompt for the cheap-tier autofix call.
 const AUTOFIX_SYSTEM_PROMPT: &str = "\
-You are an autofix assistant for a Forgejo pull request review bot. \
+You are an autofix assistant for a pull request review bot. \
 Given a unified diff, propose at most a handful of small, high-confidence \
 inline patches: typo fixes, dead-code removal, obvious off-by-one fixes, \
 clarifying renames, and similar mechanical changes. Skip anything that \
@@ -84,7 +84,7 @@ nothing is clearly safe.";
 /// System prompt for the cheap-tier test-scaffolding call.
 const TESTS_SYSTEM_PROMPT: &str = "\
 You scaffold unit tests for newly-added or substantially-modified \
-items in a Forgejo pull request diff. For each item that lacks test \
+items in a pull request diff. For each item that lacks test \
 coverage in the diff, propose one focused test case that exercises a \
 representative happy path or edge case. Use the language's idiomatic \
 test framework: `#[test]` + `#[cfg(test)] mod tests` for Rust, \
@@ -102,7 +102,7 @@ docstrings, ask your own coding agent. Run `@auto-review help` to see the curren
 
 /// System prompt for the cheap-tier freeform chat reply.
 const FREEFORM_SYSTEM_PROMPT: &str = "\
-You are a code-review chat assistant for Forgejo pull requests. \
+You are a code-review chat assistant for pull requests. \
 Answer the user's question about the diff concisely and accurately. \
 Cite specific line numbers from the diff when useful. If you don't \
 know the answer, say so \u{2014} don't hallucinate. Markdown is fine; \
@@ -872,7 +872,7 @@ impl ChatHandler<'_> {
             });
         if diff.trim().is_empty() {
             let msg = format!(
-                "{} can't run without a diff (none returned by Forgejo).",
+                "{} can't run without a diff (none returned by the repository host).",
                 kind.label()
             );
             self.post(ctx, &msg).await?;
@@ -981,7 +981,7 @@ impl ChatHandler<'_> {
         if diff.trim().is_empty() {
             self.post(
                 ctx,
-                "Test scaffolding can't run without a diff (none returned by Forgejo).",
+                "Test scaffolding can't run without a diff (none returned by the repository host).",
             )
             .await?;
             return Ok(());
@@ -2772,6 +2772,50 @@ incorrect",
             .handle(ctx(), ChatCommand::ReReview)
             .await
             .expect("ok");
+    }
+
+    #[test]
+    fn host_neutral_chat_prompts() {
+        for prompt in [
+            AUTOFIX_SYSTEM_PROMPT,
+            TESTS_SYSTEM_PROMPT,
+            FREEFORM_SYSTEM_PROMPT,
+        ] {
+            assert!(prompt.contains("pull request"));
+            assert!(!prompt.contains("Forgejo"));
+            assert!(!prompt.contains("GitHub"));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn host_neutral_missing_diff_replies() {
+        let host = RecordingReviewHost {
+            diff: Some(""),
+            ..Default::default()
+        };
+        let router = Router::new().with(ModelTier::Cheap, Arc::new(ConstantEmbedder));
+        let learnings = InMemoryLearningsStore::new();
+        let handler = ChatHandler {
+            findings: None,
+            host: &host,
+            llm: &router,
+            learnings: &learnings,
+            dispatcher: None,
+        };
+
+        for command in [ChatCommand::Autofix, ChatCommand::TestScaffolds] {
+            handler.handle(ctx(), command).await.expect("chat assist");
+        }
+        let comments = host.comments.lock().expect("recorded replies");
+        let replies: Vec<_> = comments.iter().map(|comment| comment.3.as_str()).collect();
+        assert_eq!(
+            replies,
+            [
+                "Autofix can't run without a diff (none returned by the repository host).",
+                "Test scaffolding can't run without a diff (none returned by the repository host).",
+            ]
+        );
     }
 
     #[tokio::test]
