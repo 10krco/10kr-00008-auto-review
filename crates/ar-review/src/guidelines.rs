@@ -42,7 +42,8 @@ pub fn select_guidelines<'tree>(
         if cfg.sources.contains(&Source::AgentsMd) {
             files.extend(tree.lookup(&format!("{prefix}AGENTS.md")));
         }
-        if cfg.sources.contains(&Source::ClaudeMd) {
+        // The root already contributes .claude/CLAUDE.md.
+        if prefix != ".claude/" && cfg.sources.contains(&Source::ClaudeMd) {
             files.extend(tree.lookup(&format!("{prefix}CLAUDE.md")));
             if prefix.is_empty() {
                 files.extend(tree.lookup(".claude/CLAUDE.md"));

@@ -243,6 +243,8 @@ impl PreparedWorkspace {
         for entry in select_guidelines(tree, changed, &tree.config) {
             let status = if entry.size > 64 * 1024 {
                 GuidelineStatus::TooLarge
+            } else if !blocks.can_fit_file(&entry.path, nonce) {
+                GuidelineStatus::OverBudget
             } else {
                 let Ok(bytes) = git_stdout_in(self.path(), &["cat-file", "blob", &entry.oid]).await
                 else {

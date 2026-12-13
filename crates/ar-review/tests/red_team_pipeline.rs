@@ -2050,8 +2050,9 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     git(&["init", "-b", "main"]);
     std::fs::write(root.path().join("CLAUDE.md"), "BASE-GUIDANCE").expect("base file");
     std::fs::create_dir_all(root.path().join(".claude")).expect("directory");
+    std::fs::write(root.path().join(".claude/CLAUDE.md"), "BASE-ALIAS").expect("root alias");
     std::fs::write(
-        root.path().join(".claude/CLAUDE.md"),
+        root.path().join(".claude/AGENTS.md"),
         "X".repeat(64 * 1024 + 1),
     )
     .expect("oversized");
@@ -2071,7 +2072,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     )
     .await
     .expect("workspace");
-    let files = ["x.rs".to_owned()];
+    let files = [".claude/settings.json".to_owned()];
     let mut guidelines = GuidelineBlocks::default();
     workspace
         .append_guidelines(&files, &mut guidelines, NONCE)
@@ -2092,7 +2093,8 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     assert!(prompt.contains("BASE-GUIDANCE"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));
     assert!(!prompt.contains("HEAD-ONLY"));
-    assert!(!prompt.contains(".claude/CLAUDE.md"));
+    assert_eq!(prompt.matches("BASE-ALIAS").count(), 1);
+    assert!(!prompt.contains(".claude/AGENTS.md"));
 }
 
 #[test]
