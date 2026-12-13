@@ -100,6 +100,7 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 
 #[derive(Default, PartialEq, Eq)]
 enum DiffScenario {
+    SeparatedDeletions,
     #[default]
     Standard,
     TwoDeletions,
@@ -183,6 +184,12 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<String, ar_forge::HostError> {
+        if self.scenario == DiffScenario::SeparatedDeletions {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+old\n-old\n+new\n"
+                    .to_owned(),
+            );
+        }
         if self.scenario == DiffScenario::TwoDeletions {
             return Ok(
                 "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1 @@\n-old\n-old\n+new\n"
@@ -2454,6 +2461,95 @@ async fn repeated_findings_distinguish_deleted_lines_at_the_same_gap() {
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
+    reason = "project old-side positions when a host reports new lines"
+)]
+async fn repeated_findings_match_deletions_at_the_projected_position() {
+    let candidate = |line: u32, title: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":"old","severity":"error","category":"correctness","title":title,"message":format!("Defect {line}")});
+    let host = RecordingHost {
+        scenario: DiffScenario::SeparatedDeletions,
+        ..RecordingHost::default()
+    };
+    let (mut recovered, initial, _, _) =
+        submit_with_history("", vec![candidate(1, "Original")], host, None).await;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut entry = with_inline("bot", body, Some(1)).inline.remove(0);
+    entry.line = Some(u64::from(
+        initial.posted.first().expect("posted").line_start,
+    ));
+    entry.side = Some(ar_forge::DiffSide::New);
+    recovered.inline.push(entry);
+    let (result, outcome, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "Original"), candidate(1, "Reworded")],
+        recovered,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(posted.old_position, Some(2));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy markers in opposite coordinate systems"
+)]
+async fn repeated_findings_keep_opposite_sides_in_legacy_replay() {
+    let line: u32 = 1;
+    let candidate = |side: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":side,"severity":"error","category":"correctness","title":"Original","message":"Defect"});
+    for outage in ["", "\n\n<!-- auto-review:history-unavailable v1 -->"] {
+        let host = RecordingHost {
+            scenario: DiffScenario::SeparatedDeletions,
+            ..RecordingHost::default()
+        };
+        let (mut recovered, initial, _, _) =
+            submit_with_history("", vec![candidate("old"), candidate("new")], host, None).await;
+        assert_eq!(initial.posted.len(), 2);
+        recovered.posted_reviews.get_mut().expect("review").clear();
+        for (posted, (id, side)) in initial
+            .posted
+            .into_iter()
+            .zip([(1, ar_forge::DiffSide::Old), (2, ar_forge::DiffSide::New)])
+        {
+            let body = format!(
+            "**Original** \u{2014} Defect{outage}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+            posted.id, posted.fp_anchor, posted.fp_text
+        );
+            let mut entry = with_inline("bot", body, Some(id)).inline.remove(0);
+            entry.id = id;
+            entry.side = Some(side);
+            recovered.inline.push(entry);
+        }
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate("old"), candidate("new")],
+            recovered,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 2);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
     reason = "rerun with conflicting marker states"
 )]
 async fn repeated_findings_follow_the_latest_matching_report() {
@@ -3866,6 +3962,31 @@ async fn repeated_findings_reappear_after_reworded_outage_on_another_head() {
         .comments
         .remove(0)
         .body;
+    let mut anonymous = RecordingHost {
+        duplicate_lines: true,
+        inline: recovered.inline.clone(),
+        ..RecordingHost::default()
+    };
+    anonymous.inline.first_mut().expect("earlier").review_id = None;
+    let mut entry = with_inline("bot", body.clone(), None).inline.remove(0);
+    entry.id = 2;
+    anonymous.inline.push(entry);
+    let (later, counts, _, _) = submit_with_history(
+        "",
+        vec![candidate(1, "Reworded"), candidate(2, "New")],
+        anonymous,
+        None,
+    )
+    .await;
+    assert_eq!(counts.deduplicated_count, 1);
+    let comment = later
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(comment.new_position, Some(2));
     let mut repost = with_inline(
         "bot",
         format!("\u{2705} **Addressed in abc1234**\n\n{body}"),

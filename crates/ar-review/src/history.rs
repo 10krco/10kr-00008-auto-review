@@ -125,7 +125,6 @@ impl History {
             for report in reports.into_iter().flatten() {
                 let coordinates = match report.side {
                     Some(DiffSide::Old) => original,
-                    Some(DiffSide::New) if original.is_some() => None,
                     _ => Some(projected),
                 };
                 let on_line = coordinates.is_some_and(|(line, _)| report.line == Some(line));
@@ -573,6 +572,14 @@ fn same_occurrence(left: &ReviewFinding, right: &ReviewFinding) -> bool {
             == right.original_message.as_ref().unwrap_or(&right.message)
 }
 
+/// Numeric positions are comparable only within a coordinate system.
+fn different_sides(prior: Report, next: Report) -> bool {
+    prior
+        .side
+        .zip(next.side)
+        .is_some_and(|(left, right)| left != right)
+}
+
 /// Find a unique best outage match, even if an edit changed one
 /// fingerprint or made the original marker position stale.
 fn outage_predecessor<'reports, 'body>(
@@ -587,6 +594,9 @@ where
     let mut best = None;
     let mut selected = None;
     for prior in reports {
+        if different_sides(prior.report, next.report) {
+            continue;
+        }
         // Anonymous comments from a single outage may be siblings even
         // when their rendered prose and both fingerprints are identical.
         let distinct = prior
@@ -629,7 +639,7 @@ where
         let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
         // A reworded forced review can reuse the original occurrence
         // ID. Prefer exact prose in case the ordinal was reassigned.
-        let reworded = range && anchor && title && (reused || distinct == Some(true));
+        let reworded = range && anchor && title;
         if !(same_message || reworded) {
             continue;
         }
@@ -664,7 +674,8 @@ where
     let message = message_text(next.marker.content);
     siblings
         .filter_map(|prior| {
-            if prior.report.line != next.report.line
+            if different_sides(prior.report, next.report)
+                || prior.report.line != next.report.line
                 || prior.report.end.or(prior.report.line) != next.report.end.or(next.report.line)
             {
                 return None;
