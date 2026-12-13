@@ -545,6 +545,20 @@ where
         // Stamping reserves IDs across siblings in a submission. Reuse
         // therefore proves separate submissions even without review IDs.
         let reused = prior.marker.id == next.marker.id;
+        // Same-head submissions can assign the first ordinal to
+        // different occurrences. Their original ranges are comparable.
+        if reused
+            && prior
+                .marker
+                .line
+                .zip(next.marker.line)
+                .is_some_and(|(left, right)| {
+                    left != right
+                        || prior.marker.end.unwrap_or(left) != next.marker.end.unwrap_or(right)
+                })
+        {
+            continue;
+        }
         let different_run = distinct.unwrap_or(reused || !prior.marker.history_unavailable);
         let anchor = prior.marker.anchor == next.marker.anchor;
         let title = prior.marker.text == next.marker.text;
@@ -557,7 +571,7 @@ where
         let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
         // A reworded forced review can reuse the original occurrence
         // ID. Prefer exact prose in case the ordinal was reassigned.
-        let reworded = range && anchor && title && reused;
+        let reworded = range && anchor && title && (reused || distinct == Some(true));
         if !(same_message || reworded) {
             continue;
         }

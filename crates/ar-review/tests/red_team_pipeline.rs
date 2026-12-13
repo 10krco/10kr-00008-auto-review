@@ -3514,16 +3514,20 @@ async fn repeated_findings_reconcile_outage_after_code_or_title_change() {
 )]
 async fn repeated_findings_reconcile_same_id_outage_reposts() {
     let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
-    for latest in ["Original prose", "Reworded"] {
+    for (latest, line) in [
+        ("Original prose", 1),
+        ("Reworded", 1),
+        ("Original prose", 2),
+    ] {
         let mut host = RecordingHost {
             unavailable_on_head: Some("head"),
             duplicate_lines: true,
             ..RecordingHost::default()
         };
         let mut ids = Vec::new();
-        for (id, prose) in [(1, "Original prose"), (2, latest)] {
+        for (id, position, prose) in [(1, 1, "Original prose"), (2, line, latest)] {
             let (mut result, outcome, _, _) =
-                submit_with_history("", vec![candidate(1, prose)], host, None).await;
+                submit_with_history("", vec![candidate(position, prose)], host, None).await;
             ids.push(outcome.posted.first().expect("outage").id.clone());
             let body = result
                 .posted_reviews
@@ -3535,6 +3539,7 @@ async fn repeated_findings_reconcile_same_id_outage_reposts() {
                 .body;
             let mut entry = with_inline("bot", body, None).inline.remove(0);
             entry.id = id;
+            entry.line = None;
             result.inline.push(entry);
             host = result;
         }
@@ -3547,6 +3552,20 @@ async fn repeated_findings_reconcile_same_id_outage_reposts() {
             None,
         )
         .await;
+        if line == 2 {
+            assert_eq!(outcome.deduplicated_count, 2);
+            assert_eq!(
+                result
+                    .posted_reviews
+                    .into_inner()
+                    .expect("review")
+                    .remove(0)
+                    .comments
+                    .len(),
+                0
+            );
+            continue;
+        }
         assert_eq!(outcome.deduplicated_count, 1, "{latest}");
         assert_eq!(
             result
@@ -3622,6 +3641,66 @@ async fn repeated_findings_reconcile_reworded_outage() {
             .new_position,
         Some(2)
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rewording on a forced same-head rerun"
+)]
+async fn repeated_findings_reappear_after_reworded_outage_on_another_head() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate(1, "Original prose")]).await;
+    let mut host = with_inline(
+        "bot",
+        initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body,
+        Some(1),
+    );
+    host.unavailable_on_head = Some("unrelated-push");
+    let (mut recovered, second, _, _) =
+        submit_with_history("", vec![candidate(1, "Reworded")], host, None).await;
+    assert_ne!(
+        first.posted.first().expect("original").id,
+        second.posted.first().expect("outage").id
+    );
+    recovered.unavailable_on_head = None;
+    recovered.duplicate_lines = true;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut repost = with_inline(
+        "bot",
+        format!("\u{2705} **Addressed in abc1234**\n\n{body}"),
+        Some(2),
+    )
+    .inline
+    .remove(0);
+    repost.id = 2;
+    recovered.inline.push(repost);
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(1, "Original prose")], recovered, None).await;
+    assert_eq!(outcome.deduplicated_count, 0);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert!(posted.body.contains("reappeared"));
 }
 
 #[tokio::test]
