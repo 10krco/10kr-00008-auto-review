@@ -80,6 +80,11 @@ cutoff, with their current outcomes, feedback and reactions.
 | `outcomes`, `feedback`, `reactions` | Counts by outcome, feedback verb and reaction polarity across the entire selection. |
 | `cost_usd` | Total, mean and nearest-rank p95 review cost. `per_addressed_finding` divides total cost by addressed findings in the merged group. |
 
+Outcome counts reflect the stored verdicts. After a PR reopens and merges
+at a different commit, the addressed rates and cost per addressed finding
+exclude older automated verdicts until reevaluation. Human feedback remains
+applicable across commits.
+
 Empty groups produce empty maps. Numeric totals, averages and rates with
 no data are zero. See [storage and retention](./OPERATIONS.md#review-statistics).
 DynamoDB reporting is deferred.

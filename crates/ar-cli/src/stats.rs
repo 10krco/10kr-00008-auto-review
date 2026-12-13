@@ -12,7 +12,7 @@ use std::path::Path;
 struct Group {
     /// Finding category.
     category: String,
-    /// Whether the PR merged.
+    /// Whether the verdict applies to a merged PR.
     merged: bool,
     /// Negative reactions.
     negative: i64,
@@ -92,16 +92,18 @@ impl Selection<'_> {
     /// that only have a merge observation on another run of the same PR.
     async fn groups(&self, db: &mut SqliteConnection) -> Result<Vec<Group>> {
         Ok(sqlx::query_as(
-            "WITH selected AS (
+            "WITH merged_prs AS (
+                SELECT DISTINCT provider, owner, repo, pr_number
+                FROM review_findings WHERE observed_state='merged' OR pr_state_at_eval='merged'
+             ), selected AS (
                 SELECT f.finding_id, f.review_id, f.outcome, f.severity, f.category,
-                       EXISTS (
-                           SELECT 1 FROM review_findings sibling
-                           WHERE sibling.provider=f.provider AND sibling.owner=f.owner
-                             AND sibling.repo=f.repo AND sibling.pr_number=f.pr_number
-                             AND (sibling.observed_state='merged' OR sibling.pr_state_at_eval='merged')
+                       m.pr_number IS NOT NULL AND (
+                           f.outcome_source IS 'feedback' OR f.observed_head IS NULL
+                           OR f.final_head_sha IS f.observed_head
                        ) AS merged,
                        f.reactions_positive, f.reactions_negative
                 FROM review_runs r JOIN review_findings f USING(provider,owner,repo,pr_number,review_id)
+                LEFT JOIN merged_prs m USING(provider,owner,repo,pr_number)
                 WHERE r.posted_at >= ?1 AND (?2 IS NULL OR r.provider=?2)
                   AND (?3 IS NULL OR (r.owner=?3 COLLATE NOCASE AND r.repo=?4 COLLATE NOCASE))
              )

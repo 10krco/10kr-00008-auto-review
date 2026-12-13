@@ -9,17 +9,11 @@ use ar_index::{findings::FindingPr, FindingStore as _, SqliteFindingStore};
 use core::error::Error;
 use serde_json::{json, Value};
 use sqlx::{Connection as _, SqliteConnection};
+use std::path::Path;
 use std::process::Command;
 
-#[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "separate assertions from fixture setup"
-)]
-async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let db = dir.path().join("findings.db");
-    let store = SqliteFindingStore::open(&db).await?;
+/// Reuse the gateway schema and copy in-memory fixture rows into the CLI's file.
+async fn seed(db: &Path) -> Result<(), Box<dyn Error>> {
     let mut conn = SqliteConnection::connect(db.to_str().ok_or("path")?).await?;
     sqlx::raw_sql(
         "ATTACH ':memory:' AS fixture;
@@ -55,8 +49,23 @@ async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>
           SELECT finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
           review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at,
           outcome,pr_state_at_eval,reactions_positive,reactions_negative FROM fixture.findings;
+        UPDATE main.review_findings SET outcome_source='llm_judge', final_head_sha='old'
+        WHERE finding_id='f';
         INSERT INTO main.finding_feedback SELECT * FROM fixture.feedback;"
     ).execute(&mut conn).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "separate assertions from fixture setup"
+)]
+async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("findings.db");
+    let store = SqliteFindingStore::open(&db).await?;
+    seed(&db).await?;
     store
         .begin_evaluation(
             &FindingPr {
@@ -69,7 +78,8 @@ async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>
             "merged",
         )
         .await?;
-    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+    command
         .env_clear()
         .env("AR_HISTORY_DB", dir.path().join("history.db"))
         .args([
@@ -81,8 +91,8 @@ async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>
             "--provider",
             "github",
             "--json",
-        ])
-        .output()?;
+        ]);
+    let output = command.output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -98,6 +108,22 @@ async fn stats_reports_the_filtered_review_cohort() -> Result<(), Box<dyn Error>
             "cost_usd":{"total":12.0,"mean":3.0,"p95":6.0,"per_addressed_finding":6.0}
         })
     );
+    // An earlier automated verdict must not count while the new head is evaluated.
+    store
+        .begin_evaluation(
+            &FindingPr {
+                provider: "github".into(),
+                owner: "O".into(),
+                repo: "R".into(),
+                pr_number: 3,
+            },
+            "new",
+            "merged",
+        )
+        .await?;
+    let reopened = command.output()?;
+    assert!(reopened.status.success());
+    assert_eq!(reopened.stdout, output.stdout);
     // The same review number exists on two hosts and in two repositories.
     let all = Command::new(env!("CARGO_BIN_EXE_auto-review"))
         .env_clear()
@@ -142,6 +168,40 @@ async fn stats_reports_zeroes_for_an_empty_store() -> Result<(), Box<dyn Error>>
            "outcomes":{},"feedback":{},"reactions":{"positive":0,"negative":0},
            "cost_usd":{"total":0.0,"mean":0.0,"p95":0.0,"per_addressed_finding":0.0}
         })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "separate assertions from fixture setup"
+)]
+async fn stats_uses_both_middle_counts_and_nearest_rank_cost() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ranks.db");
+    SqliteFindingStore::open(&path).await?;
+    let mut conn = SqliteConnection::connect(path.to_str().ok_or("path")?).await?;
+    sqlx::query(
+        "WITH RECURSIVE ranks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ranks WHERE n<20)
+         INSERT INTO review_runs
+         SELECT 'forgejo','O','R',n,n,'head',unixepoch(),0,n%2,n%2,0,0,0,n FROM ranks",
+    )
+    .execute(&mut conn)
+    .await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+        .env_clear()
+        .args(["stats", "--json", "--findings-db"])
+        .arg(path)
+        .output()?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report.pointer("/cost_usd/p95").ok_or("p95")?, 19.0);
+    assert_eq!(
+        report
+            .pointer("/findings_per_review/median")
+            .ok_or("median")?,
+        0.5
     );
     Ok(())
 }

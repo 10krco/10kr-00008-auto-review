@@ -748,6 +748,9 @@ In-memory stores are process-local. DynamoDB reporting is deferred.
 A purge removes older reviews from future reports. Export a snapshot before
 cleanup if you need a longer reporting window. Run [outcome backfill](./CLI.md#backfill-finding-outcomes)
 for missed close events before interpreting [addressed rates](./CLI.md#review-statistics).
+Also backfill historical merged PRs where every finding received feedback
+before merge. Earlier versions could skip recording the merge for those PRs
+even when the close event arrived.
 
 ### 7.1.4 Purge old review-history rows
 
