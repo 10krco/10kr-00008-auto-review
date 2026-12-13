@@ -3067,3 +3067,51 @@ async fn repeated_findings_retain_the_untouched_legacy_sibling() {
         assert!(posted.contains("reappeared"));
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "ordinal reuse on forced rerun"
+)]
+async fn repeated_findings_disambiguate_legacy_ordinal_reuse() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let findings = vec![candidate("A"), candidate("B")];
+    let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+    let (_, rerun, _, _) = submit_candidates("", vec![candidate("B")]).await;
+    assert_eq!(
+        initial.posted.first().expect("A").id,
+        rerun.posted.first().expect("B").id
+    );
+    let mut host = RecordingHost::default();
+    for (posted, (id, review, message)) in
+        initial
+            .posted
+            .into_iter()
+            .chain(rerun.posted)
+            .zip([(1, 1, "A"), (2, 1, "B"), (3, 2, "B")])
+    {
+        let prefix = if id == 1 {
+            "\u{2705} **Addressed in abc1234**\n\n"
+        } else {
+            ""
+        };
+        let body=format!("{prefix}**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",posted.id,posted.fp_anchor,posted.fp_text);
+        let mut comment = with_inline("bot", body, Some(review)).inline.remove(0);
+        comment.id = id;
+        host.inline.push(comment);
+    }
+    let (result, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(posted.contains("**Original** \u{2014} A\n"));
+    assert!(posted.contains("reappeared"));
+}

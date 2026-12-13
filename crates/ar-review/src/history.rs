@@ -470,8 +470,8 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
     // are known to represent separate occurrences.
     if next.marker.predecessor.is_none() {
         // A forced review may repeat just one of several equal-range
-        // concerns. The ID survives on the same head, the prose can
-        // disambiguate a changed head, and recency breaks residual ties.
+        // concerns. Ordinals shift when a sibling is omitted, so prefer
+        // matching prose and use the ID to recognize reworded reports.
         let message = message_text(next.marker.content);
         let predecessor = siblings
             .iter()
@@ -483,8 +483,8 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
                     return None;
                 }
                 Some((
-                    same_id,
                     message_text(prior.marker.content) == message,
+                    same_id,
                     index,
                 ))
             })
