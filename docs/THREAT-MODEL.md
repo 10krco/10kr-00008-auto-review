@@ -598,6 +598,11 @@ quotes so humans can see the trigger. PR authors can still resolve a
 false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
 
+Inline suggestions contain attacker-influenced code. The reviewer checks
+the new-side range and fences the replacement as literal code. These checks
+do not establish that the change is safe. Only a human click applies the
+suggestion. Inspect the replacement and its target lines before applying it.
+
 On Forgejo and GitHub, automatic approval for merge readiness requires
 `approval.mode: on` on the trusted base branch and a deterministic Ready
 recommendation. The default `shadow` reports eligibility. Every mode keeps

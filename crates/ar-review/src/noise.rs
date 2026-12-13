@@ -119,7 +119,7 @@ pub(crate) fn append_instructions(prompt: &mut String, settings: &ReviewSettings
     }
 }
 
-/// Stable sorting preserves model order within each severity and category.
+/// Prefer actionable fixes within a severity and category, preserving other ties.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
@@ -127,8 +127,9 @@ pub(crate) fn append_instructions(prompt: &mut String, settings: &ReviewSettings
 pub(crate) fn rank_and_cap(
     mut findings: Vec<&ReviewFinding>,
     cap: usize,
+    postable: impl Fn(&ReviewFinding) -> bool,
 ) -> (Vec<&ReviewFinding>, Vec<&ReviewFinding>) {
-    findings.sort_by_key(|finding| {
+    findings.sort_by_cached_key(|finding| {
         let severity: u8 = match finding.severity {
             ReviewSeverity::Error => 0,
             ReviewSeverity::Warning => 1,
@@ -147,7 +148,7 @@ pub(crate) fn rank_and_cap(
             FindingCategory::Naming => 9,
             FindingCategory::Style => 10,
         };
-        (severity, category)
+        (severity, category, !postable(finding))
     });
     let overflow = findings.split_off(cap.min(findings.len()));
     (findings, overflow)
@@ -195,6 +196,7 @@ mod tests {
         use ar_prompts::FindingSide;
         let candidate = |line_start, severity, category| ReviewFinding {
             original_message: None,
+            suggestion: None,
             path: "src/lib.rs".into(),
             line_start,
             line_end: None,
@@ -209,7 +211,10 @@ mod tests {
         let first = candidate(3, ReviewSeverity::Error, FindingCategory::Performance);
         let second = candidate(4, ReviewSeverity::Error, FindingCategory::Performance);
         let higher = candidate(5, ReviewSeverity::Error, FindingCategory::Compatibility);
-        let (posted, overflow) = rank_and_cap(vec![&note, &first, &second, &warning, &higher], 2);
+        let (posted, overflow) =
+            rank_and_cap(vec![&note, &first, &second, &warning, &higher], 2, |_| {
+                false
+            });
         assert_eq!(posted, [&higher, &first]);
         assert_eq!(overflow, [&second, &warning, &note]);
     }

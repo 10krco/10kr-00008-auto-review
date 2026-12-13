@@ -9,6 +9,7 @@ use crate::types::{
     PrReviewComment, PullRequestSummary, PullReviewSummary, WebhookSummary,
 };
 use crate::{cap_error_prefix, cap_for_error, host_error, probe, ERROR_BODY_LIMIT};
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
@@ -53,7 +54,7 @@ const PAGINATION_PAGE_SIZE: usize = 50;
 #[derive(Serialize)]
 struct ForgejoComment<'request> {
     /// Rendered finding.
-    body: &'request str,
+    body: Cow<'request, str>,
     /// Only present on hosts supporting native ranges.
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_lines_count: Option<u32>,
@@ -302,13 +303,7 @@ impl Client {
             comments: req
                 .comments
                 .iter()
-                .map(|comment| ForgejoComment {
-                    body: &comment.body,
-                    path: &comment.path,
-                    old_position: comment.old_position,
-                    new_position: comment.new_position,
-                    extra_lines_count: if ranges { extra_lines(comment) } else { None },
-                })
+                .map(|comment| forgejo_comment(comment, ranges))
                 .collect(),
         };
         json_post(&self.http, url, &review).await
@@ -1561,6 +1556,26 @@ impl From<WebhookListItem> for WebhookSummary {
 struct ReviewPageLinks {
     /// Final page advertised by Forgejo, if present.
     last: Option<u32>,
+}
+
+/// Never offer a multi-line replacement on a single-line anchor.
+fn forgejo_comment(comment: &ar_forge::ReviewComment, ranges: bool) -> ForgejoComment<'_> {
+    let extra_lines_count = if ranges { extra_lines(comment) } else { None };
+    let multiline = matches!((comment.new_position, comment.new_line_end), (Some(start), Some(end)) if end > start);
+    let body = if multiline && extra_lines_count.is_none() {
+        // Model prose is fence-escaped. Match the suffix of any generated
+        // fence length and preserve the code and trailing review metadata.
+        Cow::Owned(comment.body.replacen("```suggestion\n", "```text\n", 1))
+    } else {
+        Cow::Borrowed(comment.body.as_str())
+    };
+    ForgejoComment {
+        body,
+        path: &comment.path,
+        old_position: comment.old_position,
+        new_position: comment.new_position,
+        extra_lines_count,
+    }
 }
 
 /// Respect the default Forgejo limit of fifty additional lines.
