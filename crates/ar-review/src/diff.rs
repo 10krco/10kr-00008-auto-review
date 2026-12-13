@@ -55,8 +55,9 @@ pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
     let mut files = HashMap::new();
     for section in split_diff_sections(diff) {
         if let Some(path) = extract_diff_path(section) {
+            // Preserve the newline of a suppressed blank context line before the next hunk.
             let ranges = section
-                .split("\n@@ ")
+                .split_inclusive("\n@@ ")
                 .skip(1)
                 .filter_map(right_hunk)
                 .collect();
