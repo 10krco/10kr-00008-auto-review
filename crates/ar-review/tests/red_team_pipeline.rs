@@ -2884,40 +2884,81 @@ async fn repeated_findings_preserve_new_same_position_occurrences() {
         .comments
         .remove(0)
         .body;
-    let mut host = with_inline("bot", body.clone(), Some(1));
-    let findings = vec![candidate("A"), candidate("B")];
-    let (next, second, _, _) = submit_with_history(
-        "",
-        findings.clone(),
-        with_inline("bot", body, Some(1)),
-        None,
-    )
-    .await;
-    assert_eq!(second.deduplicated_count, 1);
-    let posted = next
-        .posted_reviews
-        .into_inner()
-        .expect("review")
-        .remove(0)
-        .comments
-        .remove(0)
-        .body;
-    let mut sibling = with_inline("bot", posted, Some(2)).inline.remove(0);
-    sibling.id = 2;
-    host.inline.push(sibling);
-    let (last, third, _, _) = submit_with_history("", findings, host, None).await;
-    assert_eq!(third.deduplicated_count, 2);
-    assert_ne!(
-        first.posted.first().expect("first").id,
-        second.posted.first().expect("second").id
-    );
-    assert_eq!(
-        last.posted_reviews
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut host = with_inline("bot", body.clone(), Some(1));
+        let findings = order.map(candidate).to_vec();
+        let (next, second, _, _) = submit_with_history(
+            "",
+            findings.clone(),
+            with_inline("bot", body.clone(), Some(1)),
+            None,
+        )
+        .await;
+        assert_eq!(second.deduplicated_count, 1);
+        let posted = next
+            .posted_reviews
             .into_inner()
             .expect("review")
             .remove(0)
             .comments
-            .len(),
-        0
-    );
+            .remove(0)
+            .body;
+        assert!(posted.contains("**Original** \u{2014} B\n"));
+        let mut sibling = with_inline("bot", posted, Some(2)).inline.remove(0);
+        sibling.id = 2;
+        host.inline.push(sibling);
+        let (last, third, _, _) = submit_with_history("", findings, host, None).await;
+        assert_eq!(third.deduplicated_count, 2);
+        assert_ne!(
+            first.posted.first().expect("first").id,
+            second.posted.first().expect("second").id
+        );
+        assert_eq!(
+            last.posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .len(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "stored review links missing from legacy comments"
+)]
+async fn repeated_findings_identify_legacy_siblings_by_stored_review() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let findings = vec![candidate("A"), candidate("B")];
+    let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+    let mut host = RecordingHost::default();
+    let mut rows = Vec::new();
+    for (posted, id) in initial.posted.into_iter().zip(1..) {
+        let body = format!(
+            "Legacy report\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+            posted.id, posted.fp_anchor, posted.fp_text
+        );
+        let mut comment = with_inline("bot", body, None).inline.remove(0);
+        comment.id = id;
+        host.inline.push(comment);
+        rows.push(Finding {
+            finding_id: posted.id,
+            fp_anchor: posted.fp_anchor,
+            fp_text: posted.fp_text,
+            ..judge_finding("src/lib.rs")
+        });
+    }
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&prior_run(), &rows)
+        .await
+        .expect("record");
+    let (_, outcome, _, _) = submit_with_history("", findings, host, Some(&store)).await;
+    assert_eq!(outcome.deduplicated_count, 2);
 }

@@ -1,6 +1,6 @@
 //! Match new candidates against the bot's earlier inline findings.
 
-use crate::mapping::{finding_fingerprints, parse_marker, Marker};
+use crate::mapping::{finding_fingerprints, finding_to_comment, parse_marker, Marker};
 use crate::pipeline::ReviewArgs;
 use alloc::collections::VecDeque;
 use ar_index::findings::{FindingPr, StoredFinding};
@@ -51,6 +51,8 @@ pub(super) struct History {
     anchors: HashMap<String, Vec<Report>>,
     /// Earlier finding IDs that new siblings must not reuse.
     ids: HashSet<String>,
+    /// Prior messages used only to resolve otherwise equal matches.
+    messages: HashMap<u64, String>,
     /// Occurrences with both fingerprints in common, newest first.
     pairs: HashMap<(String, String), Vec<Report>>,
     /// Distinct reports for each normalized title, newest first.
@@ -82,7 +84,7 @@ impl History {
     }
 
     /// Prefer the original position to a copy of the code elsewhere.
-    fn choices(&self, line: u64, pair: &(String, String)) -> Vec<Choice> {
+    fn choices(&self, line: u64, pair: &(String, String), message: &str) -> Vec<Choice> {
         let exact = self.pairs.get(pair);
         let anchor = self.anchors.get(&pair.0);
         let title = self.texts.get(&pair.1);
@@ -102,6 +104,10 @@ impl History {
             for report in reports.into_iter().flatten() {
                 if (position.is_none() || position == report.line) && seen.insert(report.id) {
                     choices.push(Choice {
+                        same_message: self
+                            .messages
+                            .get(&report.id)
+                            .is_some_and(|prior| prior == message),
                         report: *report,
                         tier,
                     });
@@ -135,14 +141,15 @@ impl History {
                 (
                     u64::from(finding.line_start),
                     finding_fingerprints(diff, args.workspace_path, finding),
+                    finding_to_comment(finding).body,
                     index,
                 )
             })
             .collect();
         candidates.sort_unstable();
         let mut matching = Matching::default();
-        for (line, pair, index) in candidates {
-            matching.claim(index, self.choices(line, &pair));
+        for (line, pair, body, index) in candidates {
+            matching.claim(index, self.choices(line, &pair, message_text(&body)));
         }
         let mut matches = (0..findings.len())
             .map(|index| matching.selected.get(&index).map(|choice| choice.report));
@@ -180,12 +187,14 @@ impl Annotations {
 struct Choice {
     /// Prior occurrence.
     report: Report,
+    /// Equal rendered message after ignoring headings.
+    same_message: bool,
     /// Index in the preference order returned by `History::choices`.
     tier: usize,
 }
 
 /// Changes to match counts, compared lexicographically, strongest first.
-type Gain = [isize; 6];
+type Gain = ([isize; 6], isize);
 
 /// One-to-one maximum weight assignment of reports to candidates.
 #[derive(Default)]
@@ -219,16 +228,16 @@ impl Matching {
             }
             for choice in self.options.get(&current).into_iter().flatten() {
                 let mut score = gain;
-                if let Some(count) = score.get_mut(choice.tier) {
+                if let Some(count) = score.0.get_mut(choice.tier) {
                     *count = count.saturating_add(1);
                 }
+                score.1 = score.1.saturating_add(isize::from(choice.same_message));
                 if let Some(&owner) = self.owners.get(&choice.report.id) {
-                    if let Some(count) = self
-                        .selected
-                        .get(&owner)
-                        .and_then(|prior| score.get_mut(prior.tier))
-                    {
-                        *count = count.saturating_sub(1);
+                    if let Some(prior) = self.selected.get(&owner) {
+                        if let Some(count) = score.0.get_mut(prior.tier) {
+                            *count = count.saturating_sub(1);
+                        }
+                        score.1 = score.1.saturating_sub(isize::from(prior.same_message));
                     }
                     if gains.get(&owner).is_none_or(|old| score > *old) {
                         gains.insert(owner, score);
@@ -295,17 +304,9 @@ pub(super) async fn load(
     let mut rows = HashMap::new();
     if let Some(source) = store.filter(|_| !comments.is_empty()) {
         for row in outcomes(args, source).await {
-            rows.entry(row.finding.finding_id)
+            rows.entry(row.finding.finding_id.clone())
                 .or_insert_with(HashMap::new)
-                .insert(
-                    row.review_id,
-                    (
-                        row.comment_id,
-                        row.outcome,
-                        u64::from(row.finding.line_start),
-                        row.finding.line_end.map(u64::from),
-                    ),
-                );
+                .insert(row.review_id, row);
         }
     }
     // Host comment IDs increase in posting order, independent of pagination.
@@ -345,16 +346,21 @@ pub(super) async fn load(
             .get(marker.id)
             .and_then(|runs| match comment.review_id {
                 Some(id) => runs.get(&id),
-                None => runs.values().find(|row| match row.0 {
+                None => runs.values().find(|row| match row.comment_id {
                     Some(id) => id == comment.id,
                     None => runs.len() == 1 && unique.get(marker.id) == Some(&true),
                 }),
             });
-        let outcome = stored.map(|row| row.1.as_str());
+        let outcome = stored.map(|row| row.outcome.as_str());
         let (line, end) = if comment.line.is_some() {
             (comment.line, comment.line_end)
         } else {
-            stored.map_or((marker.line, None), |row| (Some(row.2), row.3))
+            stored.map_or((marker.line, None), |row| {
+                (
+                    Some(u64::from(row.finding.line_start)),
+                    row.finding.line_end.map(u64::from),
+                )
+            })
         };
         let state = disposition(outcome, marker.content);
         let report = Report {
@@ -370,7 +376,9 @@ pub(super) async fn load(
             Occurrence {
                 marker,
                 report,
-                review: comment.review_id,
+                review: comment
+                    .review_id
+                    .or_else(|| stored.map(|row| row.review_id)),
             },
         );
     }
@@ -393,10 +401,25 @@ fn disposition(outcome: Option<&str>, content: &str) -> State {
     }
 }
 
+/// Compare the rendered message without severity, title, or evidence.
+fn message_text(content: &str) -> &str {
+    let text = content
+        .split_once("** \u{2014} ")
+        .map_or(content, |parts| parts.1);
+    let message = text
+        .strip_prefix("**Lines ")
+        .and_then(|range| range.split_once(":** "))
+        .map_or(text, |parts| parts.1);
+    message.split_once("\n\n").map_or(message, |parts| parts.0)
+}
+
 /// Populate both fingerprint indexes and the prompt from current reports.
 fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
     let marker = occurrence.marker;
     let report = occurrence.report;
+    history
+        .messages
+        .insert(report.id, message_text(marker.content).to_owned());
     let pair = (marker.anchor.to_owned(), marker.text.to_owned());
     history.pairs.entry(pair).or_default().push(report);
     if matches!(report.state, State::Open) {
