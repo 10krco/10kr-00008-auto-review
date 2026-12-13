@@ -219,6 +219,7 @@ fn stamp(
     finding: &ReviewFinding,
     posting: &Posting<'_>,
     prior: &[PostedFinding],
+    labels: &Annotations,
 ) -> PostedFinding {
     if let Some(base) = posting.comparison {
         stamp_comparison(comment, base);
@@ -234,11 +235,19 @@ fn stamp(
     );
     // Repeat occurrences keep the same stable fingerprints. Only the
     // reference within this review needs disambiguation.
-    let occurrence = prior
+    let mut occurrence = prior
         .iter()
         .filter(|entry| entry.fp_anchor == anchor && entry.fp_text == text)
         .count();
-    let id = occurrence_id(canonical, occurrence);
+    let id = loop {
+        let candidate = occurrence_id(canonical.clone(), occurrence);
+        if !labels.reserved_ids.contains(&candidate)
+            && !prior.iter().any(|entry| entry.id == candidate)
+        {
+            break candidate;
+        }
+        occurrence = occurrence.saturating_add(1);
+    };
     let (line_start, line_end) = posted_range(posting.diff, finding);
     comment
         .body
@@ -537,9 +546,13 @@ fn inline_comments<'finding>(
             comment.body.push_str(&entry.1.to_string());
             comment.body.push_str(" -->");
         }
-        mapped
-            .posted
-            .push(stamp(&mut comment, finding, posting, &mapped.posted));
+        mapped.posted.push(stamp(
+            &mut comment,
+            finding,
+            posting,
+            &mapped.posted,
+            labels,
+        ));
         if posting.agent_prompts {
             agent_prompt::append_inline(
                 &mut comment.body,

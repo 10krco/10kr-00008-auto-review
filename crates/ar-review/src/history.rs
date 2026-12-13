@@ -49,6 +49,8 @@ struct Report {
 pub(super) struct History {
     /// Distinct reports at each code location, newest first.
     anchors: HashMap<String, Vec<Report>>,
+    /// Earlier finding IDs that new siblings must not reuse.
+    ids: HashSet<String>,
     /// Occurrences with both fingerprints in common, newest first.
     pairs: HashMap<(String, String), Vec<Report>>,
     /// Distinct reports for each normalized title, newest first.
@@ -67,6 +69,8 @@ pub(super) struct Annotations {
     pub predecessors: Vec<(ReviewFinding, u64)>,
     /// Candidates matching addressed findings.
     pub reappeared: Vec<ReviewFinding>,
+    /// Earlier finding IDs reserved during stamping.
+    pub reserved_ids: HashSet<String>,
     /// Candidates the verifier could not confirm.
     pub uncertain: Vec<ReviewFinding>,
 }
@@ -121,6 +125,7 @@ impl History {
             findings.retain(fallback);
             return;
         }
+        labels.reserved_ids.clone_from(&self.ids);
         // Canonical order breaks otherwise equivalent ties independently
         // of the order in which the model returned candidates.
         let mut candidates: Vec<_> = findings
@@ -314,6 +319,7 @@ pub(super) async fn load(
         let Some(marker) = parse_marker(comment.body.trim_end()) else {
             continue;
         };
+        history.ids.insert(marker.id.to_owned());
         unique
             .entry(marker.id)
             .and_modify(|single| *single = false)
@@ -350,14 +356,7 @@ pub(super) async fn load(
         } else {
             stored.map_or((marker.line, None), |row| (Some(row.2), row.3))
         };
-        // A host resolution closes the conversation, not the finding.
-        // Without a stored outcome only an addressed edit retires a marker.
-        let state = match outcome {
-            Some("addressed") => State::Addressed,
-            Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
-            None if marker.content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
-            _ => State::Open,
-        };
+        let state = disposition(outcome, marker.content);
         let report = Report {
             id: comment.id,
             line,
@@ -381,6 +380,17 @@ pub(super) async fn load(
         index_report(&mut history, occurrence);
     }
     history
+}
+
+/// A host resolution closes the conversation, not the finding.
+/// Without a stored outcome only an addressed edit retires a marker.
+fn disposition(outcome: Option<&str>, content: &str) -> State {
+    match outcome {
+        Some("addressed") => State::Addressed,
+        Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
+        None if content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
+        _ => State::Open,
+    }
 }
 
 /// Populate both fingerprint indexes and the prompt from current reports.
@@ -421,7 +431,9 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
     if next.marker.predecessor.is_none() {
         if let Some(index) = siblings.iter().rposition(|prior| {
             let same_review = next.review.is_some() && next.review == prior.review;
-            !same_review
+            // New publishers link reposts explicitly and reserve older IDs.
+            // Only a copied identity or a legacy marker implies a repeat.
+            !same_review && (next.marker.line.is_none() || prior.marker.id == next.marker.id)
         }) {
             siblings.remove(index);
         }

@@ -2865,3 +2865,59 @@ async fn repeated_findings_disambiguate_legacy_heads_with_stored_ranges() {
         assert_eq!(outcome.deduplicated_count, count);
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "three successive runs adding a sibling occurrence"
+)]
+async fn repeated_findings_preserve_new_same_position_occurrences() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate("A")]).await;
+    let body = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut host = with_inline("bot", body.clone(), Some(1));
+    let findings = vec![candidate("A"), candidate("B")];
+    let (next, second, _, _) = submit_with_history(
+        "",
+        findings.clone(),
+        with_inline("bot", body, Some(1)),
+        None,
+    )
+    .await;
+    assert_eq!(second.deduplicated_count, 1);
+    let posted = next
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut sibling = with_inline("bot", posted, Some(2)).inline.remove(0);
+    sibling.id = 2;
+    host.inline.push(sibling);
+    let (last, third, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(third.deduplicated_count, 2);
+    assert_ne!(
+        first.posted.first().expect("first").id,
+        second.posted.first().expect("second").id
+    );
+    assert_eq!(
+        last.posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .len(),
+        0
+    );
+}
