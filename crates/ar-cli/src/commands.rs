@@ -229,6 +229,8 @@ impl DoctorReport {
 struct ForgejoAgentcoreHandler {
     /// Dispatcher that runs semantic reviews inline.
     dispatcher: Arc<dyn JobDispatcher>,
+    /// Only a configured findings table retains postings across runtimes.
+    evaluate_outcomes: bool,
     /// Posted findings shared across reviews and feedback.
     findings: Arc<dyn ar_index::FindingStore>,
     /// Forgejo API used for PR lookups and replies.
@@ -253,6 +255,13 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
         }
 
         match payload.kind {
+            InvocationKind::OutcomeEvaluation if !self.evaluate_outcomes => {
+                Ok(outcomes_not_configured())
+            }
+            InvocationKind::OutcomeEvaluation => {
+                handle_outcome_evaluation(self.host.as_ref(), self.findings.as_ref(), &payload)
+                    .await
+            }
             InvocationKind::SemanticReview => {
                 handle_semantic_review(self.host.as_ref(), self.dispatcher.as_ref(), payload).await
             }
@@ -307,6 +316,8 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
 struct GitHubAgentcoreSemanticReviewHandler {
     /// GitHub REST API base URL.
     api_url: String,
+    /// Only a configured findings table retains postings across runtimes.
+    evaluate_outcomes: bool,
     /// Posted findings shared across reviews and feedback.
     findings: Arc<dyn ar_index::FindingStore>,
     /// Review history shared across invocations.
@@ -332,6 +343,17 @@ impl InvocationHandler for GitHubAgentcoreSemanticReviewHandler {
             });
         }
         match payload.kind {
+            InvocationKind::OutcomeEvaluation if !self.evaluate_outcomes => {
+                Ok(outcomes_not_configured())
+            }
+            InvocationKind::OutcomeEvaluation => {
+                handle_outcome_evaluation(
+                    self.host_for_payload(&payload).await?.as_ref(),
+                    self.findings.as_ref(),
+                    &payload,
+                )
+                .await
+            }
             InvocationKind::SemanticReview => self.handle_semantic_review(payload).await,
             InvocationKind::ChatCommand => self.handle_chat_command(payload).await,
         }
@@ -870,6 +892,7 @@ fn build_agentcore_serve_config(
                 dispatcher = dispatcher.with_learnings(learnings_store);
             }
             let forgejo_handler: Arc<dyn InvocationHandler> = Arc::new(ForgejoAgentcoreHandler {
+                evaluate_outcomes: args.findings_dynamodb_table.is_some(),
                 findings,
                 host: forgejo,
                 dispatcher: Arc::new(dispatcher),
@@ -897,6 +920,7 @@ fn build_agentcore_serve_config(
             )?;
             let github_handler: Arc<dyn InvocationHandler> =
                 Arc::new(GitHubAgentcoreSemanticReviewHandler {
+                    evaluate_outcomes: args.findings_dynamodb_table.is_some(),
                     findings,
                     api_url: args.github_api_url,
                     signer,
@@ -916,6 +940,55 @@ fn build_agentcore_serve_config(
         bind: args.bind,
         handler,
         idempotency,
+    })
+}
+
+/// Local fallback stores cannot reliably recover a previous CI invocation.
+fn outcomes_not_configured() -> InvocationOutcome {
+    InvocationOutcome {
+        status: "not_configured".to_owned(),
+        message: "set AGENTCORE_FINDINGS_DYNAMODB_TABLE to evaluate outcomes".to_owned(),
+    }
+}
+
+/// Read closure and final head from the host even when the caller supplies a SHA.
+async fn handle_outcome_evaluation(
+    host: &dyn ReviewHost,
+    store: &dyn ar_index::FindingStore,
+    payload: &InvocationPayload,
+) -> Result<InvocationOutcome, InvocationError> {
+    use ar_index::findings::FindingPr;
+    use ar_orchestrator::outcomes::evaluate_pr_outcomes;
+
+    let pr = host
+        .get_pull_request(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(|error| InvocationError {
+            kind: InvocationErrorKind::ExecutionFailed,
+            message: format!("fetch pull request: {error}"),
+        })?;
+    if pr.state != "closed" && !pr.merged {
+        return Err(InvocationError {
+            kind: InvocationErrorKind::PullRequestOpen,
+            message: "pull request is still open".to_owned(),
+        });
+    }
+    let status = if pr.merged { "merged" } else { "closed" };
+    let key = FindingPr {
+        owner: payload.owner.clone(),
+        repo: payload.repo.clone(),
+        pr_number: payload.pr_number,
+        provider: host.provider().to_owned(),
+    };
+    evaluate_pr_outcomes(host, store, &key, &pr.head.sha, status)
+        .await
+        .map_err(|error| InvocationError {
+            kind: InvocationErrorKind::ExecutionFailed,
+            message: format!("evaluate outcomes: {error}"),
+        })?;
+    Ok(InvocationOutcome {
+        status: "completed".to_owned(),
+        message: format!("evaluated {status} pull request"),
     })
 }
 
@@ -2610,11 +2683,68 @@ mod tests {
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
     #[tokio::test]
+    async fn github_agentcore_uses_merge_state_from_installation() {
+        const NUMBER: u64 = 42;
+        let server = MockServer::start().await;
+        Mock::given(path("/app/installations/42/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "token":"installation-token","expires_at":"2099-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/alice/widgets/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number":NUMBER,"title":"review","state":"closed","merged":true,
+                "head":{"ref":"topic","sha":"final"},"base":{"ref":"main","sha":"base"}
+            })))
+            .mount(&server)
+            .await;
+        let signer =
+            ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
+                .expect("signer");
+        let handler = GitHubAgentcoreSemanticReviewHandler {
+            evaluate_outcomes: true,
+            findings: Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
+            api_url: server.uri(),
+            signer,
+            llm: Arc::new(LlmRouter::new()),
+            history: Arc::new(InMemoryReviewHistory::new()),
+            learnings: None,
+        };
+
+        let outcome = handler
+            .handle(InvocationPayload {
+                provider: Provider::Github,
+                kind: InvocationKind::OutcomeEvaluation,
+                owner: "alice".to_owned(),
+                repo: "widgets".to_owned(),
+                pr_number: 42,
+                head_sha: "head-sha".to_owned(),
+                installation_id: Some(42),
+                force: None,
+                comment_id: None,
+                comment_body: None,
+            })
+            .await
+            .expect("evaluate merged PR");
+        assert_eq!(outcome.message, "evaluated merged pull request");
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[tokio::test]
     async fn github_agentcore_handler_requires_installation_id_before_network() {
         let signer =
             ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
                 .expect("signer");
         let handler = GitHubAgentcoreSemanticReviewHandler {
+            evaluate_outcomes: false,
             findings: Arc::new(
                 ar_index::InMemoryFindingStore::new()
                     .await

@@ -10,7 +10,7 @@ auto-review agentcore serve
 ```
 
 It listens on port 9000, responds to `/ping`, and accepts provider-neutral
-semantic-review and chat-command payloads at `/invocations`. CI jobs invoke the
+review, chat and outcome evaluation payloads at `/invocations`. CI jobs invoke the
 AgentCore runtime after deterministic repository tests pass. Each invocation
 runs inline and returns a structured JSON outcome. Chat-command invocations
 include `comment_body` and reuse the gateway's `@auto-review` command parser.
@@ -27,12 +27,28 @@ AgentCore runtime state can use DynamoDB:
 - `AGENTCORE_HISTORY_DYNAMODB_TABLE` for last-reviewed SHA history.
 - `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` for remembered guidance.
 - `AGENTCORE_FINDINGS_DYNAMODB_TABLE` (or `--findings-dynamodb-table`) for
-  posted reviews, findings, and feedback.
+  posted reviews, findings, feedback and outcomes.
 
 For durable measurement, provision a dedicated findings table with string
 partition key `pk` and string sort key `sk`. Leave TTL disabled. Without this
 setting the runtime keeps its existing local store (in memory by default).
 The table takes precedence over `AR_FINDINGS_DB`.
+
+For close events, copy the commented workflow into a separate file. Use
+a trusted repository and runner with jq and a recent [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/bedrock-agentcore/invoke-agent-runtime.html).
+For GitHub, replace the credentials action placeholder with a reviewed commit SHA.
+[Forgejo Actions](https://forgejo.org/docs/latest/user/actions/reference/#onpull_request)
+also sends `closed` on merge. Use gateway webhooks where close workflows
+cannot access the credentials they require, including restricted fork events.
+
+Send `{"kind":"outcome_evaluation","provider":"forgejo","owner":"o","repo":"r","pr_number":7}`
+or use `"provider":"github"` and include the numeric `installation_id`.
+Without a findings table the handler returns `not_configured`. Otherwise it
+fetches the current head and merge status from the host, returns HTTP 409
+with `pull_request_open` for an open PR, and returns `completed` after
+deterministic evaluation. Touched findings remain pending for a judge.
+Close invocations bypass review deduplication so retries and subsequent
+closes read the host again.
 
 Repository items use `REPO#{provider}#{owner}/{repo}` and a sort key starting
 with `PR#{pr:010}#` (decimal, zero padded to ten digits). The suffix is

@@ -271,3 +271,19 @@ async fn serve_config_router_uses_configured_handler() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(handler.seen.lock().expect("lock").len(), 1);
 }
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test")]
+#[expect(clippy::expect_used, reason = "fail on invalid response")]
+async fn health_only_runtime_reports_outcomes_not_configured() {
+    let response = ar_agentcore::build_router()
+        .oneshot(Request::builder().method(Method::POST).uri("/invocations")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"kind":"outcome_evaluation","provider":"forgejo","owner":"o","repo":"r","pr_number":7}"#))
+            .expect("request")).await.expect("response");
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json.get("status").expect("status"), "not_configured");
+}
