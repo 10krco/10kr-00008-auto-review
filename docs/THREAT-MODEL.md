@@ -642,7 +642,8 @@ and when the reviewer or author cannot be identified.
 On Forgejo and GitHub, a host-reported commenter outside the base branch's
 `override_approvers` can obtain chat approval only in `on` mode, when the
 commenter is distinct from the PR author and the latest bot review for
-the current head records Ready for the current base branch and commit.
+the current head records Ready for the current base branch, base commit,
+title and description.
 The bot rechecks the PR before approval. Missing or unverifiable
 recommendations prevent approval. Only listed users can override the policy or request
 approval of their own PR.

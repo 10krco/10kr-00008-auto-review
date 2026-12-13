@@ -1,5 +1,6 @@
 //! Reconstruct the latest bot review and clear a superseded change request.
 use ar_forge::{HostError, PullRequestSummary, PullReviewSummary, ReviewHost};
+use sha2::{Digest as _, Sha256};
 
 /// A policy approval acknowledges an existing recommendation. It does not
 /// replace that review or survive its dismissal as independent evidence.
@@ -175,11 +176,21 @@ pub(super) fn latest_bot_review(
 
 /// Bind the generated verdict to the diff and base policy it assessed.
 #[expect(
+    clippy::big_endian_bytes,
+    reason = "the persisted digest needs stable byte order across architectures"
+)]
+#[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) fn ready_verdict(branch: &str, sha: &str) -> String {
-    format!("Ready\nReviewed base: `{branch}` at `{sha}`")
+pub(super) fn ready_verdict(branch: &str, sha: &str, title: &str, body: &str) -> String {
+    // Prefix the title byte length to distinguish edits across the field boundary.
+    let mut hash = Sha256::new();
+    hash.update(u64::try_from(title.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hash.update(title.as_bytes());
+    hash.update(body.as_bytes());
+    let metadata = hex::encode(hash.finalize());
+    format!("Ready\nReviewed base: `{branch}` at `{sha}`\nReviewed metadata: `{metadata}`")
 }
 
 /// Select by revision and recency, unlike the outstanding change request
@@ -222,7 +233,8 @@ pub fn latest_bot_recommendation(
                 || review.state.eq_ignore_ascii_case("COMMENT"))
                 && !pr.base.ref_name.trim().is_empty()
                 && !pr.base.sha.trim().is_empty()
-                && verdict == ready_verdict(&pr.base.ref_name, &pr.base.sha) =>
+                && verdict
+                    == ready_verdict(&pr.base.ref_name, &pr.base.sha, &pr.title, &pr.body) =>
         {
             Some(RecordedRecommendation::Ready)
         }

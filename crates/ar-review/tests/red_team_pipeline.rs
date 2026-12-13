@@ -1239,7 +1239,7 @@ async fn t9_approval_requires_deterministic_ready() {
             assert!(
                 review
                     .body
-                    .contains("Merge recommendation: Ready\nReviewed base: `main` at `base`"),
+                    .contains("Merge recommendation: Ready\nReviewed base: `main` at `base`\nReviewed metadata: `0bc8b03271ad8be13a6962c9f2125cfd710fac3267fa904666f5dc7a71330926`"),
                 "{}",
                 review.body
             );

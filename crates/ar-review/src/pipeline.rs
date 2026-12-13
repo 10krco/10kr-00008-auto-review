@@ -1258,7 +1258,12 @@ async fn apply_approval(
         return;
     }
     if recommendation == MergeRecommendation::Ready {
-        let verdict = ready_verdict(&args.base_ref.name, &args.base_ref.sha);
+        let verdict = ready_verdict(
+            &args.base_ref.name,
+            &args.base_ref.sha,
+            args.pr_title,
+            args.pr_body,
+        );
         request.body = request.body.replacen(
             "Merge recommendation: Ready",
             &format!("Merge recommendation: {verdict}"),

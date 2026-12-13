@@ -305,6 +305,37 @@ impl ChatHandler<'_> {
         Ok(())
     }
 
+    /// The PR may have changed during the thread and recommendation reads.
+    async fn approve_under_policy(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+    ) -> Result<(), ChatError> {
+        let current = self
+            .host
+            .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
+            .await?;
+        if current.draft
+            || current.state != "open"
+            || current.merged
+            || current.title != pr.title
+            || current.body != pr.body
+            || current.author_login != pr.author_login
+            || current.head.sha != pr.head.sha
+            || current.base.ref_name != pr.base.ref_name
+            || current.base.sha != pr.base.sha
+        {
+            return self
+                .post(
+                    ctx,
+                    "The PR changed while I was checking it. Please request a new review.",
+                )
+                .await;
+        }
+        self.approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
+            .await
+    }
+
     /// Cheap-tier intent classification for a directed comment. Defaults to
     /// `Question` whenever the cheap tier is unavailable or the model output
     /// can't be parsed — the conservative choice, since `Question` never
@@ -625,7 +656,7 @@ impl ChatHandler<'_> {
             let reply = match recommendation {
                 Some(RecordedRecommendation::Ready) => None,
                 Some(RecordedRecommendation::Declined(reason)) => Some(format!("I can't approve. Merge recommendation: {reason}")),
-                _ => Some("I can't verify a Ready recommendation for the current head and base. Please request a new review.".to_owned()),
+                _ => Some("I can't verify a Ready recommendation for the current PR. Please request a new review.".to_owned()),
             };
             if let Some(reason) = reply {
                 return self.post(ctx, &reason).await;
@@ -647,31 +678,8 @@ impl ChatHandler<'_> {
         }
 
         if policy_request {
-            // The PR can be retargeted during the thread or review scan.
-            let current = self
-                .host
-                .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
-                .await?;
-            if current.draft
-                || current.state != "open"
-                || current.merged
-                || current.author_login != pr.author_login
-                || current.head.sha != pr.head.sha
-                || current.base.ref_name != pr.base.ref_name
-                || current.base.sha != pr.base.sha
-            {
-                return self
-                    .post(
-                        ctx,
-                        "The PR changed while I was checking it. Please request a new review.",
-                    )
-                    .await;
-            }
-            return self
-                .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
-                .await;
+            return self.approve_under_policy(ctx, &pr).await;
         }
-
         self.handle_override(ctx, correction, &pr).await
     }
 

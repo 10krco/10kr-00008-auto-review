@@ -699,11 +699,12 @@ mod policy {
     };
     use core::slice::from_ref;
 
+    // Digest of the standard fixture title and body, with the title byte length prefixed.
     fn policy_review(id: u64, recommendation: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id, "user": {"login": "Auto-Review"}, "state": "COMMENT",
             "commit_id": "deadbeef", "comments_count": u64::MIN,
-            "body": format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: {recommendation}\nReviewed base: `main` at `feedbeef`")
+            "body": format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: {recommendation}\nReviewed base: `main` at `feedbeef`\nReviewed metadata: `f41d1f5b9a339a39216937fcd34960ec124d6af8038c7fc3e457922feb016026`")
         })
     }
 
@@ -722,7 +723,7 @@ mod policy {
         config: &'static str,
         inventory: &[serde_json::Value],
         initial: Option<&[serde_json::Value]>,
-        retarget: Option<&str>,
+        update: Option<(&str, &str, &str)>,
     ) -> (String, serde_json::Value) {
         let server = MockServer::start().await;
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
@@ -736,13 +737,13 @@ mod policy {
                     explanation: "",
                 }),
             );
-        if let Some(branch) = retarget {
+        if let Some(change) = update {
             let number: u64 = 42;
-            for name in ["main", branch] {
+            for (name, title, body) in [("main", "fix: a thing", "Because reasons."), change] {
                 Mock::given(method("GET"))
                     .and(path("/api/v1/repos/alice/widgets/pulls/42"))
                     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                        "number": number, "state":"open", "title":"fix: a thing",
+                        "number": number, "state":"open", "title":title, "body":body,
                         "user":{"login":author}, "head":{"ref":"topic","sha":"deadbeef"},
                         "base":{"ref":name,"sha":"feedbeef"}
                     })))
@@ -1008,7 +1009,7 @@ mod policy {
             "",
         ] {
             let mut review = policy_review(2, "Ready");
-            review["body"] = format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Ready\n{recorded}").into();
+            review["body"] = format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Ready\n{recorded}\nReviewed metadata: `f41d1f5b9a339a39216937fcd34960ec124d6af8038c7fc3e457922feb016026`").into();
             let (endpoint, response) = chat_policy_response(
                 "carol",
                 "approval: {mode: on}",
@@ -1034,7 +1035,7 @@ mod policy {
             "approval: {mode: on}",
             &[policy_review(1, "Ready")],
             None,
-            Some("release"),
+            Some(("release", "fix: a thing", "Because reasons.")),
         )
         .await;
         assert!(endpoint.ends_with("/comments"), "{response}");
@@ -1045,5 +1046,32 @@ mod policy {
                 .is_some_and(|message| message.contains("request a new review")),
             "{response}"
         );
+    }
+
+    #[tokio::test]
+    async fn chat_policy_declines_metadata_edits_during_request() {
+        for (title, body) in [("fix: a thing", ""), ("new title", "Because reasons.")] {
+            let (endpoint, response) = policy_with_first_read(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                &[policy_review(1, "Ready")],
+                None,
+                Some(("main", title, body)),
+            )
+            .await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON review fixture")]
+    async fn chat_policy_declines_when_only_the_reviewed_description_differs() {
+        let mut review = policy_review(1, "Ready");
+        // Same title and base, but the reviewed body was "Original description."
+        review["body"] = "**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Ready\nReviewed base: `main` at `feedbeef`\nReviewed metadata: `8aa7698e6c6e3ff1eaa268aa9130d48132707ca608704f33ce923704c2d7e10f`".into();
+        let (endpoint, response) =
+            chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
     }
 }
