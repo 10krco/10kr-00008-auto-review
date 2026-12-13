@@ -26,7 +26,9 @@ use ar_orchestrator::{
     run_review_job, InMemoryReviewHistory, InlineDispatcher, JobDispatcher, ReviewHistory,
     ReviewJob,
 };
-use ar_prompts::{fence_nonce, process_nonce_salt, render_review_prompt, ReviewPromptInputs};
+use ar_prompts::{
+    fence_nonce, process_nonce_salt, render_review_prompt, GuidelineBlocks, ReviewPromptInputs,
+};
 use ar_review::ignored::withhold_credential_hunks;
 use ar_review::{cap_diff, RepoConfigStrictError, DEFAULT_MAX_DIFF_BYTES};
 use async_trait::async_trait;
@@ -1282,7 +1284,7 @@ async fn print_dry_run_prompt(
         diff: &diff,
         changed_files: &changed_files,
         previous_review_sha: None,
-        guidelines: "",
+        guidelines: GuidelineBlocks::default(),
         repo_context: "",
         prior_discussion: "",
         fence_nonce: &nonce,

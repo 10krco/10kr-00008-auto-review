@@ -12,6 +12,8 @@ pub struct HostError {
     message: String,
     /// Only a confirmed permission refusal can authorize a clearing approval.
     refused: bool,
+    /// Explicit review creation rejection, distinct from transport failure.
+    review_rejected: bool,
 }
 
 impl HostError {
@@ -33,6 +35,7 @@ impl HostError {
         Self {
             message: message.into(),
             refused: false,
+            review_rejected: false,
         }
     }
 
@@ -42,6 +45,25 @@ impl HostError {
         Self {
             message: message.into(),
             refused: true,
+            review_rejected: false,
+        }
+    }
+
+    /// Whether the forge definitively rejected the review.
+    #[must_use = "only definitive rejections permit summary rollback"]
+    #[inline]
+    pub fn review_rejected(&self) -> bool {
+        self.review_rejected
+    }
+
+    /// Classify an HTTP error response from review creation. Treat timeouts,
+    /// server failures and unknown responses as potentially accepted.
+    #[inline]
+    pub fn review_response_error(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: false,
+            review_rejected: matches!(status, 400 | 401 | 403 | 404 | 409 | 413 | 422),
         }
     }
 }
@@ -368,6 +390,12 @@ pub trait ReviewHost: Send + Sync {
         repo: &str,
         pr_number: u64,
     ) -> Result<PullRequestSummary, HostError>;
+
+    #[inline]
+    /// Whether pagination may have hidden a newer conversation comment.
+    async fn issue_comments_may_be_capped(&self, _count: usize) -> bool {
+        false
+    }
 
     async fn list_changed_files(
         &self,

@@ -309,6 +309,23 @@ so it bounds YAML parsing but not the download: an oversized
 base-branch file is fetched in full, then not parsed. Only someone
 with base-branch write access controls that body.
 
+### T3b. Injection through repository guideline, agent-config files and binary assets
+
+A PR can add instructions in a guideline or agent configuration file.
+The reviewer selects only regular AGENTS.md and CLAUDE.md files from
+the fetched base branch tip, records its SHA and reads blobs by ID.
+It skips files over 64 KiB before blob reads. The YAML conventions and
+each selected file have separate untrusted-data fences. Files carry
+path labels. The complete fences count toward 8 KiB per source and
+32 KiB total. Guidance cannot authorize approval, change the JSON
+contract or suppress security findings. Agent configuration and binary
+assets are outside the selected file families. Images are not inspected.
+
+A base-branch writer can still influence which conventions the model
+sees. Changed text can independently appear in the diff under T3.
+`head_only_guidelines_never_enter_the_prompt` in
+`crates/ar-review/tests/red_team_pipeline.rs` checks base-only selection.
+
 ### T4. LLM-issued tool calls escape the workspace
 
 _Attacker:_ A3 (or A1 via T3).

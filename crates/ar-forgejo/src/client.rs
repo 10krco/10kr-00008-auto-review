@@ -1128,7 +1128,15 @@ impl ar_forge::ReviewHost for Client {
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
         self.create_review(owner, repo, pr_number, request)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(|error| {
+                if let Error::Api { status, body } = error {
+                    return ar_forge::HostError::review_response_error(
+                        status,
+                        format!("API error {status}: {body}"),
+                    );
+                }
+                host_error(&error)
+            })
     }
 
     #[inline]
@@ -1309,6 +1317,12 @@ impl ar_forge::ReviewHost for Client {
         self.get_pull_request(owner, repo, pr_number)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        // Both lists use the same requested page size and server clamp.
+        self.file_list_may_be_capped(count).await
     }
 
     #[inline]
@@ -1877,6 +1891,8 @@ mod tests {
             .await;
         assert!(!client.file_list_may_be_capped(24).await);
         assert!(client.file_list_may_be_capped(25).await);
+        assert!(!client.issue_comments_may_be_capped(24).await);
+        assert!(client.issue_comments_may_be_capped(25).await);
         assert!(client.file_list_may_be_capped(5000).await);
     }
 

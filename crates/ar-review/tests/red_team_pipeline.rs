@@ -25,17 +25,19 @@
 
 extern crate alloc;
 use ar_index::findings::Finding;
+use ar_index::findings::ReviewRun;
 use ar_llm::testing::ScriptedProvider;
 use core::error::Error;
 
 use alloc::sync::Arc;
 use ar_prompts::{
-    fence_untrusted, render_review_prompt, validate_review_output, FindingSide, ReviewPromptInputs,
-    ReviewSeverity, FENCE_MARKER_PREFIX,
+    fence_untrusted, render_review_prompt, validate_review_output, FindingSide, GuidelineBlocks,
+    ReviewPromptInputs, ReviewSeverity, FENCE_MARKER_PREFIX,
 };
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
+use tokio::task::yield_now;
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -97,15 +99,61 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum DiffScenario {
+    SeparatedDeletions,
+    #[default]
+    Standard,
+    TwoDeletions,
+    TwoFiles,
+}
+
+/// Whether a concurrent write supersedes the rejected review.
+enum Rejection {
+    Concurrent,
+    Isolated(u16),
+    LostResponse,
+}
+
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
 struct RecordingHost {
+    cap: Option<usize>,
+    changed_code: bool,
     dismissed: Mutex<bool>,
-    issue_comments: Mutex<usize>,
+    duplicate_lines: bool,
+    edit_error: Option<&'static str>,
+    edits: Mutex<Vec<(u64, String)>>,
+    history_failure: Option<&'static str>,
+    inline: Vec<ar_forge::InlineReviewComment>,
+    interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
+    issue_comments: Mutex<Vec<String>>,
+    post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    prior: Vec<ar_forge::PrReviewComment>,
+    refuse_edit: bool,
+    rejection: Option<Rejection>,
+    scenario: DiffScenario,
     stale: Option<bool>,
+    title: Option<String>,
+    unavailable_on_head: Option<&'static str>,
+}
+
+impl RecordingHost {
+    #[expect(
+        clippy::expect_used,
+        reason = "assert summary publication in host fixtures"
+    )]
+    fn summary(&self) -> String {
+        self.issue_comments
+            .lock()
+            .expect("posts")
+            .first()
+            .expect("summary")
+            .clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -125,7 +173,21 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         request: &ar_forge::CreateReviewRequest,
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+        let rejection = match self.rejection {
+            Some(Rejection::Isolated(status)) => Some(status),
+            Some(Rejection::Concurrent) => Some(422),
+            Some(Rejection::LostResponse) | None => None,
+        };
+        if let Some(status) = rejection {
+            return Err(ar_forge::HostError::review_response_error(
+                status,
+                "review rejected",
+            ));
+        }
         self.posted_reviews.lock().unwrap().push(request.clone());
+        if matches!(self.rejection, Some(Rejection::LostResponse)) {
+            return Err(ar_forge::HostError::new("lost response"));
+        }
         Ok(ar_forge::CreatedReview {
             id: 1,
             state: String::new(),
@@ -153,6 +215,35 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(())
     }
 
+    async fn edit_issue_comment(
+        &self,
+        _: &str,
+        _: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("checked");
+            yield_now().await;
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("finished");
+        }
+        self.edits
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push((comment_id, body.to_owned()));
+        if let Some(reason) = self.edit_error {
+            return Err(ar_forge::HostError::new(reason));
+        }
+        if self.refuse_edit {
+            return Err(ar_forge::HostError::new("refused"));
+        }
+        Ok(())
+    }
+
     async fn get_compare_diff(
         &self,
         _owner: &str,
@@ -169,6 +260,35 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<String, ar_forge::HostError> {
+        if self.scenario == DiffScenario::SeparatedDeletions {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+old\n-old\n+new\n"
+                    .to_owned(),
+            );
+        }
+        if self.scenario == DiffScenario::TwoDeletions {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1 @@\n-old\n-old\n+new\n"
+                    .to_owned(),
+            );
+        }
+        if self.scenario == DiffScenario::TwoFiles {
+            return Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/b.rs b/src/b.rs\n@@ -1 +1 @@\n-old\n+another\n".to_owned());
+        }
+        if self.changed_code && self.duplicate_lines {
+            return Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,3 @@\n-old\n+edited\n+edited\n+modified\n".to_owned());
+        }
+        if self.changed_code {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+modified\n".to_owned(),
+            );
+        }
+        if self.duplicate_lines {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,3 @@\n-old\n+new\n+new\n+modified\n"
+                    .to_owned(),
+            );
+        }
         Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned())
     }
 
@@ -197,13 +317,17 @@ impl ar_review::ReviewHost for RecordingHost {
         })
     }
 
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        self.cap.is_some_and(|limit| count >= limit)
+    }
+
     async fn list_changed_files(
         &self,
         _owner: &str,
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::ChangedFile>, ar_forge::HostError> {
-        Ok(vec![ar_forge::ChangedFile {
+        let primary = ar_forge::ChangedFile {
             filename: "src/lib.rs".to_owned(),
             status: "modified".to_owned(),
             additions: Some(1),
@@ -211,7 +335,29 @@ impl ar_review::ReviewHost for RecordingHost {
             changes: 2,
             patch: None,
             previous_filename: None,
-        }])
+        };
+        if self.scenario == DiffScenario::TwoFiles {
+            let other = ar_forge::ChangedFile {
+                filename: "src/b.rs".to_owned(),
+                ..primary.clone()
+            };
+            return Ok(vec![primary, other]);
+        }
+        Ok(vec![primary])
+    }
+
+    async fn list_inline_review_comments(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        if self.unavailable_on_head.is_some() {
+            return Err(ar_forge::HostError::refused_dismissal(
+                "history unavailable",
+            ));
+        }
+        Ok(self.inline.clone())
     }
 
     async fn list_pr_review_comments(
@@ -220,7 +366,52 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
-        Ok(Vec::new())
+        if let Some(message) = self.history_failure {
+            return Err(ar_forge::HostError::new(message));
+        }
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                .push("read");
+            yield_now().await;
+        }
+        let mut comments = self.prior.clone();
+        if !self.refuse_edit {
+            let edits = self
+                .edits
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            let posts = self
+                .issue_comments
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            if let Some((id, mut body)) = edits
+                .last()
+                .cloned()
+                .or_else(|| posts.last().map(|body| (1, body.clone())))
+            {
+                if self.edit_error == Some("unavailable") {
+                    return Err(ar_forge::HostError::new("failed readback"));
+                }
+                comments.retain(|comment| comment.id != id);
+                if self.edit_error == Some("missing") {
+                    return Ok(comments);
+                }
+                if self.edit_error == Some("other") {
+                    "<!-- auto-review:summary v1 --> another attempt".clone_into(&mut body);
+                }
+                if matches!(self.rejection, Some(Rejection::Concurrent)) {
+                    body = "<!-- auto-review:summary v1 --> newer".into();
+                }
+                comments.push(
+                    serde_json::from_value(
+                        serde_json::json!({"id":id,"user":{"login":"bot"},"body":body}),
+                    )
+                    .map_err(|error| ar_forge::HostError::new(error.to_string()))?,
+                );
+            }
+        }
+        Ok(comments)
     }
 
     async fn list_pull_review_comments(
@@ -290,10 +481,6 @@ impl ar_review::ReviewHost for RecordingHost {
     }
 
     #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "test counters and fixture offsets stay small, so the arithmetic cannot overflow"
-    )]
-    #[expect(
         clippy::unwrap_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
@@ -302,9 +489,18 @@ impl ar_review::ReviewHost for RecordingHost {
         _owner: &str,
         _repo: &str,
         _issue_number: u64,
-        _body: &str,
+        body: &str,
     ) -> Result<u64, ar_forge::HostError> {
-        *self.issue_comments.lock().unwrap() += 1;
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock().unwrap().push("posting");
+        }
+        if let Some(message) = self.post_failure {
+            if message == "lost" {
+                self.issue_comments.lock().unwrap().push(body.to_owned());
+            }
+            return Err(ar_forge::HostError::new(message));
+        }
+        self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
     }
 
@@ -680,7 +876,7 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
         host.posted_reviews.lock().unwrap().is_empty(),
         "no review or inline comment may be posted from a rejected output"
     );
-    assert_eq!(*host.issue_comments.lock().unwrap(), 0);
+    assert_eq!(host.issue_comments.lock().unwrap().len(), 0);
     assert_eq!(*host.posted_statuses.lock().unwrap(), 0);
 
     let labels: alloc::collections::BTreeSet<&str> = ar_prompts::FindingCategory::ALL
@@ -795,6 +991,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "{diff:?}"
         );
         assert!(review.comments.is_empty(), "{diff:?}");
+        let summary = host.summary();
         for text in [
             "## File-level blockers",
             "Blocking findings: 1.",
@@ -803,14 +1000,14 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "The file-level change breaks the build entry point.",
             "Review packaging rules",
         ] {
-            assert_eq!(review.body.contains(text), blocks, "{text:?} in {diff:?}");
+            assert_eq!(summary.contains(text), blocks, "{text:?} in {diff:?}");
         }
         for text in [
             "Invalid old side anchor.",
             "Invalid range anchor.",
             "src/lib.rs:0",
         ] {
-            assert!(!review.body.contains(text), "{text:?} in {diff:?}");
+            assert!(!summary.contains(text), "{text:?} in {diff:?}");
         }
     }
 }
@@ -844,7 +1041,7 @@ fn render(pr_body: &str, repo_context: &str, prior_discussion: &str) -> String {
         pr_body,
         diff: "+fn parse() {}",
         changed_files: &files,
-        guidelines: "Prefer small functions.",
+        guidelines: GuidelineBlocks::new("Prefer small functions.", NONCE).0,
         repo_context,
         previous_review_sha: None,
         prior_discussion,
@@ -1150,7 +1347,8 @@ fn t9_only_mapper_can_write_a_finding_marker() {
     let body = &request.comments.first().expect("inline blocker").body;
     assert!(!body.contains(forged), "model forged a comment marker");
     assert!(body.contains("id=fake\u{2026}"));
-    assert_eq!(body.matches("<!--").count(), 1);
+    assert_eq!(body.matches("<!--").count(), 2);
+    assert!(body.contains("<!-- auto-review:position v1 line=1 -->"));
     let marker = body
         .lines()
         .find(|line| line.starts_with("<!-- auto-review:finding"))
@@ -1384,7 +1582,7 @@ async fn t3_category_policy_preserves_protected_findings() {
             .content;
         let posted = host.posted_reviews.lock().expect("review log");
         let review = posted.first().expect("posted review");
-        assert_category_delivery(review, candidates, hidden, inline);
+        assert_category_delivery(review, &host.summary(), candidates, hidden, inline);
         assert!(model
             .requests()
             .first()
@@ -1400,6 +1598,7 @@ async fn t3_category_policy_preserves_protected_findings() {
 /// Check the verifier and the posted review against the same surviving findings.
 fn assert_category_delivery(
     review: &ar_forge::CreateReviewRequest,
+    summary: &str,
     candidates: &str,
     hidden: &str,
     inline: usize,
@@ -1419,7 +1618,7 @@ fn assert_category_delivery(
     );
     if inline < 3 {
         assert!(
-            review.body.contains(&format!(
+            summary.contains(&format!(
                 "<details><summary>{} more findings not posted inline</summary>",
                 SURVIVORS.saturating_sub(inline)
             )),
@@ -1432,9 +1631,7 @@ fn assert_category_delivery(
         assert_eq!(candidates.contains(&marker), kept, "{category}");
         let overflow = kept && (inline == 0 || (inline == 1 && category != "security"));
         assert_eq!(
-            review
-                .body
-                .contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
+            summary.contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
             overflow,
             "{category}"
         );
@@ -1448,7 +1645,7 @@ fn assert_category_delivery(
         );
     }
     assert!(
-        review.body.contains("5 findings suppressed by category"),
+        summary.contains("5 findings suppressed by category"),
         "wrong suppression count"
     );
 }
@@ -1494,11 +1691,6 @@ fn concise_findings_keep_complete_words_and_fit_unicode_limits() {
 }
 
 /// Exercise normalization, filtering and posting with one scripted response.
-#[expect(
-    clippy::absolute_paths,
-    clippy::expect_used,
-    reason = "public review with recording host and scripted verifier"
-)]
 async fn submit_candidates(
     yaml: &str,
     findings: Vec<serde_json::Value>,
@@ -1508,8 +1700,67 @@ async fn submit_candidates(
     Arc<ScriptedProvider>,
     Arc<ScriptedProvider>,
 ) {
+    submit_with_history(yaml, findings, RecordingHost::default(), None).await
+}
+
+/// Exercise normalization, filtering and posting with one scripted response.
+#[expect(
+    clippy::expect_used,
+    reason = "public review with recording host and scripted verifier"
+)]
+async fn submit_with_history(
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+    fixture: RecordingHost,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> (
+    RecordingHost,
+    ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    let (host, outcome, model, verifier) = try_submit(fixture, yaml, findings, store).await;
+    (host, outcome.expect("review should post"), model, verifier)
+}
+
+/// Exercise normalization, filtering and posting with one scripted response.
+#[expect(
+    clippy::expect_used,
+    reason = "public review with recording host and scripted verifier"
+)]
+async fn submit_to(
+    fixture: RecordingHost,
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+) -> (
+    RecordingHost,
+    ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    let (host, outcome, model, verifier) = try_submit(fixture, yaml, findings, None).await;
+    (host, outcome.expect("review should post"), model, verifier)
+}
+
+/// Exercise failed submissions through the public API.
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "scripted review"
+)]
+async fn try_submit(
+    host: RecordingHost,
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> (
+    RecordingHost,
+    Result<ar_review::ReviewOutcome, ar_review::ReviewError>,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
-    let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
+    let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
     let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
     let llm = ar_llm::Router::new()
@@ -1522,39 +1773,42 @@ async fn submit_candidates(
             Arc::<ScriptedProvider>::clone(&verifier),
         );
     let base_ref = review_base();
-    let host = RecordingHost::default();
-    let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
-        review: config.review(),
-        provider: "forgejo",
-        finding_feedback_hint: true,
-        approval: config.approval().map_err(|_invalid| "invalid config"),
-        increment_truncated: false,
-        author_login: "alice",
-        host: &host,
-        llm: &llm,
-        owner: "owner",
-        repo: "repo",
-        pr_number: 7,
-        head_sha: "head",
-        base_ref: &base_ref,
-        pr_title: "fix: something",
-        pr_body: "body",
-        ignored_paths: &ar_review::GlobSet::empty(),
-        guidelines: "",
-        repo_context: "",
-        changed_files_override: None,
-        diff_override: None,
-        previous_review_sha: None,
-        verify_mode: ar_review::VerifyMode::Simple,
-        workspace_path: None,
-        min_severity: ReviewSeverity::Warning,
-        pr_metadata_check: ar_review::config::PrMetadataCheck {
-            enabled: false,
-            ..Default::default()
+    let outcome = ar_review::pipeline::review_pull_request_with_history(
+        ar_review::ReviewArgs {
+            review: config.review(),
+            provider: "forgejo",
+            finding_feedback_hint: true,
+            approval: config.approval().map_err(|_invalid| "invalid config"),
+            increment_truncated: false,
+            author_login: "alice",
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: host.unavailable_on_head.unwrap_or("head"),
+            base_ref: &base_ref,
+            pr_title: host.title.as_deref().unwrap_or("fix: something"),
+            pr_body: "body",
+            ignored_paths: &ar_review::GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: None,
+            diff_override: None,
+            previous_review_sha: None,
+            verify_mode: ar_review::VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Warning,
+            pr_metadata_check: ar_review::config::PrMetadataCheck {
+                enabled: host.title.is_some(),
+                ..Default::default()
+            },
         },
-    })
-    .await
-    .expect("review should post");
+        None,
+        None,
+        store,
+    )
+    .await;
 
     (host, outcome, model, verifier)
 }
@@ -1596,7 +1850,6 @@ async fn concise_findings_post_without_retry_and_count_each_shortened_candidate_
 
 #[tokio::test]
 #[expect(
-    clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "assert the public review body and counters"
 )]
@@ -1611,10 +1864,10 @@ async fn concise_findings_keep_distinct_warnings_with_a_common_prefix() {
     });
     let (host, outcome, _, _) = submit_candidates("", findings.into()).await;
     assert_eq!(outcome.warnings, 2);
-    let posted = host.posted_reviews.lock().expect("review log");
-    let review = posted.first().expect("posted review");
-    assert_eq!(review.body.matches("First concern").count(), 1);
-    assert_eq!(review.body.matches("Second concern").count(), 1);
+    let summary = host.summary();
+    assert_eq!(summary.matches("First concern").count(), 1);
+    assert_eq!(summary.matches("Second concern").count(), 1);
+    assert!(summary.contains("Duplicate findings removed: 1."));
 }
 
 #[tokio::test]
@@ -1696,8 +1949,8 @@ async fn review_profiles() {
         let posted = host.posted_reviews.lock().expect("reviews");
         let review = posted.first().expect("review");
         assert_eq!(review.comments.len(), inline, "{settings}");
-        assert!(review.body.contains(&format!("profile: {profile}")));
-        assert_eq!(review.body.contains("candidate-security-note"), note, "{settings}");
+        assert!(host.summary().contains(&format!("profile: {profile}")));
+        assert_eq!(host.summary().contains("candidate-security-note"), note, "{settings}");
     }
 }
 
@@ -2008,7 +2261,7 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
     let (host, _, _, _) = submit_candidates(yaml, findings).await;
     let posted = host.posted_reviews.lock().expect("review log");
     let review = posted.first().expect("posted");
-    assert!(!review.body.contains("Prompt for all findings"));
+    assert!(!host.summary().contains("Prompt for all findings"));
     assert!(!review
         .comments
         .first()
@@ -2016,4 +2269,2271 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
         .body
         .contains("Prompt for AI agents"));
     parse_repo_config_strict(yaml).expect("valid review key");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise summary failure through public review submission"
+)]
+async fn persistent_summary_preserves_verdict_when_post_is_denied() {
+    const LINE: u32 = 1;
+    for post_failure in [Some("forbidden"), None, Some("lost")] {
+        let denied = post_failure == Some("forbidden");
+        let fixture = RecordingHost {
+            post_failure,
+            title: Some("x".repeat(40_000)),
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Inline error","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+            serde_json::json!({"message":"Summary advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let review = reviews.first().expect("submitted");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(review.comments.len(), 1);
+        assert!(review.body.len() <= 32 * 1024);
+        assert!(review.body.contains("Merge recommendation:"));
+        assert!(review.body.contains("PR metadata quality: failed"));
+        assert_eq!(review.body.contains("#issuecomment-1"), !denied);
+        if !denied {
+            assert!(host
+                .edits
+                .lock()
+                .expect("edits")
+                .last()
+                .is_some_and(|entry| !entry.1.contains("Pending until")));
+        }
+        assert_eq!(review.body.contains("Summary advice"), denied);
+        assert!(!review.body.contains("Pending until"));
+        assert!(!review.body.contains("auto-review:summary"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review submission and host writes"
+)]
+async fn persistent_summary() {
+    const MARKER: &str = "<!-- auto-review:summary v1 -->";
+    let comment = |id: u64, login: &str, body: &str| {
+        serde_json::from_value(serde_json::json!({"id":id,"user":{"login":login},"body":body}))
+            .expect("issue comment")
+    };
+    for (reuse, refuse_edit, edit_error) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some("lost")),
+    ] {
+        let mut prior = vec![comment(9, "alice", MARKER), comment(10, "bot", "ordinary")];
+        if reuse {
+            prior.push(comment(8, "bot", MARKER));
+            prior.push(comment(6, "bot", MARKER));
+        }
+        let fixture = RecordingHost {
+            edit_error,
+            prior,
+            refuse_edit,
+            ..RecordingHost::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        let posts = host.issue_comments.lock().expect("posts");
+        let edits = host.edits.lock().expect("edits");
+        assert_eq!(edits.len(), usize::from(reuse) + usize::from(!refuse_edit));
+        if !refuse_edit {
+            let finalized = &edits.last().expect("confirmed").1;
+            assert!(!finalized.contains("Pending"));
+            assert!(finalized.contains("Review profile:"));
+        }
+        assert_eq!(
+            posts.len(),
+            usize::from(!reuse || refuse_edit),
+            "expected a new summary"
+        );
+        if reuse {
+            let edit = edits.first().expect("edit");
+            assert_eq!(edit.0, 8);
+            assert!(edit.1.starts_with(MARKER));
+        }
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("posted").body;
+        if let Some(summary) = posts.first() {
+            assert!(summary.starts_with(MARKER));
+            assert!(summary.contains("Review profile:"));
+            assert!(body.contains("#issuecomment-1)"));
+        } else {
+            assert!(body.contains("#issuecomment-8)"));
+        }
+        assert!(body.contains("Merge recommendation:"));
+        assert!(!body.contains("Review profile:"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise summary budget and counters through public submission"
+)]
+async fn summary_omits_entire_over_budget_findings() {
+    const LINE: u32 = 1;
+    let middle = "\u{1f40d}".repeat(580);
+    let findings = (u8::MIN..16)
+        .map(|index| {
+            serde_json::json!({
+                "message":format!("Begin {index} {middle} End"),
+                "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+            })
+        })
+        .collect();
+    let (host, outcome, _, _) = submit_candidates("", findings).await;
+    let summary = host.summary();
+    assert!(summary.len() <= 32 * 1024);
+    assert!(summary.contains("[review body truncated]"));
+    assert!(outcome.warnings > 0 && outcome.warnings < 16);
+    assert_eq!(summary.matches("Begin ").count(), outcome.warnings);
+    assert_eq!(summary.matches(" End").count(), outcome.warnings);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the review after a lost PATCH and failed GET"
+)]
+async fn persistent_summary_inconclusive_edit_keeps_review_self_contained() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    for error in ["unavailable", "missing", "other"] {
+        let fixture=RecordingHost{
+            edit_error:Some(error),
+            prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Keep this advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        assert_eq!(host.edits.lock().expect("edits").len(), 1);
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("review").body;
+        assert!(body.contains("Keep this advice"));
+        assert!(!body.contains("Pending until"));
+        assert!(!body.contains("#issuecomment-"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect accepted review after response loss"
+)]
+async fn persistent_summary_lost_response_preserves_findings() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    let fixture = RecordingHost {
+        rejection:Some(Rejection::LostResponse),
+        prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+        ..RecordingHost::default()
+    };
+    let findings = vec![
+        serde_json::json!({"message":"Keep this finding","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+    ];
+    let (host, outcome, _, _) = try_submit(fixture, "", findings, None).await;
+    outcome.expect_err("lost response");
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert!(reviews
+        .first()
+        .expect("accepted")
+        .body
+        .contains("#issuecomment-8"));
+    let edits = host.edits.lock().expect("edits");
+    let last = edits.last().expect("summary");
+    assert!(last.1.contains("Keep this finding"), "{}", last.1);
+    assert!(last.1.contains("Pending"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "recorded host writes"
+)]
+async fn persistent_summary_rejected_submission() {
+    const OLD: &str = "<!-- auto-review:summary v1 --> previous";
+    const ID: u64 = 8;
+    for (reuse, concurrent, status) in [
+        (true, false, 422),
+        (false, false, 422),
+        (true, true, 422),
+        (true, false, 413),
+    ] {
+        let mut fixture = RecordingHost {
+            rejection: Some(if concurrent {
+                Rejection::Concurrent
+            } else {
+                Rejection::Isolated(status)
+            }),
+            ..RecordingHost::default()
+        };
+        if reuse {
+            fixture.prior.push(
+                serde_json::from_value(
+                    serde_json::json!({"id":ID,"user":{"login":"bot"},"body":OLD}),
+                )
+                .expect("summary"),
+            );
+        }
+        let (host, outcome, _, _) = try_submit(fixture, "", Vec::new(), None).await;
+        outcome.expect_err("rejected");
+        let edits = host.edits.lock().expect("edits");
+        if concurrent {
+            assert_eq!(edits.len(), 1);
+            continue;
+        }
+        let last = edits.last().expect("reconcile provisional write");
+        if reuse {
+            assert_eq!(last.1, OLD);
+        } else {
+            assert_eq!(last.0, 1);
+            assert!(!last.1.contains("Merge recommendation:"));
+        }
+        let pending = if reuse {
+            edits.first().expect("first").1.clone()
+        } else {
+            host.summary()
+        };
+        assert!(pending.contains("Pending"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe second publication during guarded edit"
+)]
+async fn persistent_summary_serializes_after_ownership_check() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let fixture = || RecordingHost {
+        interleave: Some(Arc::clone(&log)),
+        ..Default::default()
+    };
+    let _results =
+        tokio::join!(biased;submit_to(fixture(),"",Vec::new()),submit_to(fixture(),"",Vec::new()));
+    assert_eq!(
+        *log.lock().expect("log"),
+        [
+            "read", "read", "read", "posting", "read", "checked", "finished", "read", "posting",
+            "read", "checked", "finished"
+        ]
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "check fallback review"
+)]
+async fn persistent_summary_incomplete_history_keeps_review_self_contained() {
+    for capped in [false, true] {
+        let fixture = RecordingHost {
+            cap: capped.then_some(0),
+            history_failure: (!capped).then_some("incomplete listing"),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("published").body;
+        assert!(body.contains("Review profile:"));
+        assert!(!body.contains("#issuecomment-"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public review rerun with real and forged markers"
+)]
+async fn repeated_findings_skip_only_bot_markers_before_the_cap() {
+    const LINE: u32 = 1;
+    let candidate = |category: &str, title: &str| {
+        serde_json::json!({
+            "path": "src/lib.rs", "line_start": LINE, "severity":"error",
+            "category":category, "title": title, "message":format!("problem {title}")
+        })
+    };
+    let (first, _, _, _) = submit_candidates("", vec![candidate("security", "Original")]).await;
+    let body = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for (author, edited) in [("human", false), ("bot", false), ("bot", true)] {
+        let prior = if edited {
+            format!("\u{2705} **Addressed in abc1234**\n\n{body}")
+        } else {
+            body.clone()
+        };
+        let (host, outcome, model, _) = submit_with_history(
+            "review: {max_inline_comments: 1}",
+            vec![
+                candidate("security", "Rephrased"),
+                candidate("correctness", "New defect"),
+            ],
+            with_inline(author, prior, Some(1)),
+            None,
+        )
+        .await;
+        let review = host.posted_reviews.into_inner().expect("reviews").remove(0);
+        let bot = author == "bot" && !edited;
+        assert_eq!(
+            review
+                .comments
+                .iter()
+                .any(|comment| comment.body.contains("reappeared")),
+            edited
+        );
+        assert_eq!(outcome.deduplicated_count, usize::from(bot));
+        assert_eq!(outcome.findings_count, if bot { 1 } else { 2 });
+        assert_eq!(review.comments.len(), 1);
+        assert!(review
+            .comments
+            .first()
+            .expect("inline")
+            .body
+            .contains(if bot { "New defect" } else { "Rephrased" }));
+        assert_eq!(
+            review
+                .body
+                .contains("1 previously reported findings still open"),
+            bot
+        );
+        let prompt = &model.requests().remove(0).messages.remove(0).content;
+        assert_eq!(
+            prompt.contains("already reported \u{2014} do not repeat"),
+            bot
+        );
+        assert_eq!(prompt.contains("Original"), bot);
+        assert_eq!(
+            prompt.contains("Reassess previously reported findings against the current diff"),
+            bot
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "review rerun with persisted outcomes"
+)]
+async fn repeated_findings_respect_stored_outcomes() {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    const LINE: u32 = 1;
+    let candidate = |category: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":category,"title":"Original","message":"A defect"});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate("security")]).await;
+    let posted = first.posted.into_iter().next().expect("inline");
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let run = prior_run();
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 1,
+        finding_id: posted.id.clone(),
+    };
+    let finding = Finding {
+        finding_id: posted.id,
+        fp_anchor: posted.fp_anchor,
+        fp_text: posted.fp_text,
+        title: posted.title,
+        category: "security".into(),
+        severity: "error".into(),
+        ..judge_finding("src/lib.rs")
+    };
+    for verb in [
+        None,
+        Some(FeedbackVerb::Addressed),
+        Some(FeedbackVerb::Incorrect),
+        Some(FeedbackVerb::Wontfix),
+    ] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        if let Some(action) = verb {
+            store
+                .record_feedback(
+                    &key,
+                    &Feedback {
+                        actor_is_author: true,
+                        actor_login: "alice".into(),
+                        verb: action,
+                        created_at: 11,
+                        reason: None,
+                        source_comment_id: 42,
+                    },
+                )
+                .await
+                .expect("feedback");
+        }
+        let (host, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate("correctness")],
+            with_inline("bot", original.clone(), None),
+            Some(&store),
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, usize::from(verb.is_none()));
+        let review = host.posted_reviews.into_inner().expect("review").remove(0);
+        assert_eq!(review.comments.len(), usize::from(verb.is_some()));
+        assert_eq!(
+            review
+                .comments
+                .iter()
+                .any(|comment| comment.body.contains("reappeared")),
+            matches!(verb, Some(FeedbackVerb::Addressed))
+        );
+        let mut prior = with_inline("bot", original.clone(), None);
+        let mut newer = with_inline("bot", original.clone(), None).inline.remove(0);
+        newer.id = 2;
+        prior.inline.push(newer);
+        let (_, ambiguous, _, _) =
+            submit_with_history("", vec![candidate("correctness")], prior, Some(&store)).await;
+        assert_eq!(ambiguous.deduplicated_count, 1);
+        store
+            .set_comment_id(&key, 2)
+            .await
+            .expect("bind newest report");
+        let mut bound = with_inline("bot", original.clone(), None);
+        let mut newest = with_inline("bot", original.clone(), None).inline.remove(0);
+        newest.id = 2;
+        bound.inline.push(newest);
+        let (_, identified, _, _) =
+            submit_with_history("", vec![candidate("correctness")], bound, Some(&store)).await;
+        assert_eq!(identified.deduplicated_count, usize::from(verb.is_none()));
+    }
+}
+
+/// Stored review corresponding to the first captured submission.
+fn prior_run() -> ReviewRun {
+    use ar_index::findings::FindingPr;
+    ReviewRun {
+        pr: FindingPr {
+            provider: "forgejo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 7,
+        },
+        review_id: 1,
+        head_sha: "head".into(),
+        posted_at: 10,
+        incremental: false,
+        findings_posted: 1,
+        errors: 1,
+        warnings: 0,
+        notes: 0,
+        verifier_dropped: 0,
+        cost_usd: 0.0,
+    }
+}
+
+/// Host with a single prior inline comment.
+fn with_inline(author: &str, body: String, review_id: Option<u64>) -> RecordingHost {
+    RecordingHost {
+        inline: vec![ar_forge::InlineReviewComment {
+            author: author.into(),
+            body,
+            id: 1,
+            in_reply_to: None,
+            line: Some(1),
+            line_end: None,
+            path: "src/lib.rs".into(),
+            resolved: None,
+            review_id,
+            side: None,
+        }],
+        ..RecordingHost::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun a resolved conversation through public submission"
+)]
+async fn repeated_findings_use_current_severity_even_for_resolved_conversations() {
+    const LINE: u32 = 1;
+    let candidate = |severity: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":severity,"category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("error")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for (severity, event) in [
+        ("error", ar_forge::ReviewEvent::RequestChanges),
+        ("warning", ar_forge::ReviewEvent::Comment),
+    ] {
+        let mut singleton = candidate(severity);
+        singleton
+            .as_object_mut()
+            .expect("candidate")
+            .insert("line_end".to_owned(), LINE.into());
+        let mut suggestion = candidate(severity);
+        suggestion
+            .as_object_mut()
+            .expect("candidate")
+            .insert("suggestion".to_owned(), "replacement".into());
+        for candidates in [
+            vec![candidate(severity), suggestion.clone()],
+            vec![suggestion, candidate(severity)],
+            vec![candidate(severity), candidate(severity), singleton],
+        ] {
+            let mut prior = with_inline("bot", original.clone(), Some(1));
+            prior.inline.first_mut().expect("inline").resolved = Some(true);
+            let (host, outcome, _, _) = submit_with_history("", candidates, prior, None).await;
+            let review = host.posted_reviews.into_inner().expect("review").remove(0);
+            assert_eq!(outcome.deduplicated_count, 1);
+            assert_eq!(review.comments.len(), 0);
+            assert_eq!(review.event, event);
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "a fresh warning shares prose with a prior blocker"
+)]
+async fn repeated_findings_keep_distinct_suggestions_in_either_order() {
+    let line: u32 = 1;
+    let candidate = |path: &str, severity: &str| serde_json::json!({"path":path,"line_start":line,"severity":severity,"category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("src/lib.rs", "error")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for paths in [["src/lib.rs", "src/b.rs"], ["src/b.rs", "src/lib.rs"]] {
+        let mut prior = with_inline("bot", original.clone(), Some(1));
+        prior.scenario = DiffScenario::TwoFiles;
+        let (result, outcome, _, _) = submit_with_history(
+            "",
+            paths.map(|path| candidate(path, "warning")).to_vec(),
+            prior,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1, "{paths:?}");
+        let summary = result.summary();
+        assert!(summary.contains("src/b.rs:1"), "{summary}");
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "old-side host coordinates distinguish adjacent deletions"
+)]
+async fn repeated_findings_distinguish_deleted_lines_at_the_same_gap() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":"old","severity":"error","category":"correctness","title":"Original","message":format!("Defect {line}")});
+    let host = RecordingHost {
+        scenario: DiffScenario::TwoDeletions,
+        ..RecordingHost::default()
+    };
+    let (mut recovered, _, _, _) =
+        submit_with_history("", vec![candidate(1), candidate(2)], host, None).await;
+    let comments = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 2);
+    for comment in comments {
+        let line = u64::from(comment.old_position.expect("old"));
+        let body = if line == 2 {
+            format!("\u{2705} **Addressed in abc1234**\n\n{}", comment.body)
+        } else {
+            comment.body
+        };
+        let mut entry = with_inline("bot", body, Some(1)).inline.remove(0);
+        entry.id = line;
+        entry.line = Some(line);
+        entry.side = Some(ar_forge::DiffSide::Old);
+        recovered.inline.push(entry);
+    }
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(2)], recovered, None).await;
+    assert_eq!(outcome.deduplicated_count, 0);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(posted.old_position, Some(2));
+    assert!(posted.body.contains("reappeared"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "project old-side positions when a host reports new lines"
+)]
+async fn repeated_findings_match_deletions_at_the_projected_position() {
+    let candidate = |line: u32, title: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":"old","severity":"error","category":"correctness","title":title,"message":format!("Defect {line}")});
+    let host = RecordingHost {
+        scenario: DiffScenario::SeparatedDeletions,
+        ..RecordingHost::default()
+    };
+    let (mut recovered, initial, _, _) =
+        submit_with_history("", vec![candidate(1, "Original")], host, None).await;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut entry = with_inline("bot", body, Some(1)).inline.remove(0);
+    entry.line = Some(u64::from(
+        initial.posted.first().expect("posted").line_start,
+    ));
+    entry.side = Some(ar_forge::DiffSide::New);
+    recovered.inline.push(entry);
+    let (result, outcome, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "Original"), candidate(1, "Reworded")],
+        recovered,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(posted.old_position, Some(2));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy markers in opposite coordinate systems"
+)]
+async fn repeated_findings_keep_opposite_sides_in_legacy_replay() {
+    let line: u32 = 1;
+    let candidate = |side: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":side,"severity":"error","category":"correctness","title":"Original","message":"Defect"});
+    for outage in ["", "\n\n<!-- auto-review:history-unavailable v1 -->"] {
+        let host = RecordingHost {
+            scenario: DiffScenario::SeparatedDeletions,
+            ..RecordingHost::default()
+        };
+        let (mut recovered, initial, _, _) =
+            submit_with_history("", vec![candidate("old"), candidate("new")], host, None).await;
+        assert_eq!(initial.posted.len(), 2);
+        recovered.posted_reviews.get_mut().expect("review").clear();
+        for (posted, (id, side)) in initial
+            .posted
+            .into_iter()
+            .zip([(1, ar_forge::DiffSide::Old), (2, ar_forge::DiffSide::New)])
+        {
+            let body = format!(
+            "**Original** \u{2014} Defect{outage}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+            posted.id, posted.fp_anchor, posted.fp_text
+        );
+            let mut entry = with_inline("bot", body, Some(id)).inline.remove(0);
+            entry.id = id;
+            entry.side = Some(side);
+            recovered.inline.push(entry);
+        }
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate("old"), candidate("new")],
+            recovered,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 2);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun with conflicting marker states"
+)]
+async fn repeated_findings_follow_the_latest_matching_report() {
+    const LINE: u32 = 1;
+    let candidate = serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate.clone()]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    for (older, newer, open) in [(&fixed, &original, true), (&original, &fixed, false)] {
+        let mut prior = with_inline("bot", older.clone(), Some(1));
+        let mut latest = with_inline("bot", newer.clone(), Some(2)).inline.remove(0);
+        latest.id = 2;
+        prior.inline.insert(0, latest);
+        let (host, outcome, model, _) =
+            submit_with_history("", vec![candidate.clone()], prior, None).await;
+        let review = host.posted_reviews.into_inner().expect("review").remove(0);
+        assert_eq!(outcome.deduplicated_count, usize::from(open));
+        assert_eq!(
+            review
+                .comments
+                .iter()
+                .any(|comment| comment.body.contains("reappeared")),
+            !open
+        );
+        assert_eq!(
+            model
+                .requests()
+                .remove(0)
+                .messages
+                .remove(0)
+                .content
+                .contains("already reported"),
+            open
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun with shared title and distinct anchors"
+)]
+async fn repeated_findings_reserve_each_report_for_one_anchor() {
+    const LINE: u32 = 1;
+    let candidate = |category: &str, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":category,"title":"Original","message":message});
+    let existing = candidate("correctness", "Existing occurrence");
+    let fresh = candidate("security", "New occurrence");
+    let (initial, _, _, _) = submit_candidates("", vec![existing.clone()]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let (other, _, _, _) = submit_candidates("", vec![fresh.clone()]).await;
+    let older = other
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut prior = with_inline("bot", older, Some(1));
+    let mut latest = with_inline("bot", original.clone(), Some(2))
+        .inline
+        .remove(0);
+    latest.id = 2;
+    prior.inline.push(latest);
+    let moved = candidate("reliability", "Moved occurrence");
+    let (moved_host, moved_outcome, _, _) =
+        submit_with_history("", vec![moved, existing.clone()], prior, None).await;
+    assert_eq!(moved_outcome.deduplicated_count, 2);
+    assert_eq!(
+        moved_host
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .len(),
+        0
+    );
+    for findings in [vec![fresh.clone(), existing.clone()], vec![existing, fresh]] {
+        let (host, outcome, _, _) = submit_with_history(
+            "",
+            findings,
+            with_inline("bot", original.clone(), Some(1)),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let review = host.posted_reviews.into_inner().expect("review").remove(0);
+        assert_eq!(review.comments.len(), 1);
+        assert!(review
+            .comments
+            .first()
+            .expect("comment")
+            .body
+            .contains("New occurrence"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "identical code occurs at two positions"
+)]
+async fn repeated_findings_preserve_identical_lines() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Identical","message":"Same problem"});
+    let findings = vec![candidate(1), candidate(2)];
+    let (initial, _, _, _) = submit_with_history(
+        "",
+        findings.clone(),
+        RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        },
+        None,
+    )
+    .await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 2);
+    let mut host = with_inline("bot", comments.remove(0).body, Some(1));
+    host.duplicate_lines = true;
+    let mut other = with_inline("bot", comments.remove(0).body, Some(1))
+        .inline
+        .remove(0);
+    other.line = Some(2);
+    other.id = 2;
+    host.inline.push(other);
+    let mut unknown = RecordingHost {
+        duplicate_lines: true,
+        inline: host.inline.clone(),
+        ..RecordingHost::default()
+    };
+    for comment in &mut unknown.inline {
+        comment.review_id = None;
+        comment.line = None;
+        comment.line_end = None;
+    }
+    let mut repeated = RecordingHost {
+        duplicate_lines: true,
+        inline: unknown.inline.clone(),
+        ..RecordingHost::default()
+    };
+    let original = repeated.inline.first().expect("first marker").body.clone();
+    repeated.inline.last_mut().expect("second marker").body = original;
+    let (posted, forced, _, _) = submit_with_history("", findings.clone(), repeated, None).await;
+    assert_eq!(forced.deduplicated_count, 1);
+    assert_eq!(
+        posted
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .len(),
+        1
+    );
+    let mut separate = RecordingHost {
+        duplicate_lines: true,
+        inline: unknown.inline.clone(),
+        ..RecordingHost::default()
+    };
+    for comment in &mut separate.inline {
+        comment.review_id = Some(comment.id);
+    }
+    let (_, independent, _, _) = submit_with_history("", findings.clone(), separate, None).await;
+    assert_eq!(independent.deduplicated_count, 2);
+    let (_, unpositioned, _, _) = submit_with_history("", findings.clone(), unknown, None).await;
+    assert_eq!(unpositioned.deduplicated_count, 2);
+    let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "recurrence with a revised title"
+)]
+async fn repeated_findings_do_not_revive_an_old_title_or_anchor() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":"Same problem"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("Original")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    for (changed_code, moved) in [(false, true), (true, false), (false, false)] {
+        let mut prior = with_inline("bot", fixed.clone(), Some(1));
+        prior.changed_code = changed_code;
+        prior.duplicate_lines = moved;
+        let title = if changed_code || moved {
+            "Original"
+        } else {
+            "Reworded"
+        };
+        let mut repeat = candidate(title);
+        if moved {
+            *repeat.get_mut("line_start").expect("line") = serde_json::json!(LINE + 1);
+        }
+        let (second, _, _, _) = submit_with_history("", vec![repeat], prior, None).await;
+        let reopened = second
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        assert!(reopened.contains("reappeared"));
+        // Replay a locally computed middle review using the old footer order.
+        let replay = if changed_code {
+            reopened.replace("\n\n<!-- auto-review:position", "\n\n<!-- auto_review:comparison-base:v1:0123456789012345678901234567890123456789 -->\n\n<!-- auto-review:position")
+        } else {
+            reopened
+        };
+        let mut host = with_inline("bot", fixed.clone(), Some(1));
+        let mut latest = with_inline("bot", replay, Some(2)).inline.remove(0);
+        latest.id = 2;
+        if moved {
+            latest.line = Some(2);
+        }
+        host.inline.push(latest);
+        let (_, outcome, _, _) =
+            submit_with_history("", vec![candidate("Original")], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        assert_eq!(outcome.findings_count, 0);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "overlapping reviews of the same addressed occurrence"
+)]
+async fn repeated_findings_replay_overlapping_successors_once() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"Same problem"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let (second, _, _, _) = submit_with_history(
+        "",
+        vec![candidate(1)],
+        with_inline("bot", fixed.clone(), Some(1)),
+        None,
+    )
+    .await;
+    let successor = second
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(successor.contains("auto-review:replaces v1 comment=1 "));
+    for keep_original in [true, false] {
+        let mut host = with_inline("bot", fixed.clone(), Some(1));
+        host.duplicate_lines = true;
+        if !keep_original {
+            host.inline.clear();
+        }
+        for id in [2, 3] {
+            let mut entry = with_inline("bot", successor.clone(), Some(id))
+                .inline
+                .remove(0);
+            entry.id = id;
+            host.inline.push(entry);
+        }
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate(2), candidate(1)], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let comments = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments.first().expect("copy").new_position, Some(2));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "same-position siblings with one recurrence"
+)]
+async fn repeated_findings_preserve_unaffected_siblings() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":title});
+    let findings = vec![candidate("Alpha"), candidate("Beta")];
+    let (initial, _, _, _) = submit_candidates("", findings.clone()).await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut host = with_inline("bot", comments.remove(0).body, Some(1));
+    let original = comments.remove(0).body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let mut sibling = with_inline("bot", fixed, Some(1)).inline.remove(0);
+    sibling.id = 2;
+    let mut reopened = with_inline("bot", original, Some(2)).inline.remove(0);
+    reopened.id = 3;
+    host.inline.extend([sibling, reopened]);
+    let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "reserve a reworded report before identical moved code"
+)]
+async fn repeated_findings_prioritize_the_original_position() {
+    let candidate = |line: u32, title: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":title});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1, "Original")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut host = with_inline("bot", original, Some(1));
+    host.duplicate_lines = true;
+    let (result, _, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "Original"), candidate(1, "Reworded")],
+        host,
+        None,
+    )
+    .await;
+    let comments = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(
+        comments.first().expect("new occurrence").new_position,
+        Some(2)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "an addressed sibling without host review IDs"
+)]
+async fn repeated_findings_preserve_unknown_review_siblings() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":title});
+    let findings = vec![candidate("Alpha"), candidate("Beta")];
+    let (initial, _, _, _) = submit_candidates("", findings.clone()).await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let fixed = format!(
+        "\u{2705} **Addressed in abc1234**\n\n{}",
+        comments.remove(0).body
+    );
+    let mut host = with_inline("bot", fixed, None);
+    let mut sibling = with_inline("bot", comments.remove(0).body, None)
+        .inline
+        .remove(0);
+    sibling.id = 2;
+    host.inline.push(sibling);
+    let (result, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert!(posted.first().expect("repost").body.contains("reappeared"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy repost preceding a linked recurrence"
+)]
+async fn repeated_findings_preserve_legacy_chains() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let mut prior = with_inline("bot", original, Some(1));
+    let mut second = with_inline("bot", fixed, Some(2)).inline.remove(0);
+    second.id = 2;
+    prior.inline.push(second);
+    let mut replay = RecordingHost {
+        inline: prior.inline.clone(),
+        duplicate_lines: true,
+        ..RecordingHost::default()
+    };
+    let (third_host, _, _, _) = submit_with_history("", vec![candidate(1)], prior, None).await;
+    let replaced = third_host
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut third = with_inline("bot", replaced, Some(3)).inline.remove(0);
+    third.id = 3;
+    replay.inline.push(third);
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(1), candidate(2)], replay, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(
+        posted.first().expect("new occurrence").new_position,
+        Some(2)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "a moved report has only one match"
+)]
+async fn repeated_findings_preserve_sole_matches_when_anchors_tie() {
+    let candidate = |title: &str, line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":title});
+    let (initial, _, _, _) =
+        submit_candidates("", vec![candidate("Alpha", 1), candidate("Beta", 1)]).await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut host = with_inline("bot", comments.remove(0).body, Some(1));
+    host.duplicate_lines = true;
+    let mut sibling = with_inline("bot", comments.remove(0).body, Some(1))
+        .inline
+        .remove(0);
+    sibling.id = 2;
+    host.inline.push(sibling);
+    let (_, outcome, _, _) = submit_with_history(
+        "",
+        vec![candidate("Gamma", 1), candidate("Beta", 3)],
+        host,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "a contested anchor has a title alternative"
+)]
+async fn repeated_findings_resolve_contested_anchors_in_both_orders() {
+    let candidate = |title: &str, line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":title});
+    let (initial, _, _, _) = submit_with_history(
+        "",
+        vec![candidate("Original", 1), candidate("Other", 3)],
+        RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        },
+        None,
+    )
+    .await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut prior = with_inline("bot", comments.remove(0).body, Some(1));
+    let mut sibling = with_inline("bot", comments.remove(0).body, Some(1))
+        .inline
+        .remove(0);
+    sibling.id = 2;
+    sibling.line = Some(3);
+    prior.inline.push(sibling);
+    for titles in [["Other", "Third"], ["Third", "Other"]] {
+        let host = RecordingHost {
+            duplicate_lines: true,
+            inline: prior.inline.clone(),
+            ..RecordingHost::default()
+        };
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            titles.map(|title| candidate(title, 1)).to_vec(),
+            host,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 2);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy unpositioned reports across heads"
+)]
+async fn repeated_findings_disambiguate_legacy_heads_with_stored_ranges() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (_, initial, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let reference = initial.posted.first().expect("finding");
+    for (stored, count) in [(None, 1), (Some(1), 1), (Some(2), 2)] {
+        let mut host = RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        let store = InMemoryFindingStore::new().await.expect("store");
+        for review_id in [1, 2] {
+            let id = format!("{review_id:032x}");
+            let body = format!(
+                "Legacy report\n\n<!-- auto-review:finding v1 id={id} a={} t={} -->",
+                reference.fp_anchor, reference.fp_text
+            );
+            let mut comment = with_inline("bot", body, Some(review_id)).inline.remove(0);
+            comment.id = review_id;
+            comment.line = None;
+            host.inline.push(comment);
+            let finding = Finding {
+                finding_id: id,
+                line_start: if review_id == 1 {
+                    1
+                } else {
+                    stored.unwrap_or(1)
+                },
+                fp_anchor: reference.fp_anchor.clone(),
+                fp_text: reference.fp_text.clone(),
+                ..judge_finding("src/lib.rs")
+            };
+            let run = ReviewRun {
+                review_id,
+                head_sha: format!("head-{review_id}"),
+                ..prior_run()
+            };
+            store
+                .record_findings(&run, &[finding])
+                .await
+                .expect("record");
+        }
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(1), candidate(2)],
+            host,
+            stored.is_some().then_some(&store),
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, count);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "three successive runs adding a sibling occurrence"
+)]
+async fn repeated_findings_preserve_new_same_position_occurrences() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate("A")]).await;
+    let body = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut host = with_inline("bot", body.clone(), Some(1));
+        let findings = order.map(candidate).to_vec();
+        let (next, second, _, _) = submit_with_history(
+            "",
+            findings.clone(),
+            with_inline("bot", body.clone(), Some(1)),
+            None,
+        )
+        .await;
+        assert_eq!(second.deduplicated_count, 1);
+        let posted = next
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        assert!(posted.contains("**Original** \u{2014} B\n"));
+        let mut sibling = with_inline("bot", posted, Some(2)).inline.remove(0);
+        sibling.id = 2;
+        host.inline.push(sibling);
+        let (last, third, _, _) = submit_with_history("", findings, host, None).await;
+        assert_eq!(third.deduplicated_count, 2);
+        assert_ne!(
+            first.posted.first().expect("first").id,
+            second.posted.first().expect("second").id
+        );
+        assert_eq!(
+            last.posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .len(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "stored review links missing from legacy comments"
+)]
+async fn repeated_findings_identify_legacy_siblings_by_stored_review() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let findings = vec![candidate("A"), candidate("B")];
+    let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+    let mut host = RecordingHost::default();
+    let mut rows = Vec::new();
+    for (posted, id) in initial.posted.into_iter().zip(1..) {
+        let body = format!(
+            "Legacy report\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+            posted.id, posted.fp_anchor, posted.fp_text
+        );
+        let mut comment = with_inline("bot", body, None).inline.remove(0);
+        comment.id = id;
+        host.inline.push(comment);
+        rows.push(Finding {
+            finding_id: posted.id,
+            fp_anchor: posted.fp_anchor,
+            fp_text: posted.fp_text,
+            ..judge_finding("src/lib.rs")
+        });
+    }
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&prior_run(), &rows)
+        .await
+        .expect("record");
+    let (_, outcome, _, _) = submit_with_history("", findings, host, Some(&store)).await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "same-start reports with different outcomes"
+)]
+async fn repeated_findings_prefer_matching_range_end() {
+    const LINE: u32 = 1;
+    let candidate = |end: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"line_end":end,"severity":"error","category":"correctness","title":"Original","message":message});
+    for host_end in [true, false] {
+        let mut host = RecordingHost {
+            changed_code: true,
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        for end in [2, 3] {
+            let prior = RecordingHost {
+                duplicate_lines: true,
+                ..RecordingHost::default()
+            };
+            let (initial, _, _, _) =
+                submit_with_history("", vec![candidate(end, "A")], prior, None).await;
+            let body = initial
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body;
+            let mut comment = with_inline("bot", body, Some(1)).inline.remove(0);
+            comment.id = u64::from(end);
+            comment.line_end = host_end.then_some(u64::from(end));
+            if end == 2 {
+                comment.body = format!("\u{2705} **Addressed in abc1234**\n\n{}", comment.body);
+            }
+            host.inline.push(comment);
+        }
+        let (next, outcome, _, _) =
+            submit_with_history("", vec![candidate(2, "B")], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 0);
+        assert!(next
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body
+            .contains("reappeared"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "partial repost of legacy siblings"
+)]
+async fn repeated_findings_retain_the_untouched_legacy_sibling() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (_, origin, _, _) = submit_candidates("", vec![candidate("A")]).await;
+    let original = origin.posted.first().expect("finding");
+    let legacy = |id: u64, message: &str| {
+        format!("**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={id:032x} a={} t={} -->",original.fp_anchor,original.fp_text)
+    };
+    for repeated in [legacy(1, "Reworded"), legacy(3, "A")] {
+        let mut host = with_inline("bot", legacy(1, "A"), Some(1));
+        let mut sibling = with_inline(
+            "bot",
+            format!("\u{2705} **Addressed in abc1234**\n\n{}", legacy(2, "B")),
+            Some(1),
+        )
+        .inline
+        .remove(0);
+        sibling.id = 2;
+        let mut latest = with_inline("bot", repeated, Some(2)).inline.remove(0);
+        latest.id = 3;
+        host.inline.extend([sibling, latest]);
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate("A"), candidate("B")], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let posted = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        assert!(posted.contains("**Original** \u{2014} B\n"));
+        assert!(posted.contains("reappeared"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "ordinal reuse on forced rerun"
+)]
+async fn repeated_findings_disambiguate_legacy_ordinal_reuse() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    let findings = vec![candidate("A"), candidate("B")];
+    let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+    let (_, rerun, _, _) = submit_candidates("", vec![candidate("B")]).await;
+    assert_eq!(
+        initial.posted.first().expect("A").id,
+        rerun.posted.first().expect("B").id
+    );
+    let mut host = RecordingHost::default();
+    for (posted, (id, review, message)) in
+        initial
+            .posted
+            .into_iter()
+            .chain(rerun.posted)
+            .zip([(1, 1, "A"), (2, 1, "B"), (3, 2, "B")])
+    {
+        let prefix = if id == 1 {
+            "\u{2705} **Addressed in abc1234**\n\n"
+        } else {
+            ""
+        };
+        let body=format!("{prefix}**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",posted.id,posted.fp_anchor,posted.fp_text);
+        let mut comment = with_inline("bot", body, Some(review)).inline.remove(0);
+        comment.id = id;
+        host.inline.push(comment);
+    }
+    let (result, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(posted.contains("**Original** \u{2014} A\n"));
+    assert!(posted.contains("reappeared"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy host comments with incomplete review metadata"
+)]
+async fn repeated_findings_keep_distinguishable_legacy_siblings_without_review_ids() {
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    for (first, second) in [("A", "B"), ("Intro\n\nA", "Intro\n\nB")] {
+        let findings = vec![candidate(first), candidate(second)];
+        let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+        for reviews in [[None, None], [None, Some(1)], [Some(1), None]] {
+            let mut host = RecordingHost::default();
+            for ((posted, review), (id, message)) in initial
+                .posted
+                .iter()
+                .zip(reviews)
+                .zip([(1, first), (2, second)])
+            {
+                let body=format!("**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",posted.id,posted.fp_anchor,posted.fp_text);
+                let mut comment = with_inline("bot", body, review).inline.remove(0);
+                comment.id = id;
+                host.inline.push(comment);
+            }
+            let (result, outcome, _, _) =
+                submit_with_history("", findings.clone(), host, None).await;
+            assert_eq!(outcome.deduplicated_count, 2);
+            assert_eq!(
+                result
+                    .posted_reviews
+                    .into_inner()
+                    .expect("review")
+                    .remove(0)
+                    .comments
+                    .len(),
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy hosts omit or repeat single-line endpoints"
+)]
+async fn repeated_findings_normalize_single_line_legacy_ranges() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (_, initial, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let posted = initial.posted.first().expect("finding");
+    for ends in [[Some(1), None], [None, Some(1)]] {
+        let mut host = RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        for (end, id) in ends.into_iter().zip(1..) {
+            let body=format!("**Original** \u{2014} A defect\n\n<!-- auto-review:finding v1 id={id:032x} a={} t={} -->",posted.fp_anchor,posted.fp_text);
+            let mut comment = with_inline("bot", body, Some(id)).inline.remove(0);
+            comment.id = id;
+            comment.line_end = end;
+            host.inline.push(comment);
+        }
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate(1), candidate(2)], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        assert_eq!(
+            result
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .new_position,
+            Some(2)
+        );
+    }
+}
+
+/// T3b: the checkout contains head-only guidance, while the base has one file.
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::absolute_paths,
+    reason = "integration fixture setup must succeed"
+)]
+async fn head_only_guidelines_never_enter_the_prompt() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(root.path())
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("stdout")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(root.path().join("CLAUDE.md"), "BASE-GUIDANCE").expect("base file");
+    std::fs::create_dir_all(root.path().join(".claude")).expect("directory");
+    std::fs::write(root.path().join(".claude/CLAUDE.md"), "BASE-ALIAS").expect("root alias");
+    std::fs::write(
+        root.path().join(".claude/AGENTS.md"),
+        "X".repeat(64 * 1024 + 1),
+    )
+    .expect("oversized");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "feature"]);
+    std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
+    git(&["add", "."]);
+    git(&["commit", "-m", "head"]);
+    let workspace = ar_review::workspace::prepare_with_guidelines(
+        &format!("file://{}", root.path().display()),
+        &git(&["rev-parse", "HEAD"]),
+        None,
+        None,
+        "main",
+        &ar_review::config::GuidelineFiles::default(),
+    )
+    .await
+    .expect("workspace");
+    let files = [".claude/settings.json".to_owned()];
+    let mut guidelines = GuidelineBlocks::default();
+    workspace
+        .append_guidelines(&files, &mut guidelines, NONCE)
+        .await;
+    let prompt = render_review_prompt(&ReviewPromptInputs {
+        repo_full_name: "o/r",
+        pr_number: 1,
+        pr_title: "fix",
+        pr_body: "",
+        diff: "+change",
+        changed_files: &files,
+        guidelines,
+        repo_context: "",
+        previous_review_sha: None,
+        prior_discussion: "",
+        fence_nonce: NONCE,
+    });
+    assert!(prompt.contains("BASE-GUIDANCE"));
+    assert!(prompt.contains("path=\"CLAUDE.md\""));
+    assert!(!prompt.contains("HEAD-ONLY"));
+    assert_eq!(prompt.matches("BASE-ALIAS").count(), 1);
+    assert!(!prompt.contains(".claude/AGENTS.md"));
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "strict parser acceptance via public API"
+)]
+fn guideline_files_strict_settings() {
+    assert!(parse_repo_config_strict(
+        "guideline_files: {enabled: false, sources: [agents_md], agents_md: full}"
+    )
+    .is_ok_and(|cfg| cfg.guideline_files().is_ok_and(|files| !files.enabled)));
+    parse_repo_config_strict("guideline_files: {enable: false}").expect_err("typo");
+    let runtime: ar_review::RepoConfig =
+        serde_yaml::from_str("enabled: false\nguideline_files: {enable: false}")
+            .expect("runtime config");
+    assert!(!runtime.enabled);
+    runtime.guideline_files().expect_err("unknown runtime key");
+    for yaml in ["guideline_files:", "guideline_files: null"] {
+        parse_repo_config_strict(yaml).expect_err("null is not a mapping");
+        let null_config: ar_review::RepoConfig =
+            serde_yaml::from_str(yaml).expect("null_config config");
+        null_config
+            .guideline_files()
+            .expect_err("null at null_config");
+    }
+    parse_repo_config_strict("guideline_files: []").expect_err("requires mapping");
+    let cfg: ar_review::RepoConfig =
+        serde_yaml::from_str("enabled: false\nguideline_files: {sources: unknown}")
+            .expect("optional settings isolated");
+    assert!(!cfg.enabled);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "review history recovers after an unlinked repost"
+)]
+async fn repeated_findings_reconcile_reposts_after_an_outage() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    for (positionless, moved) in [(false, false), (true, false), (false, true)] {
+        let line = if moved { 2 } else { 1 };
+        let (initial, first, _, _) = submit_candidates("", vec![candidate(1)]).await;
+        let mut host = with_inline(
+            "bot",
+            initial
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body,
+            Some(1),
+        );
+        if positionless {
+            let original = first.posted.first().expect("original");
+            let comment = host.inline.first_mut().expect("original");
+            comment.line = None;
+            comment.body = format!(
+                "**Original** \u{2014} A defect\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+                original.id, original.fp_anchor, original.fp_text
+            );
+        }
+        if moved {
+            host.inline.first_mut().expect("original").line = None;
+            host.duplicate_lines = true;
+        }
+        host.unavailable_on_head = Some("new-head");
+        let (mut recovered, second, _, _) =
+            submit_with_history("", vec![candidate(line)], host, None).await;
+        assert_ne!(
+            first.posted.first().expect("original").id,
+            second.posted.first().expect("outage").id
+        );
+        recovered.unavailable_on_head = None;
+        recovered.duplicate_lines = true;
+        let body = recovered
+            .posted_reviews
+            .get_mut()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
+        repost.id = 2;
+        if moved {
+            repost.line = None;
+        }
+        recovered.inline.push(repost);
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate(1), candidate(2)], recovered, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        assert_eq!(
+            result
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .new_position,
+            Some(if moved { 1 } else { 2 })
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "replay anonymous outage siblings"
+)]
+async fn repeated_findings_preserve_anonymous_outage_siblings() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    for legacy in [true, false] {
+        for lines in [[1, 2], [2, 1]] {
+            let findings = lines.map(candidate).to_vec();
+            let host = RecordingHost {
+                unavailable_on_head: Some("outage"),
+                duplicate_lines: true,
+                ..RecordingHost::default()
+            };
+            let (mut recovered, outage, _, _) =
+                submit_with_history("", findings.clone(), host, None).await;
+            recovered.unavailable_on_head = None;
+            let comments = recovered
+                .posted_reviews
+                .get_mut()
+                .expect("review")
+                .remove(0)
+                .comments;
+            assert_eq!(comments.len(), 2, "{lines:?}");
+            for ((posted, id), reference) in comments.into_iter().zip([1, 2]).zip(outage.posted) {
+                let body = if legacy {
+                    format!(
+                        "A defect\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+                        reference.id, reference.fp_anchor, reference.fp_text
+                    )
+                } else {
+                    posted.body
+                };
+                let mut entry = with_inline("bot", body, None).inline.remove(0);
+                entry.id = id;
+                entry.line = None;
+                recovered.inline.push(entry);
+            }
+            let (_, outcome, _, _) =
+                submit_with_history("", findings.into_iter().rev().collect(), recovered, None)
+                    .await;
+            assert_eq!(outcome.deduplicated_count, 2);
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "outage across one changed fingerprint"
+)]
+async fn repeated_findings_reconcile_outage_after_code_or_title_change() {
+    let candidate = |line: u32, title: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":"A defect"});
+    for changed_code in [true, false] {
+        let (initial, _, _, _) = submit_candidates("", vec![candidate(1, "Original")]).await;
+        let mut host = with_inline(
+            "bot",
+            initial
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body,
+            Some(1),
+        );
+        host.unavailable_on_head = Some("outage");
+        host.changed_code = changed_code;
+        host.duplicate_lines = true;
+        let title = if changed_code { "Original" } else { "Reworded" };
+        let (mut recovered, _, _, _) =
+            submit_with_history("", vec![candidate(1, title)], host, None).await;
+        recovered.unavailable_on_head = None;
+        let body = recovered
+            .posted_reviews
+            .get_mut()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body;
+        let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
+        repost.id = 2;
+        recovered.inline.push(repost);
+        let (result, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(1, title), candidate(2, "Original")],
+            recovered,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        assert_eq!(
+            result
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .new_position,
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "replay two anonymous forced reviews of the same head"
+)]
+async fn repeated_findings_reconcile_same_id_outage_reposts() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    for (latest, line, positions) in [
+        ("Original prose", 1, (None, None)),
+        ("Reworded", 1, (None, None)),
+        ("Original prose", 2, (None, None)),
+        ("Original prose", 1, (Some(20), None)),
+        ("Reworded", 1, (None, Some(20))),
+    ] {
+        let mut host = RecordingHost {
+            unavailable_on_head: Some("head"),
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        let mut ids = Vec::new();
+        for (id, position, prose) in [(1, 1, "Original prose"), (2, line, latest)] {
+            let (mut result, outcome, _, _) =
+                submit_with_history("", vec![candidate(position, prose)], host, None).await;
+            ids.push(outcome.posted.first().expect("outage").id.clone());
+            let body = result
+                .posted_reviews
+                .get_mut()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body;
+            let mut entry = with_inline("bot", body, None).inline.remove(0);
+            entry.id = id;
+            entry.line = if id == 1 { positions.0 } else { positions.1 };
+            result.inline.push(entry);
+            host = result;
+        }
+        assert_eq!(ids.first(), ids.last());
+        host.unavailable_on_head = None;
+        let (result, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(2, "New"), candidate(1, latest)],
+            host,
+            None,
+        )
+        .await;
+        if line == 2 {
+            assert_eq!(outcome.deduplicated_count, 2);
+            assert_eq!(
+                result
+                    .posted_reviews
+                    .into_inner()
+                    .expect("review")
+                    .remove(0)
+                    .comments
+                    .len(),
+                0
+            );
+            continue;
+        }
+        assert_eq!(outcome.deduplicated_count, 1, "{latest}");
+        assert_eq!(
+            result
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .new_position,
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rewording on a forced same-head rerun"
+)]
+async fn repeated_findings_reconcile_reworded_outage() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate(1, "Original prose")]).await;
+    let mut host = with_inline(
+        "bot",
+        initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body,
+        Some(1),
+    );
+    host.unavailable_on_head = Some("head");
+    let (mut recovered, second, _, _) =
+        submit_with_history("", vec![candidate(1, "Reworded")], host, None).await;
+    assert_eq!(
+        first.posted.first().expect("original").id,
+        second.posted.first().expect("outage").id
+    );
+    recovered.unavailable_on_head = None;
+    recovered.duplicate_lines = true;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
+    repost.id = 2;
+    recovered.inline.push(repost);
+    let (result, outcome, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "New"), candidate(1, "Reworded")],
+        recovered,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    assert_eq!(
+        result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .new_position,
+        Some(2)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rewording on a forced same-head rerun"
+)]
+async fn repeated_findings_reappear_after_reworded_outage_on_another_head() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate(1, "Original prose")]).await;
+    let mut host = with_inline(
+        "bot",
+        initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body,
+        Some(1),
+    );
+    host.unavailable_on_head = Some("unrelated-push");
+    let (mut recovered, second, _, _) =
+        submit_with_history("", vec![candidate(1, "Reworded")], host, None).await;
+    assert_ne!(
+        first.posted.first().expect("original").id,
+        second.posted.first().expect("outage").id
+    );
+    recovered.unavailable_on_head = None;
+    recovered.duplicate_lines = true;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut anonymous = RecordingHost {
+        duplicate_lines: true,
+        inline: recovered.inline.clone(),
+        ..RecordingHost::default()
+    };
+    anonymous.inline.first_mut().expect("earlier").review_id = None;
+    let mut entry = with_inline("bot", body.clone(), None).inline.remove(0);
+    entry.id = 2;
+    anonymous.inline.push(entry);
+    let (later, counts, _, _) = submit_with_history(
+        "",
+        vec![candidate(1, "Reworded"), candidate(2, "New")],
+        anonymous,
+        None,
+    )
+    .await;
+    assert_eq!(counts.deduplicated_count, 1);
+    let comment = later
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(comment.new_position, Some(2));
+    let mut repost = with_inline(
+        "bot",
+        format!("\u{2705} **Addressed in abc1234**\n\n{body}"),
+        Some(2),
+    )
+    .inline
+    .remove(0);
+    repost.id = 2;
+    recovered.inline.push(repost);
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(1, "Original prose")], recovered, None).await;
+    assert_eq!(outcome.deduplicated_count, 0);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert!(posted.body.contains("reappeared"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "equal candidates retain only the first ranked occurrence"
+)]
+async fn repeated_findings_keep_one_predecessor_for_equal_candidates() {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    for dismissed in [false, true] {
+        let (initial, first, _, _) =
+            submit_candidates("", vec![candidate("A"), candidate("B")]).await;
+        let originals = initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        let mut host = RecordingHost::default();
+        let mut rows = Vec::new();
+        for ((posted, comment), id) in first.posted.into_iter().zip(originals).zip([1, 2]) {
+            let mut prior = with_inline("bot", comment.body, Some(1)).inline.remove(0);
+            prior.id = id;
+            host.inline.push(prior);
+            rows.push(Finding {
+                finding_id: posted.id,
+                fp_anchor: posted.fp_anchor,
+                fp_text: posted.fp_text,
+                ..judge_finding("src/lib.rs")
+            });
+        }
+        let store = InMemoryFindingStore::new().await.expect("store");
+        let run = prior_run();
+        store.record_findings(&run, &rows).await.expect("record");
+        for (row, id) in rows.iter().zip([1, 2]) {
+            let key = FindingKey {
+                pr: run.pr.clone(),
+                review_id: 1,
+                finding_id: row.finding_id.clone(),
+            };
+            let verb = if id == 2 && dismissed {
+                FeedbackVerb::Incorrect
+            } else {
+                FeedbackVerb::Addressed
+            };
+            store
+                .record_feedback(
+                    &key,
+                    &Feedback {
+                        actor_is_author: true,
+                        actor_login: "alice".into(),
+                        verb,
+                        created_at: 11,
+                        reason: None,
+                        source_comment_id: id,
+                    },
+                )
+                .await
+                .expect("feedback");
+        }
+        let (result, _, _, _) =
+            submit_with_history("", vec![candidate("B"), candidate("B")], host, Some(&store)).await;
+        let comments = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        assert_eq!(comments.len(), 1);
+        let body = &comments.first().expect("comment").body;
+        assert!(body.contains("replaces v1 comment=2 -->"), "{body}");
+        assert_eq!(body.contains("reappeared"), !dismissed);
+    }
 }

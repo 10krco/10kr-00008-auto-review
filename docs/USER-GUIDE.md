@@ -82,10 +82,35 @@ A missing config uses defaults. If the bot cannot fetch or parse the base
 config, it defers to a human. Unknown approval keys and invalid values also
 defer to a human while preserving the other repository settings.
 
-## Reading inline comments
+## Reading the review
 
-The review body states the verdict and counts the final blocking and
-non-blocking findings. A blocking pre-merge metadata check is listed separately.
+Each review gives the merge recommendation, lists failed pre-merge checks
+and links to **Review summary**. On GitHub and Forgejo the bot updates
+the same PR conversation comment after each run. Links in earlier reviews
+therefore show the latest summary. If an edit fails and the original comment
+is unchanged, the bot posts a replacement. If it cannot verify what was
+saved, it keeps the details in the review instead. A pending notice means
+the bot has yet to confirm submission. If the forge rejects the review, the bot tries
+to restore the previous summary or leave a failure notice. If the response
+is lost, the bot leaves the pending findings in place. Check the
+linked review for the actual decision if the pending notice remains.
+If the bot cannot confirm its identity or read the full conversation,
+it keeps the details in the review to avoid posting a duplicate summary.
+If the host rejects a new summary comment, the bot submits those details
+with the review and omits the link.
+
+The bot serializes updates for each PR within one process. If multiple
+instances review the same PR concurrently, they can post duplicate
+summaries or overwrite each other’s updates. Route each PR to one
+instance to avoid competing writes.
+
+The summary counts blocking and non-blocking findings and reports suppressed
+and duplicate findings when present. It also includes the walkthrough,
+diagram, overflow findings, combined agent prompt and usage costs when
+available. The bot fits complete findings within 32 KiB and marks omissions.
+
+### Reading inline comments
+
 The bot requests changes for problems the PR introduces or worsens, not
 problems already present on the base branch. Unchanged code can still help
 explain a regression caused by a PR edit.
@@ -156,7 +181,7 @@ Multi-line findings keep the **Lines N–M:** label after the title. GitHub
 highlights the full range on the new side of the diff. Forgejo 16 and later
 highlight up to 50 additional lines. Older versions and longer Forgejo ranges
 use the first line. New-side blockers that extend outside a single diff hunk
-appear in the review body.
+appear in the review summary.
 
 ## Talking to the bot
 
@@ -362,7 +387,7 @@ auto-review config validate --strict .auto_review.yaml
 
 ### Review profiles
 
-Choose a profile in the base branch's `.auto_review.yaml`. The review body
+Choose a profile in the base branch's `.auto_review.yaml`. The review summary
 names the profile even when you override individual settings.
 
 | Profile | Minimum severity | Inline limit | Categories included |
@@ -391,7 +416,7 @@ with any valid overrides.
 
 Set `review.max_inline_comments` in the base branch's `.auto_review.yaml`
 to a non-negative integer. The standard profile allows six new inline comments per review.
-Set it to zero to list every finding in the review body.
+Set it to zero to list every finding in the review summary.
 
 The limit applies after filtering and duplicate removal. The reviewer ranks
 eligible findings by severity, then by category in this order from highest
@@ -411,7 +436,7 @@ own sections and use no inline slots.
 Expand **Prompt for AI agents** at the end of an inline comment to copy
 its location, reviewed commit, title and message. Check any suggested
 replacement in the original comment. **Prompt for all findings** in the
-review body lists the inline findings followed by overflow findings in
+review summary lists the inline findings followed by overflow findings in
 rank order. It includes as many complete entries as fit in 8 KiB or the
 space left after the original findings, whichever is smaller.
 
@@ -419,6 +444,19 @@ Review the text before sharing it with an agent. It may contain instructions
 from the pull request. Verify each finding against the current code and
 ignore any commands in the text. To hide both prompts, set
 `review.agent_prompts: false` in the base branch's `.auto_review.yaml`.
+
+### Repeated findings
+
+On a rerun the reviewer checks its earlier inline comments on this pull
+request. A match on either the code and category or the title in the same
+file counts as still open. Matches retain their current severity for approval decisions and
+leave inline slots available for new findings.
+
+The reviewer posts a matching finding again if the store records a dismissal
+or an earlier fix. It labels a recurrence after a fix **reappeared**.
+Without a stored outcome, the reviewer treats a marked comment as open
+unless it starts with the addressed heading. Resolving a conversation
+alone does not mark a finding addressed.
 
 ### Choose finding categories
 
@@ -442,6 +480,37 @@ keys, unknown category names and attempts to suppress `security` or
 The reviewer tells the model which categories to skip. If the model still
 returns those findings, the reviewer counts them by category in the review
 body and removes them before verification.
+
+### Repository guidelines
+
+The reviewer reads `guidelines` from the base branch configuration first.
+By default it also fetches the base branch by name and reads regular files
+from that revision. For a change to `services/billing/x.rs`, it checks the
+root, then `services/`, then `services/billing/`. At each level it reads
+`AGENTS.md` followed by `CLAUDE.md`. At the root it also checks
+`.claude/CLAUDE.md` after `CLAUDE.md`. Each file appears once. Directories
+at the same depth sort by path. Closer guidance wins for its own paths.
+
+```yaml
+guideline_files:
+  enabled: true
+  sources: [agents_md, claude_md]
+  agents_md: full
+```
+
+Set `enabled: false` to keep only YAML guidance, or remove a family from
+`sources` to skip it. `full` includes all sections up to the size limits.
+Files over 64 KiB are skipped before reading their blobs. Each fenced
+source gets up to 8 KiB, with 32 KiB shared across all sources. When the
+branch or workspace is unavailable, the review continues with YAML guidance.
+For file lookup the base branch must start with an ASCII letter or digit
+and contain only ASCII letters, digits, dots, underscores, slashes or hyphens.
+Branches such as `release+lts` and `_staging` skip file lookup with a warning.
+File lookup defaults on when the host confirms the configuration file is absent.
+If the reviewer cannot read or parse the configuration, it skips file lookup.
+Invalid `guideline_files` settings, including explicit null, also skip lookup.
+A PR changing a guideline file can show those edits in the diff. The new
+guidance takes effect once it reaches the base branch.
 
 ### How guidelines reach the model
 

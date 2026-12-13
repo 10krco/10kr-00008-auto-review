@@ -114,10 +114,15 @@ async fn mount_github(server: &MockServer, too_large_body: &str) {
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/repos/o/r/issues/7/comments"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"login":"review-bot","slug":"review-bot","id":42}),
+            ),
+        )
         .mount(server)
         .await;
+    mount_summary(server).await;
     Mock::given(method("POST"))
         .and(path(format!("/repos/o/r/statuses/{HEAD_SHA}")))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
@@ -129,6 +134,41 @@ async fn mount_github(server: &MockServer, too_large_body: &str) {
             "id": 99,
             "state": "COMMENTED"
         })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// Read back the actual provisional body so publication can confirm ownership.
+#[expect(
+    clippy::expect_used,
+    reason = "read and record the GitHub fixture payload"
+)]
+async fn mount_summary(server: &MockServer) {
+    const ID: u64 = 887;
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let listing = Arc::clone(&comments);
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/issues/7/comments"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(&*listing.lock().expect("comments"))
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/issues/7/comments"))
+        .respond_with(move |request: &Request| {
+            let payload: serde_json::Value = request.body_json().expect("comment");
+            let comment = serde_json::json!({"id":ID, "user":{"login":"review-bot[bot]"}, "body":payload.get("body")});
+            comments.lock().expect("comments").push(comment.clone());
+            ResponseTemplate::new(201).set_body_json(comment)
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/o/r/issues/comments/887"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":ID})))
         .expect(1)
         .mount(server)
         .await;
@@ -194,7 +234,25 @@ fn assert_reviewed(requests: &[Request]) {
         })
         .expect("a review was posted");
     let review_body = String::from_utf8_lossy(&review.body);
-    assert!(review_body.contains("WIDGET-FINDING"), "{review_body}");
+    assert!(review_body.contains("#issuecomment-887"), "{review_body}");
+    assert!(
+        requests.iter().any(|request| request.method == Method::POST
+            && request.url.path() == "/repos/o/r/issues/7/comments"
+            && String::from_utf8_lossy(&request.body).contains("WIDGET-FINDING")),
+        "summary should include WIDGET-FINDING"
+    );
+
+    let finalized = requests
+        .iter()
+        .find(|request| {
+            request.method == Method::PATCH
+                && request.url.path() == "/repos/o/r/issues/comments/887"
+        })
+        .expect("finalized summary");
+    let body = String::from_utf8_lossy(&finalized.body);
+    assert!(body.contains("WIDGET-FINDING"), "{body}");
+    assert!(body.contains("<!-- auto-review:summary v1 -->"), "{body}");
+    assert!(!body.contains("Pending until"), "{body}");
 
     let last_status = requests
         .iter()
