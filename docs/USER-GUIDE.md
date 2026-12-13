@@ -94,6 +94,8 @@ to restore the previous summary or leave a failure notice. Check the
 linked review for the actual decision if the pending notice remains.
 If the bot cannot confirm its identity or read the full conversation,
 it keeps the details in the review to avoid posting a duplicate summary.
+If the host rejects a new summary comment, the bot submits those details
+with the review and omits the link.
 
 The bot serializes updates for each PR within one process. If multiple
 instances review the same PR concurrently, they can post duplicate

@@ -929,14 +929,27 @@ async fn prior_discussion(
     (discussion, prior, history, summary_id)
 }
 
-/// Keep the decision and pre-merge failures on each immutable review.
-fn linked_verdict(verdict: &str, id: u64, blocker: Option<&PrMetadataValidation>) -> String {
-    let escaped = verdict.replace("<!--", r"<\!--");
-    let mut body = format!("{escaped}\n\n[Review summary](#issuecomment-{id})");
-    if let Some(validation) = blocker {
-        append_pre_merge_checks(&mut body, validation);
+/// Leave space for the link, failed checks and complete findings even
+/// when optional advisories or quoted PR metadata are very long.
+fn review_verdict(
+    verdict: &str,
+    id: Option<u64>,
+    blocker: Option<&PrMetadataValidation>,
+) -> String {
+    let mut body = verdict.replace("<!--", r"<\!--");
+    bounded_review(&mut body, 8 * 1024);
+    if let Some(comment) = id {
+        body.push_str("\n\n[Review summary](#issuecomment-");
+        body.push_str(&comment.to_string());
+        body.push(')');
     }
-    bounded_review(&mut body);
+    if let Some(validation) = blocker {
+        let mut checks = String::new();
+        append_pre_merge_checks(&mut checks, validation);
+        bounded_review(&mut checks, 4 * 1024);
+        body.push_str("\n\n");
+        body.push_str(&checks);
+    }
     body
 }
 
@@ -963,16 +976,9 @@ async fn publish_summary(
 }
 
 /// Distinguish concurrent attempts even when they review the same commit.
-fn pending_notice(
-    target: &SummaryTarget,
-    req: &mut CreateReviewRequest,
-    blocker: Option<&PrMetadataValidation>,
-) -> String {
+fn pending_notice(target: &SummaryTarget) -> String {
     if matches!(target, SummaryTarget::Review) {
         tracing::warn!("summary history unconfirmed, keeping review self-contained");
-        if let Some(validation) = blocker {
-            append_pre_merge_checks(&mut req.body, validation);
-        }
         return String::new();
     }
     format!(
@@ -1026,15 +1032,31 @@ async fn submit_with_summary(
     pending: &str,
     notice: &str,
 ) -> Result<CreatedReview, ReviewError> {
-    let SummaryTarget::Conversation(previous) = target else {
-        pending.clone_into(&mut req.body);
+    let publication = match target {
+        SummaryTarget::Conversation(previous) => {
+            match publish_summary(args, previous.as_ref().map(|old| old.id), pending).await {
+                Ok(id) => Some((id, previous)),
+                Err(error) => {
+                    tracing::warn!(%error, "summary unavailable, submitting self-contained review");
+                    None
+                }
+            }
+        }
+        SummaryTarget::Review => None,
+    };
+    let Some((id, previous)) = publication else {
+        let details = pending
+            .strip_prefix(SUMMARY_MARKER)
+            .and_then(|body| body.strip_prefix("\n\n"))
+            .and_then(|body| body.strip_prefix(notice))
+            .unwrap_or(pending);
+        details.clone_into(&mut req.body);
         return Ok(args
             .host
             .create_review(args.owner, args.repo, args.pr_number, req)
             .await?);
     };
-    let id = publish_summary(args, previous.as_ref().map(|old| old.id), pending).await?;
-    req.body = linked_verdict(&req.body, id, blocker);
+    req.body = review_verdict(&req.body, Some(id), blocker);
     let result = args
         .host
         .create_review(args.owner, args.repo, args.pr_number, req)
@@ -1391,9 +1413,10 @@ pub async fn review_pull_request_with_history(
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
-    let notice = pending_notice(&summary_id, &mut req, blocker);
+    let notice = pending_notice(&summary_id);
+    let verdict = review_verdict(&req.body, None, blocker);
     let (body, mut findings) = summary::render(
-        &output, &req.body, profile, suppressed, mapped, &footer, &notice,
+        &output, &verdict, profile, suppressed, mapped, &footer, &notice,
     );
     let created = submit_with_summary(
         &args, &bot_login, summary_id, &mut req, blocker, &body, &notice,
@@ -1402,10 +1425,9 @@ pub async fn review_pull_request_with_history(
     drop(guard);
     bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
-    let review_id = created.id;
 
     Ok(review_outcome(
-        review_id,
+        created.id,
         labels.deduplicated.len(),
         findings,
         draft.suppressed.total(),
@@ -6542,5 +6564,23 @@ mod tests {
             outcome.estimated_total_cost_usd, expected_override_total,
             "review outcome should use AR_PRICE_TABLE_PATH override pricing instead of defaults"
         );
+    }
+
+    #[test]
+    fn linked_verdict_reserves_checks_and_link() {
+        let failed = PrMetadataValidation {
+            passed: false,
+            offending_text: "x".repeat(40_000),
+            rationale: "Invalid title".to_owned(),
+        };
+        let verdict = format!(
+            "Merge recommendation: Changes requested\n{}",
+            "x".repeat(40_000)
+        );
+        let body = review_verdict(&verdict, Some(887), Some(&failed));
+        assert!(body.len() <= 32 * 1024);
+        assert!(body.contains("Merge recommendation: Changes requested"));
+        assert!(body.contains("#issuecomment-887"));
+        assert!(body.contains("PR metadata quality: failed"));
     }
 }

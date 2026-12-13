@@ -127,6 +127,7 @@ struct RecordingHost {
     inline: Vec<ar_forge::InlineReviewComment>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
     prior: Vec<ar_forge::PrReviewComment>,
@@ -134,6 +135,7 @@ struct RecordingHost {
     rejection: Option<Rejection>,
     scenario: DiffScenario,
     stale: Option<bool>,
+    title: Option<String>,
     unavailable_on_head: Option<&'static str>,
 }
 
@@ -459,6 +461,9 @@ impl ar_review::ReviewHost for RecordingHost {
     ) -> Result<u64, ar_forge::HostError> {
         if let Some(log) = self.interleave.as_ref() {
             log.lock().unwrap().push("posting");
+        }
+        if let Some(message) = self.post_failure {
+            return Err(ar_forge::HostError::new(message));
         }
         self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
@@ -1720,7 +1725,7 @@ async fn try_submit(
     Arc<ScriptedProvider>,
 ) {
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
-    let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
+    let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
     let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
     let llm = ar_llm::Router::new()
@@ -1748,7 +1753,7 @@ async fn try_submit(
             pr_number: 7,
             head_sha: host.unavailable_on_head.unwrap_or("head"),
             base_ref: &base_ref,
-            pr_title: "fix: something",
+            pr_title: host.title.as_deref().unwrap_or("fix: something"),
             pr_body: "body",
             ignored_paths: &ar_review::GlobSet::empty(),
             guidelines: "",
@@ -1760,7 +1765,7 @@ async fn try_submit(
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
             pr_metadata_check: ar_review::config::PrMetadataCheck {
-                enabled: false,
+                enabled: host.title.is_some(),
                 ..Default::default()
             },
         },
@@ -2229,6 +2234,39 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
         .body
         .contains("Prompt for AI agents"));
     parse_repo_config_strict(yaml).expect("valid review key");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise summary failure through public review submission"
+)]
+async fn persistent_summary_preserves_verdict_when_post_is_denied() {
+    const LINE: u32 = 1;
+    for denied in [true, false] {
+        let fixture = RecordingHost {
+            post_failure: denied.then_some("forbidden"),
+            title: Some("x".repeat(40_000)),
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Inline error","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+            serde_json::json!({"message":"Summary advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let review = reviews.first().expect("submitted");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(review.comments.len(), 1);
+        assert!(review.body.len() <= 32 * 1024);
+        assert!(review.body.contains("Merge recommendation:"));
+        assert!(review.body.contains("PR metadata quality: failed"));
+        assert_eq!(review.body.contains("#issuecomment-1"), !denied);
+        assert_eq!(review.body.contains("Summary advice"), denied);
+        assert!(!review.body.contains("Pending until"));
+        assert!(!review.body.contains("auto-review:summary"));
+    }
 }
 
 #[tokio::test]

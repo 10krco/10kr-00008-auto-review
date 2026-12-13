@@ -69,8 +69,8 @@ pub(crate) fn bounded(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(crate) fn bounded_review(body: &mut String) {
-    bounded(body, REVIEW_BODY_MAX_BYTES, 0, 0, 0, empty());
+pub(crate) fn bounded_review(body: &mut String, limit: usize) {
+    bounded(body, limit, 0, 0, 0, empty());
 }
 
 /// Compose the persistent comment, reserving the footer before fitting optional sections.
