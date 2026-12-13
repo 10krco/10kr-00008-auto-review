@@ -57,6 +57,38 @@ auto-review ops status --gateway-url https://reviewer.example.com
 | `history reset-pr` | Clears the last-reviewed SHA for one PR so the next review is fresh. |
 | `history purge` | Deletes history and review runs older than N days, including their findings and feedback. Set `--history-db` or `AR_HISTORY_DB`. Use `--findings-db` or `AR_FINDINGS_DB` to override `findings.db` beside history. Use `:memory:` to skip the findings file. Flags take literal paths and override the corresponding environment settings, which trim surrounding whitespace. |
 
+### Review statistics
+
+```sh
+auto-review stats --repo owner/repo --provider github --since 30d
+auto-review stats --findings-db /srv/auto-review/findings.db --json
+```
+
+By default, `stats` reads all retained reviews from the gateway's SQLite
+findings file. Use `--provider forgejo` or `--provider github`, a case-insensitive
+`--repo owner/repo`, and a positive number of days such as `--since 30d`.
+Filters combine. The time window includes reviews posted at or after the
+cutoff, with their current outcomes, feedback and reactions.
+
+`--json` emits one object with the same values as the text report.
+
+| Field | Meaning |
+|---|---|
+| `reviews`, `findings_posted` | Number of review runs and total posted findings. |
+| `findings_per_review` | Mean and median across all runs, including those with zero findings. |
+| `addressed_rate` | Fraction addressed on merged PRs, excluding pending and unknown outcomes. Includes `overall`, `by_severity` and `by_category`. |
+| `outcomes`, `feedback`, `reactions` | Counts by outcome, feedback verb and reaction polarity across the entire selection. |
+| `cost_usd` | Total, mean and nearest-rank p95 review cost. `per_addressed_finding` divides total cost by addressed findings in the merged group. |
+
+Outcome counts reflect the stored verdicts. After a PR reopens and merges
+at a different commit, the addressed rates and cost per addressed finding
+exclude older automated verdicts until reevaluation. Human feedback remains
+applicable across commits.
+
+Empty groups produce empty maps. Numeric totals, averages and rates with
+no data are zero. See [storage and retention](./OPERATIONS.md#review-statistics).
+DynamoDB reporting is deferred.
+
 ### Learnings
 
 Learnings are scoped to one repository, written as lowercased `owner/repo`.

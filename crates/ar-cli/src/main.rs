@@ -11,6 +11,7 @@ mod bench_martian;
 mod cli;
 /// Implementations of the non-bench subcommands.
 mod commands;
+mod stats;
 
 use anyhow::Result;
 use clap::Parser as _;
@@ -35,7 +36,7 @@ async fn main() -> Result<()> {
     );
     if matches!(
         cli.command,
-        Command::Learnings(_) | Command::Outcomes(_) | Command::Bench(_)
+        Command::Stats(_) | Command::Learnings(_) | Command::Outcomes(_) | Command::Bench(_)
     ) {
         logging.with_writer(stderr).init();
     } else {
@@ -69,6 +70,7 @@ async fn main() -> Result<()> {
         Command::Bench(BenchCommand::Run(args)) => bench::run(*args).await,
         Command::Ops(OpsCommand::Doctor(args)) => commands::doctor(args).await,
         Command::Ops(OpsCommand::Status(args)) => commands::status(args).await,
+        Command::Stats(args) => stats::run(args).await,
         Command::History(HistoryCommand::ResetPr(args)) => commands::reset_pr(args).await,
         Command::History(HistoryCommand::Purge(args)) => commands::purge_history(args).await,
         Command::Learnings(LearningsCommand::Assign(args)) => {

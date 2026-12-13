@@ -175,13 +175,12 @@ impl<T: Database> FindingStore for T {
         let (current_head, current_state) = merged_head
             .as_deref()
             .map_or((head, state), |sha| (sha, "merged"));
-        // Keep one observation per retained finding. Do not change the
+        // Keep one observation per finding, including human verdicts. Do not change the
         // recorded state of an older head until its replacement commits.
         sqlx::query(
             "UPDATE review_findings SET observed_head=?, observed_state=?,
                 pr_state_at_eval=CASE WHEN final_head_sha=? THEN ? ELSE pr_state_at_eval END
              WHERE provider=? AND owner=? AND repo=? AND pr_number=?
-             AND outcome_source IS NOT 'feedback'
              AND (observed_head IS NOT ? OR observed_state IS NOT ?
                   OR (final_head_sha=? AND pr_state_at_eval IS NOT ?))",
         )

@@ -2297,12 +2297,12 @@ fn with_cheap_tier(
     Ok(router)
 }
 
-/// Open the gateway's existing findings database and configure its Cheap tier.
+/// Resolve the gateway's findings file without opening it.
 ///
 /// # Errors
-/// Returns an error for missing or ephemeral storage and invalid model settings.
+/// Returns an error for a non-Unicode override.
 #[inline]
-pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRouter)> {
+pub fn findings_path() -> Result<Option<PathBuf>> {
     let history = read_non_empty_env("AR_HISTORY_DB").map_or_else(
         || default_state_path("history.db"),
         |path| PathBuf::from(path.trim()),
@@ -2315,8 +2315,16 @@ pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRout
                 .context("AR_FINDINGS_DB must contain valid Unicode")
         })
         .transpose()?;
-    let path = ar_index::resolve_findings_path(&history, value)
-        .context("backfill requires a persistent findings database")?;
+    Ok(ar_index::resolve_findings_path(&history, value))
+}
+
+/// Open the gateway's existing findings database and configure its Cheap tier.
+///
+/// # Errors
+/// Returns an error for missing or ephemeral storage and invalid model settings.
+#[inline]
+pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRouter)> {
+    let path = findings_path()?.context("backfill requires a persistent findings database")?;
     anyhow::ensure!(
         path.is_file(),
         "missing findings database at {}",
