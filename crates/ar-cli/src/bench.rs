@@ -19,6 +19,7 @@ use anyhow::{Context as _, Result};
 use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{LlmProvider as _, ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{fence_nonce, process_nonce_salt, ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_review::config::ReviewSettings;
 use ar_review::ignored::withhold_credential_hunks;
 use ar_review::review_core::{benchmark_review, FindingInput, ReviewUsageEntry};
 use ar_review::{ReviewCoreArgs, VerifyMode};
@@ -808,6 +809,7 @@ async fn run_one(
     let started = Instant::now();
     let review = benchmark_review(
         ReviewCoreArgs {
+            review: ReviewSettings::default(),
             llm,
             min_severity: ReviewSeverity::Note,
             verify_mode: mode,

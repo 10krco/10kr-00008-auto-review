@@ -33,8 +33,21 @@ use ar_prompts::{
     fence_untrusted, render_review_prompt, validate_review_output, FindingSide, ReviewPromptInputs,
     ReviewSeverity, FENCE_MARKER_PREFIX,
 };
+use ar_review::config::ReviewSettings;
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
+
+/// Categories returned by the scripted reviewer.
+const CANDIDATES: [&str; 8] = [
+    "tests",
+    "documentation",
+    "refactor",
+    "naming",
+    "style",
+    "performance",
+    "correctness",
+    "security",
+];
 
 const NONCE: &str = "0123456789abcdef";
 
@@ -612,12 +625,10 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
         enabled: false,
         ..Default::default()
     };
-    let base_ref = ar_review::trusted_files::BaseRef {
-        name: "main".to_owned(),
-        sha: "base".to_owned(),
-    };
+    let base_ref = review_base();
 
     let result = ar_review::review_pull_request(ar_review::ReviewArgs {
+        review: ReviewSettings::default(),
         provider: "forgejo",
         finding_feedback_hint: true,
         approval: Ok(ar_review::approval::ApprovalPolicy::default()),
@@ -714,10 +725,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             calls: Mutex::new(0),
         }),
     );
-    let base_ref = ar_review::trusted_files::BaseRef {
-        name: "main".to_owned(),
-        sha: "base".to_owned(),
-    };
+    let base_ref = review_base();
     for (delta, blocks) in [
         (
             "similarity index 100%\nrename from src/old.rs\nrename to src/lib.rs\n",
@@ -735,6 +743,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
         let diff = file_level_diff(delta);
         let host = RecordingHost::default();
         ar_review::review_pull_request(ar_review::ReviewArgs {
+            review: ReviewSettings::default(),
             provider: "forgejo",
             finding_feedback_hint: true,
             approval: Ok(ar_review::approval::ApprovalPolicy::default()),
@@ -1040,16 +1049,14 @@ async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>)
             calls: Mutex::new(0),
         }),
     );
-    let base_ref = ar_review::trusted_files::BaseRef {
-        name: "main".to_owned(),
-        sha: "base".to_owned(),
-    };
+    let base_ref = review_base();
     let config = parse_repo_config_strict(&format!("approval: {settings}")).expect("valid policy");
     let host = RecordingHost {
         stale,
         ..RecordingHost::default()
     };
     ar_review::review_pull_request(ar_review::ReviewArgs {
+        review: ReviewSettings::default(),
         provider: "forgejo",
         finding_feedback_hint: true,
         approval: config.approval().map_err(|_invalid| "invalid config"),
@@ -1274,4 +1281,149 @@ fn judge_evidence_is_opt_in() -> Result<(), Box<dyn Error>> {
         .judge_item(remote)
         .is_none());
     Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public parser integration test"
+)]
+fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
+    use ar_review::config::parse_repo_config_strict;
+    parse_repo_config_strict(
+        "review: {allow_categories: [tests], suppress_categories: [ci_coverage]}",
+    )?;
+    for invalid in [
+        "suppress_categories: [security]",
+        "suppress_categories: [correctness]",
+        "suppress_categories: [styel]",
+        "allow_categories: [unknown]",
+        "allow_category: [tests]",
+        "allow_categories: tests",
+    ] {
+        if parse_repo_config_strict(&format!("review: {{{invalid}}}")).is_ok() {
+            return Err(format!("accepted invalid review policy {invalid}").into());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public review with recording host and scripted verifier"
+)]
+async fn t3_category_policy_preserves_protected_findings() {
+    const LINE: u32 = 1;
+    let configured = "review: {allow_categories: [tests], suppress_categories: [security, correctness, performance, tests]}";
+    for (yaml, hidden) in [
+        ("", "tests, documentation, refactor, naming, style"),
+        (
+            configured,
+            "performance, documentation, refactor, naming, style",
+        ),
+    ] {
+        let config = ar_review::parse_repo_config(yaml).expect("runtime config");
+        let findings: Vec<_> = CANDIDATES.iter().map(|category| serde_json::json!({
+            "category": category, "message": format!("candidate-{category}"), "path": "src/lib.rs",
+            "line_start": LINE, "severity":"error"
+        })).collect();
+        let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
+        let model = Arc::new(ScriptedProvider::new(vec![&response]));
+        let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
+        let llm = ar_llm::Router::new()
+            .with(
+                ar_llm::ModelTier::Reasoning,
+                Arc::<ScriptedProvider>::clone(&model),
+            )
+            .with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&verifier),
+            );
+        let base_ref = review_base();
+        let host = RecordingHost::default();
+        let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
+            review: config.review(),
+            provider: "forgejo",
+            finding_feedback_hint: true,
+            approval: config.approval().map_err(|_invalid| "invalid config"),
+            increment_truncated: false,
+            author_login: "alice",
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "head",
+            base_ref: &base_ref,
+            pr_title: "fix: something",
+            pr_body: "body",
+            ignored_paths: &ar_review::GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: None,
+            diff_override: None,
+            previous_review_sha: None,
+            verify_mode: ar_review::VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: ar_review::config::PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("review should post");
+
+        assert_eq!(outcome.findings_count, 3);
+        assert_eq!(outcome.suppressed_count, 5);
+        assert_eq!(outcome.verifier_dropped, 0);
+        let requests = verifier.requests();
+        let candidates = &requests
+            .first()
+            .expect("verifier request")
+            .messages
+            .first()
+            .expect("prompt")
+            .content;
+        let posted = host.posted_reviews.lock().expect("review log");
+        let review = posted.first().expect("posted review");
+        for category in CANDIDATES {
+            let marker = format!("candidate-{category}");
+            let kept = !hidden.contains(category);
+            assert_eq!(candidates.contains(&marker), kept, "{category}");
+            assert_eq!(
+                review
+                    .comments
+                    .iter()
+                    .any(|comment| comment.body.contains(&marker)),
+                kept,
+                "{category}"
+            );
+        }
+        assert!(review.body.contains("5 findings suppressed by category"));
+        assert!(model
+            .requests()
+            .first()
+            .expect("generation")
+            .messages
+            .first()
+            .expect("user prompt")
+            .content
+            .contains(hidden));
+    }
+}
+
+/// Base branch shared by review fixtures.
+#[expect(
+    clippy::absolute_paths,
+    reason = "fixture uses the public base reference"
+)]
+fn review_base() -> ar_review::trusted_files::BaseRef {
+    ar_review::trusted_files::BaseRef {
+        name: "main".to_owned(),
+        sha: "base".to_owned(),
+    }
 }

@@ -24,6 +24,13 @@ enabled: true
 #     Test: pass
 #     Coverage: complete
 
+# By default reviews skip tests, documentation, refactor, naming and style.
+# Add categories to suppress_categories or restore them with allow_categories.
+# Allow wins on overlap. Security and correctness cannot be suppressed.
+review:
+  suppress_categories: [] # e.g. [performance]
+  allow_categories: []    # e.g. [tests]
+
 # Qualitative PR metadata check. Existing repos may keep the boolean form
 # (`pr_metadata_check: true/false`). Use object form to tune individual
 # expectations while keeping the gate enabled.
