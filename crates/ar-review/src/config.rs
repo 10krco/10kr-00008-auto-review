@@ -185,12 +185,8 @@ pub struct RepoConfig {
     github_automatic_review: serde_yaml::Value,
 
     /// Optional instruction files from the base branch.
-    #[serde(
-        default,
-        deserialize_with = "explicit",
-        skip_serializing_if = "Option::is_none"
-    )]
-    guideline_files: Option<serde_yaml::Value>,
+    #[serde(default = "empty_guideline_mapping")]
+    guideline_files: serde_yaml::Value,
 
     /// Repo-author free-form project conventions ("we never use raw
     /// SQL", "always prefer immutable types", etc.). They reach the
@@ -340,9 +336,7 @@ impl RepoConfig {
     /// Reject invalid mappings, source names and modes.
     #[inline]
     pub fn guideline_files(&self) -> Result<GuidelineFiles, serde_yaml::Error> {
-        let Some(value) = self.guideline_files.as_ref() else {
-            return Ok(GuidelineFiles::default());
-        };
+        let value = &self.guideline_files;
         if !value.is_mapping() {
             return Err(serde_yaml::Error::custom(
                 "guideline_files must be a mapping",
@@ -407,7 +401,7 @@ impl Default for RepoConfig {
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
-            guideline_files: None,
+            guideline_files: empty_guideline_mapping(),
             guidelines: String::new(),
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
@@ -565,6 +559,11 @@ where
 /// Serde default for switches that are on unless configured off.
 fn default_true() -> bool {
     true
+}
+
+/// Only an absent field uses defaults. Explicit YAML null remains invalid.
+fn empty_guideline_mapping() -> serde_yaml::Value {
+    serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
 }
 
 /// Missing overrides inherit the profile. Explicit nulls are invalid.
