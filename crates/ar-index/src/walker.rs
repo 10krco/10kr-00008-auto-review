@@ -91,11 +91,6 @@ pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError>
 /// Repo-relative path and extracted symbols for one walked entry, or
 /// `None` when the entry is skipped: not a regular file, too large,
 /// unreadable, not UTF-8, or failing extraction.
-#[expect(
-    clippy::filetype_is_file,
-    reason = "the walk does not follow links, so symlinks, sockets and other special entries \
-              must be skipped along with directories; only regular files are read"
-)]
 fn extract_entry_symbols(repo_dir: &Path, entry: &DirEntry) -> Option<(String, Vec<Symbol>)> {
     const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
