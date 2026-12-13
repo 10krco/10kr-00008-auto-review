@@ -296,13 +296,6 @@ impl Client {
             .iter()
             .any(|comment| extra_lines(comment).is_some())
             && self.capabilities().await.multi_line_comments;
-        // A known pre-v16 server renders suggestions as ordinary code.
-        // A failed probe could instead be a v18 server with an Apply button.
-        let legacy = self
-            .server_version
-            .get()
-            .and_then(|version| capabilities_for_version(version))
-            .is_some_and(|features| !features.multi_line_comments);
         let review = ForgejoReview {
             body: &req.body,
             commit_id: &req.commit_id,
@@ -310,7 +303,7 @@ impl Client {
             comments: req
                 .comments
                 .iter()
-                .map(|comment| forgejo_comment(comment, ranges, legacy))
+                .map(|comment| forgejo_comment(comment, ranges))
                 .collect(),
         };
         json_post(&self.http, url, &review).await
@@ -1566,14 +1559,10 @@ struct ReviewPageLinks {
 }
 
 /// Never offer a multi-line replacement on a single-line anchor.
-fn forgejo_comment(
-    comment: &ar_forge::ReviewComment,
-    ranges: bool,
-    legacy: bool,
-) -> ForgejoComment<'_> {
+fn forgejo_comment(comment: &ar_forge::ReviewComment, ranges: bool) -> ForgejoComment<'_> {
     let extra_lines_count = if ranges { extra_lines(comment) } else { None };
     let multiline = matches!((comment.new_position, comment.new_line_end), (Some(start), Some(end)) if end > start);
-    let body = if multiline && extra_lines_count.is_none() && !legacy {
+    let body = if multiline && extra_lines_count.is_none() {
         // Model prose is fence-escaped. Match the suffix of any generated
         // fence length and preserve the code and trailing review metadata.
         Cow::Owned(comment.body.replacen("```suggestion\n", "```text\n", 1))

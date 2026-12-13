@@ -1719,7 +1719,7 @@ fn t9_committable_suggestion_stays_inside_one_fence() {
         posting.max_inline_comments = 1;
         let request = output_to_review_request(&output, &posting);
         let body = &request.comments.first().unwrap().body;
-        assert!(body.contains("\n\n``````suggestion\nfirst\n`````\nsecond\n``````\n"));
+        assert!(body.contains("\n\n<!-- auto-review:replacement v1 -->\n\n``````suggestion\nfirst\n`````\nsecond\n``````\n"));
         assert_eq!(body.matches("```suggestion").count(), 1);
         assert!(request.body.contains("No change"));
     }

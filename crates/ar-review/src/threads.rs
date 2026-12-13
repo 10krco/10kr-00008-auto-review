@@ -1,6 +1,6 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
-use crate::mapping::{strip_marker, UNCERTAINTY_FOOTER};
+use crate::mapping::{strip_marker, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
 use crate::pipeline::ReviewArgs;
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
@@ -54,14 +54,10 @@ impl ThreadStatus {
                     let (finding, _) = split_comparison(posted);
                     // A different or omitted fix still describes the same concern.
                     let prose = finding.strip_suffix(UNCERTAINTY_FOOTER).unwrap_or(finding);
-                    prose == comment.body
-                        || prose
-                            .strip_prefix(&comment.body)
-                            .and_then(|tail| tail.strip_prefix("\n\n```"))
-                            .is_some_and(|tail| {
-                                let fence = tail.trim_start_matches('`');
-                                fence.starts_with("suggestion\n") || fence.starts_with("text\n")
-                            })
+                    prose
+                        .split_once(REPLACEMENT_MARKER)
+                        .map_or(prose, |(prefix, _)| prefix)
+                        == comment.body
                 })
         })
     }

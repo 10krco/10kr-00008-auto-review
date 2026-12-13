@@ -229,7 +229,7 @@ async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
     let suggestion = "check\n\n````suggestion\nfix ```\n````";
     let literal = "check\n\n````text\nfix ```\n````";
     for (version, end, ranged, body) in [
-        ("15.0.1", 52, false, suggestion),
+        ("15.0.1", 52, false, literal),
         ("16.0.0", 52, true, suggestion),
         ("18.0.0", 52, true, suggestion),
         ("unknown", 52, false, literal),

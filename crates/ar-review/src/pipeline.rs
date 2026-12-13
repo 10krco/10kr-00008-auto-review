@@ -2094,16 +2094,13 @@ mod tests {
     async fn post_follow_up(
         anchor: Option<ar_forge::ReviewThreadAnchor>,
         addressed: bool,
+        suffix: &str,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
         let concern =
             "\u{1f534} **Error:** (blocking) **Handle failure** \u{2014} Handle the returned error.";
         let reply = "The first call now propagates the error to its caller.";
-        let body = if addressed {
-            concern.to_owned()
-        } else {
-            format!("{concern}\n\n````suggestion\nhandle()?;\n````\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.")
-        };
+        let body = format!("{concern}{suffix}");
         let mut thread = ar_forge::OwnedReviewThread::new(
             "thread".to_owned(),
             "src/lib.rs".to_owned(),
@@ -2186,7 +2183,7 @@ mod tests {
             )),
             None,
         ] {
-            let posted = post_follow_up(anchor, true).await;
+            let posted = post_follow_up(anchor, true, "").await;
             assert_eq!(posted.event, ReviewEvent::RequestChanges);
             assert_eq!(posted.comments.len(), 1);
             assert_eq!(
@@ -2202,9 +2199,18 @@ mod tests {
     #[tokio::test]
     async fn uncertainty_footer_does_not_duplicate_same_thread() {
         let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
-        let posted = post_follow_up(Some(anchor), false).await;
+        let suffix = "\n\n<!-- auto-review:replacement v1 -->\n\n````suggestion\nhandle()?;\n````\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
+        let posted = post_follow_up(Some(anchor), false, suffix).await;
         assert_eq!(posted.event, ReviewEvent::RequestChanges);
         assert_eq!(posted.comments.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn prior_text_example_does_not_hide_distinct_concern() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let suffix = "\n\n```text\nother();\n```\nOnly for a different operation.";
+        let posted = post_follow_up(Some(anchor), false, suffix).await;
+        assert_eq!(posted.comments.len(), 1);
     }
 
     #[test]

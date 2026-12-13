@@ -27,6 +27,13 @@ const REVIEW_BODY_MAX_BYTES: usize = 32 * 1024;
 /// Leave room in the rendered body for the verdict and findings.
 const WITHHELD_PATH_NOTICE_MAX_BYTES: usize = 4_096;
 
+/// Separate generated code from ordinary examples in the escaped prose.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const REPLACEMENT_MARKER: &str = "\n\n<!-- auto-review:replacement v1 -->\n\n";
+
 /// Presentation suffix, not part of the concern's identity.
 #[expect(
     clippy::pub_with_shorthand,
@@ -421,7 +428,7 @@ fn inline_comments<'finding>(
             .as_deref()
             .filter(|_| ranges.suggestion_is_postable(finding))
         {
-            comment.body.push_str("\n\n");
+            comment.body.push_str(REPLACEMENT_MARKER);
             append_suggestion(&mut comment.body, code);
         }
         if uncertain.contains(finding) {
