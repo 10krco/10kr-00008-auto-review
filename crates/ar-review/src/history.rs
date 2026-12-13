@@ -292,7 +292,15 @@ pub(super) async fn load(
         for row in outcomes(args, source).await {
             rows.entry(row.finding.finding_id)
                 .or_insert_with(HashMap::new)
-                .insert(row.review_id, (row.comment_id, row.outcome));
+                .insert(
+                    row.review_id,
+                    (
+                        row.comment_id,
+                        row.outcome,
+                        u64::from(row.finding.line_start),
+                        row.finding.line_end.map(u64::from),
+                    ),
+                );
         }
     }
     // Host comment IDs increase in posting order, independent of pagination.
@@ -327,7 +335,7 @@ pub(super) async fn load(
         }
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
-        let outcome = rows
+        let stored = rows
             .get(marker.id)
             .and_then(|runs| match comment.review_id {
                 Some(id) => runs.get(&id),
@@ -335,8 +343,13 @@ pub(super) async fn load(
                     Some(id) => id == comment.id,
                     None => runs.len() == 1 && unique.get(marker.id) == Some(&true),
                 }),
-            })
-            .map(|row| row.1.as_str());
+            });
+        let outcome = stored.map(|row| row.1.as_str());
+        let (line, end) = if comment.line.is_some() {
+            (comment.line, comment.line_end)
+        } else {
+            stored.map_or((marker.line, None), |row| (Some(row.2), row.3))
+        };
         // A host resolution closes the conversation, not the finding.
         // Without a stored outcome only an addressed edit retires a marker.
         let state = match outcome {
@@ -347,10 +360,10 @@ pub(super) async fn load(
         };
         let report = Report {
             id: comment.id,
-            line: comment.line,
+            line,
             state,
         };
-        let position = (marker.anchor, marker.text, comment.line, comment.line_end);
+        let position = (marker.anchor, marker.text, line, end);
         by_id.insert(comment.id, position);
         let siblings = positions.entry(position).or_insert_with(Vec::new);
         record_occurrence(
@@ -402,10 +415,13 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
 /// Infer a legacy repost only for the same fingerprints and location.
 /// Distinct siblings can share an anchor even without host review IDs.
 fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
+    // Without any position evidence, count an unlinked legacy report
+    // only once across reviews. Distinct siblings within one review
+    // are known to represent separate occurrences.
     if next.marker.predecessor.is_none() {
         if let Some(index) = siblings.iter().rposition(|prior| {
             let same_review = next.review.is_some() && next.review == prior.review;
-            !same_review && (next.report.line.is_some() || prior.marker.id == next.marker.id)
+            !same_review
         }) {
             siblings.remove(index);
         }

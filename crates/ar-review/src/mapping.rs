@@ -165,6 +165,8 @@ pub(super) struct Marker<'body> {
     pub content: &'body str,
     /// Run-specific identity.
     pub id: &'body str,
+    /// Original position when neither host nor store has a range.
+    pub line: Option<u64>,
     /// Earlier host comment superseded by this repost.
     pub predecessor: Option<u64>,
     /// Normalized headline fingerprint.
@@ -237,12 +239,17 @@ fn stamp(
         .filter(|entry| entry.fp_anchor == anchor && entry.fp_text == text)
         .count();
     let id = occurrence_id(canonical, occurrence);
+    let (line_start, line_end) = posted_range(posting.diff, finding);
+    comment
+        .body
+        .push_str("\n\n<!-- auto-review:position v1 line=");
+    comment.body.push_str(&line_start.to_string());
+    comment.body.push_str(" -->");
     if posting.hint {
         comment.body.push_str(&feedback_hint(&id));
     }
     let marker = format!("\n\n<!-- auto-review:finding v1 id={id} a={anchor} t={text} -->");
     comment.body.push_str(&marker);
-    let (line_start, line_end) = posted_range(posting.diff, finding);
     PostedFinding {
         category: finding.category,
         comment_id: None,
@@ -289,7 +296,14 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
             .all(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         let prose = content.strip_suffix(&feedback_hint(id)).unwrap_or(content);
-        let link = prose
+        let position = prose
+            .rsplit_once("\n\n<!-- auto-review:position v1 line=")
+            .and_then(|(body_text, value)| {
+                let line = value.strip_suffix(" -->")?.parse::<u64>().ok()?;
+                Some((body_text, line))
+            });
+        let original = position.map_or(prose, |entry| entry.0);
+        let link = original
             .rsplit_once("\n\n<!-- auto-review:replaces v1 comment=")
             .and_then(|(text_body, value)| {
                 let previous = value.strip_suffix(" -->")?.parse::<u64>().ok()?;
@@ -297,7 +311,8 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
             });
         return Some(Marker {
             anchor,
-            content: link.map_or(prose, |entry| entry.0),
+            content: link.map_or(original, |entry| entry.0),
+            line: position.map(|entry| entry.1),
             predecessor: link.map(|entry| entry.1),
             id,
             text,

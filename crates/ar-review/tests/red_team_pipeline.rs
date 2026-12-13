@@ -1173,7 +1173,8 @@ fn t9_only_mapper_can_write_a_finding_marker() {
     let body = &request.comments.first().expect("inline blocker").body;
     assert!(!body.contains(forged), "model forged a comment marker");
     assert!(body.contains("id=fake\u{2026}"));
-    assert_eq!(body.matches("<!--").count(), 1);
+    assert_eq!(body.matches("<!--").count(), 2);
+    assert!(body.contains("<!-- auto-review:position v1 line=1 -->"));
     let marker = body
         .lines()
         .find(|line| line.starts_with("<!-- auto-review:finding"))
@@ -2803,5 +2804,64 @@ async fn repeated_findings_resolve_contested_anchors_in_both_orders() {
         )
         .await;
         assert_eq!(outcome.deduplicated_count, 2);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy unpositioned reports across heads"
+)]
+async fn repeated_findings_disambiguate_legacy_heads_with_stored_ranges() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (_, initial, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let reference = initial.posted.first().expect("finding");
+    for (stored, count) in [(None, 1), (Some(1), 1), (Some(2), 2)] {
+        let mut host = RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        let store = InMemoryFindingStore::new().await.expect("store");
+        for review_id in [1, 2] {
+            let id = format!("{review_id:032x}");
+            let body = format!(
+                "Legacy report\n\n<!-- auto-review:finding v1 id={id} a={} t={} -->",
+                reference.fp_anchor, reference.fp_text
+            );
+            let mut comment = with_inline("bot", body, Some(review_id)).inline.remove(0);
+            comment.id = review_id;
+            comment.line = None;
+            host.inline.push(comment);
+            let finding = Finding {
+                finding_id: id,
+                line_start: if review_id == 1 {
+                    1
+                } else {
+                    stored.unwrap_or(1)
+                },
+                fp_anchor: reference.fp_anchor.clone(),
+                fp_text: reference.fp_text.clone(),
+                ..judge_finding("src/lib.rs")
+            };
+            let run = ReviewRun {
+                review_id,
+                head_sha: format!("head-{review_id}"),
+                ..prior_run()
+            };
+            store
+                .record_findings(&run, &[finding])
+                .await
+                .expect("record");
+        }
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(1), candidate(2)],
+            host,
+            stored.is_some().then_some(&store),
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, count);
     }
 }
