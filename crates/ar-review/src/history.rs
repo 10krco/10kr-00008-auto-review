@@ -1,6 +1,6 @@
 //! Match new candidates against the bot's earlier inline findings.
 
-use crate::mapping::{finding_fingerprints, parse_marker};
+use crate::mapping::{finding_fingerprints, parse_marker, Marker};
 use crate::pipeline::ReviewArgs;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
@@ -19,6 +19,16 @@ enum State {
     Dismissed,
     /// Still outstanding.
     Open,
+}
+
+/// A prior occurrence while reconciling successive review submissions.
+struct Occurrence<'body> {
+    /// Fingerprints and original comment.
+    marker: Marker<'body>,
+    /// Position and outcome.
+    report: Report,
+    /// Siblings in one review cannot supersede each other.
+    review: Option<u64>,
 }
 
 /// One prior occurrence with its optional current host position.
@@ -88,21 +98,30 @@ impl History {
                 (pair, line, matched)
             })
             .collect();
-        // Prefer a known position before letting moved code consume a report.
+        // A reworded finding at the known position takes precedence over
+        // a new copy of the original code and title on another line.
+        for candidate in &mut candidates {
+            let pair = &candidate.0;
+            if candidate.2.is_none() {
+                candidate.2 = claim(self.anchors.get(&pair.0), Some(candidate.1), &mut used);
+            }
+        }
         for candidate in &mut candidates {
             if candidate.2.is_none() {
                 candidate.2 = claim(self.pairs.get(&candidate.0), None, &mut used);
             }
         }
-        for (index, by_anchor) in [(&self.anchors, true), (&self.texts, false)] {
-            for same_line in [true, false] {
-                for candidate in &mut candidates {
-                    let pair = &candidate.0;
-                    let key = if by_anchor { &pair.0 } else { &pair.1 };
-                    if candidate.2.is_none() {
-                        candidate.2 =
-                            claim(index.get(key), same_line.then_some(candidate.1), &mut used);
-                    }
+        for (index, by_anchor, same_line) in [
+            (&self.anchors, true, false),
+            (&self.texts, false, true),
+            (&self.texts, false, false),
+        ] {
+            for candidate in &mut candidates {
+                let pair = &candidate.0;
+                let key = if by_anchor { &pair.0 } else { &pair.1 };
+                if candidate.2.is_none() {
+                    candidate.2 =
+                        claim(index.get(key), same_line.then_some(candidate.1), &mut used);
                 }
             }
         }
@@ -203,17 +222,8 @@ pub(super) async fn load(
             .or_insert(true);
         reports.push((comment, marker));
     }
-    let mut newest = HashMap::new();
-    for (comment, marker) in reports {
-        // A new review supersedes earlier wordings at the same position.
-        // Keep separate positions and siblings posted together in one review.
-        let position = (marker.anchor, comment.line, comment.line_end);
-        let latest = newest
-            .entry(position)
-            .or_insert((comment.review_id, comment.id));
-        if latest.1 != comment.id && (latest.0.is_none() || latest.0 != comment.review_id) {
-            continue;
-        }
+    let mut positions = HashMap::new();
+    for (comment, marker) in reports.into_iter().rev() {
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
         let outcome = rows
@@ -234,34 +244,73 @@ pub(super) async fn load(
             None if marker.content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
             _ => State::Open,
         };
-        let pair = (marker.anchor.to_owned(), marker.text.to_owned());
         let report = Report {
             id: comment.id,
             line: comment.line,
             state,
         };
-        history.pairs.entry(pair).or_default().push(report);
-        if matches!(state, State::Open) {
-            if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
-                if let Some((title, _)) = headline.split_once("** \u{2014}") {
-                    history
-                        .titles
-                        .push_str("already reported \u{2014} do not repeat: ");
-                    history.titles.push_str(title);
-                    history.titles.push('\n');
-                }
-            }
-        }
-        history
-            .anchors
-            .entry(marker.anchor.to_owned())
-            .or_default()
-            .push(report);
-        history
-            .texts
-            .entry(marker.text.to_owned())
-            .or_default()
-            .push(report);
+        let position = (marker.anchor, comment.line, comment.line_end);
+        let siblings = positions.entry(position).or_insert_with(Vec::new);
+        record_occurrence(
+            siblings,
+            Occurrence {
+                marker,
+                report,
+                review: comment.review_id,
+            },
+        );
+    }
+    let mut current: Vec<_> = positions.into_values().flatten().collect();
+    current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
+    for occurrence in current {
+        index_report(&mut history, occurrence);
     }
     history
+}
+
+/// Populate both fingerprint indexes and the prompt from current reports.
+fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
+    let marker = occurrence.marker;
+    let report = occurrence.report;
+    let pair = (marker.anchor.to_owned(), marker.text.to_owned());
+    history.pairs.entry(pair).or_default().push(report);
+    if matches!(report.state, State::Open) {
+        if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
+            if let Some((title, _)) = headline.split_once("** \u{2014}") {
+                history
+                    .titles
+                    .push_str("already reported \u{2014} do not repeat: ");
+                history.titles.push_str(title);
+                history.titles.push('\n');
+            }
+        }
+    }
+    history
+        .anchors
+        .entry(marker.anchor.to_owned())
+        .or_default()
+        .push(report);
+    history
+        .texts
+        .entry(marker.text.to_owned())
+        .or_default()
+        .push(report);
+}
+
+/// Replace only the occurrence reposted by a later review. Prefer an
+/// unchanged title, then a previously retired finding at this location.
+fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
+    let previous = siblings
+        .iter()
+        .enumerate()
+        .filter(|entry| next.review.is_none() || entry.1.review != next.review)
+        .filter(|entry| {
+            entry.1.marker.text == next.marker.text || !matches!(entry.1.report.state, State::Open)
+        })
+        .max_by_key(|entry| (entry.1.marker.text == next.marker.text, entry.1.report.id))
+        .map(|entry| entry.0);
+    if let Some(index) = previous {
+        siblings.swap_remove(index);
+    }
+    siblings.push(next);
 }

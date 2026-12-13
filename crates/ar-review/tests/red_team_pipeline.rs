@@ -2505,3 +2505,71 @@ async fn repeated_findings_do_not_revive_an_old_title() {
     assert_eq!(outcome.deduplicated_count, 1);
     assert_eq!(outcome.findings_count, 0);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "same-position siblings with one recurrence"
+)]
+async fn repeated_findings_preserve_unaffected_siblings() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":title});
+    let findings = vec![candidate("Alpha"), candidate("Beta")];
+    let (initial, _, _, _) = submit_candidates("", findings.clone()).await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut host = with_inline("bot", comments.remove(0).body, Some(1));
+    let original = comments.remove(0).body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let mut sibling = with_inline("bot", fixed, Some(1)).inline.remove(0);
+    sibling.id = 2;
+    let mut reopened = with_inline("bot", original, Some(2)).inline.remove(0);
+    reopened.id = 3;
+    host.inline.extend([sibling, reopened]);
+    let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "reserve a reworded report before identical moved code"
+)]
+async fn repeated_findings_prioritize_the_original_position() {
+    let candidate = |line: u32, title: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":title});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1, "Original")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut host = with_inline("bot", original, Some(1));
+    host.duplicate_lines = true;
+    let (result, _, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "Original"), candidate(1, "Reworded")],
+        host,
+        None,
+    )
+    .await;
+    let comments = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(
+        comments.first().expect("new occurrence").new_position,
+        Some(2)
+    );
+}
