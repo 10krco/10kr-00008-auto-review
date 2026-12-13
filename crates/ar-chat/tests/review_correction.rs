@@ -702,11 +702,20 @@ mod policy {
         })
     }
 
-    #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
     async fn chat_policy_response(
         commenter: &'static str,
         config: &'static str,
         inventory: &[serde_json::Value],
+    ) -> (String, serde_json::Value) {
+        policy_with_first_read(commenter, config, inventory, None).await
+    }
+
+    #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+    async fn policy_with_first_read(
+        commenter: &'static str,
+        config: &'static str,
+        inventory: &[serde_json::Value],
+        initial: Option<&[serde_json::Value]>,
     ) -> (String, serde_json::Value) {
         let server = MockServer::start().await;
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
@@ -724,6 +733,18 @@ mod policy {
         mount_base_config(&server, config).await;
         mount_thread_inventory_identity(&server).await;
         let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
+        if let Some(first) = initial {
+            Mock::given(method("GET"))
+                .and(path(reviews))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", first.len().to_string())
+                        .set_body_json(first),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
             .and(path(reviews))
             .respond_with(
@@ -814,6 +835,26 @@ mod policy {
         assert!(
             reply["body"]
                 .as_str()
+                .is_some_and(|body| body.contains(reason)),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_policy_observes_a_newer_recommendation_during_the_thread_scan() {
+        let reason = "Needs human review \u{2014} sensitive files";
+        let (endpoint, reply) = policy_with_first_read(
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, "Ready"), policy_review(2, reason)],
+            Some(&[policy_review(1, "Ready")]),
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{reply}");
+        assert!(
+            reply
+                .get("body")
+                .and_then(serde_json::Value::as_str)
                 .is_some_and(|body| body.contains(reason)),
             "{reply}"
         );

@@ -473,7 +473,8 @@ In practice:
 On Forgejo and GitHub, the bot posts reviews (Approve, Request changes or
 Comment), inline comments and commit statuses. It can reply in discussions,
 resolve its own addressed threads and edit the PR title and body to add or
-remove override markers. Chat approvals have a separate allowlist.
+remove override markers. Chat overrides require a login listed in
+`override_approvers`.
 
 Before commenting on a non-blocking review, the bot tries to dismiss its
 own latest outstanding change request. If the host refuses dismissal, `shadow` and

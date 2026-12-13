@@ -606,6 +606,13 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
+        // Scanning threads may take many host requests. Read the latest
+        // recommendation afterwards so a newer decision takes precedence.
+        let thread_inventory = self
+            .host
+            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok();
         if policy_request {
             let recommendation = self
                 .host
@@ -625,12 +632,7 @@ impl ChatHandler<'_> {
             }
         }
 
-        let Some(threads) = self
-            .host
-            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
-            .await
-            .ok()
-        else {
+        let Some(threads) = thread_inventory else {
             self.post(
                 ctx,
                 "I can't approve until I can verify the state of my blocking threads.",
