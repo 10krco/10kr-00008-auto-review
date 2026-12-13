@@ -684,3 +684,174 @@ async fn authorized_override_without_a_reason_asks_for_why_and_does_not_approve(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|body| body.contains("Please reply explaining why")));
 }
+
+#[cfg(test)]
+mod policy {
+    use super::{
+        ctx_with, method, mount_base_config, mount_open_pr, mount_thread_inventory_identity,
+        parse_chat_command, path, Arc, ChatHandler, ConstantEmbedder, ForgejoClient,
+        InMemoryLearningsStore, Mock, MockServer, ModelTier, ResponseTemplate, Router,
+        ScriptedCheapProvider,
+    };
+
+    fn policy_review(id: u64, recommendation: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "user": {"login": "Auto-Review"}, "state": "COMMENT",
+            "commit_id": "deadbeef", "comments_count": u64::MIN,
+            "body": format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: {recommendation}")
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+    async fn chat_policy_response(
+        commenter: &'static str,
+        config: &'static str,
+        inventory: &[serde_json::Value],
+    ) -> (String, serde_json::Value) {
+        let server = MockServer::start().await;
+        let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
+        let llm = Router::new()
+            .with(ModelTier::Embedding, Arc::new(ConstantEmbedder))
+            .with(
+                ModelTier::Cheap,
+                Arc::new(ScriptedCheapProvider {
+                    intent: "approval_request",
+                    has_explanation: false,
+                    explanation: "",
+                }),
+            );
+        mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+        mount_base_config(&server, config).await;
+        mount_thread_inventory_identity(&server).await;
+        let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
+        Mock::given(method("GET"))
+            .and(path(reviews))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", inventory.len().to_string())
+                    .set_body_json(inventory),
+            )
+            .mount(&server)
+            .await;
+        for review in inventory {
+            Mock::given(method("GET"))
+                .and(path(format!("{reviews}/{}/comments", review["id"])))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":u64::MAX})),
+            )
+            .mount(&server)
+            .await;
+        ChatHandler {
+            findings: None,
+            host: &forgejo,
+            llm: &llm,
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        }
+        .handle(
+            ctx_with(commenter),
+            parse_chat_command("@auto-review please approve", "auto-review"),
+        )
+        .await
+        .expect("handle approval");
+        let received = server.received_requests().await.expect("requests");
+        let mut writes = received.iter().filter(|req| req.method.as_str() == "POST");
+        let response = writes.next().expect("chat must respond");
+        assert!(writes.next().is_none(), "expected exactly one response");
+        (
+            response.url.path().to_owned(),
+            response.body_json().expect("response"),
+        )
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed JSON fixtures and required response fields"
+    )]
+    async fn chat_policy_on_approves_latest_ready_on_current_head() {
+        let mut human = policy_review(8, "Needs human review \u{2014} sensitive files");
+        human["user"]["login"] = "someone".into();
+        let mut stale = policy_review(9, "Changes requested \u{2014} blocking findings");
+        stale["commit_id"] = "other".into();
+        let mut earlier = policy_review(4, "Changes requested \u{2014} blocking findings");
+        earlier["state"] = "REQUEST_CHANGES".into();
+        let (endpoint, review) = chat_policy_response(
+            "carol",
+            "approval: {mode: on}",
+            &[stale, policy_review(7, "Ready"), human, earlier],
+        )
+        .await;
+        assert!(endpoint.ends_with("/reviews"), "{review}");
+        assert_eq!(review["event"], "APPROVED");
+        assert_eq!(review["commit_id"], "deadbeef");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed JSON fixtures and required response fields"
+    )]
+    async fn chat_policy_on_reports_latest_reasons_even_after_an_approval() {
+        let mut approved = policy_review(2, "Ready");
+        approved["state"] = "APPROVED".into();
+        let reason = "Needs human review \u{2014} critical path `CODEOWNERS`";
+        let (endpoint, reply) = chat_policy_response(
+            "carol",
+            "approval: {mode: on}",
+            &[
+                policy_review(3, &format!("{reason}\n\nMerge recommendation: Ready")),
+                approved,
+            ],
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{reply}");
+        assert!(
+            reply["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(reason)),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_policy_restricts_ready_to_non_authors_in_on_mode() {
+        for (login, mode) in [
+            ("PR-AUTHOR", "approval: {mode: on}"),
+            ("carol", "approval: {mode: shadow}"),
+            ("carol", "approval: {mode: off}"),
+        ] {
+            let (endpoint, response) =
+                chat_policy_response(login, mode, &[policy_review(1, "Ready")]).await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed JSON fixtures and required response fields"
+    )]
+    async fn chat_policy_never_infers_ready() {
+        let mut human = policy_review(4, "Ready");
+        human["user"]["login"] = "human".into();
+        let mut stale = policy_review(3, "Ready");
+        stale["commit_id"] = "previous".into();
+        let mut dismissed = policy_review(2, "Ready");
+        dismissed["dismissed"] = true.into();
+        for reviews in [
+            vec![human, stale],
+            vec![dismissed],
+            vec![policy_review(1, "Ready"), policy_review(2, "Ready-ish")],
+        ] {
+            let (endpoint, response) =
+                chat_policy_response("carol", "approval: {mode: on}", &reviews).await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+        }
+    }
+}

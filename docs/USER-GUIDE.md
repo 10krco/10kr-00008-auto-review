@@ -242,13 +242,17 @@ The bot's findings are advisory. If you think a finding is wrong:
     add it without editing the file. Semantic retrieval of remembered guidance
     in future reviews requires an embedding tier.
 
-### Overriding the bot to force an approval
+### Requesting an approval in chat
 
-To request an approval in a comment or a reply to the bot, your Forgejo or
-GitHub login must be listed under `override_approvers` in `.auto_review.yaml` on
-the PR's base branch. This applies to PR authors and to PRs with no outstanding
-findings. If the list is empty or absent, ask a maintainer to add your login
-on the base branch to enable the request.
+With `approval.mode: on` on the PR's base branch, anyone except the PR author
+can ask the bot to approve in a comment or reply. The bot checks its latest
+review of the current head commit. If the recommendation is Ready, it can
+approve. Otherwise it replies with the recorded reasons or asks for a new
+review if it cannot verify the recommendation.
+
+To override the recommendation, approve through chat in `shadow` or `off`
+mode, or request approval of your own PR, your Forgejo or GitHub login must
+be listed under `override_approvers` in the base branch's `.auto_review.yaml`.
 
 The bot must confirm that all of its blocking threads are resolved before it
 can approve. Reply with evidence or push a fix to address those findings. To
@@ -331,9 +335,9 @@ pr_metadata_check:
     - "Security-sensitive changes must describe the threat model impact."
     - "Schema migrations must mention rollback risk."
 
-# Forgejo or GitHub logins allowed to request approval through chat.
+# Forgejo or GitHub logins allowed to request overrides through chat.
 # Set this on the PR's base branch. An empty or omitted list disables
-# chat approvals. Matching is case-insensitive.
+# overrides. Matching is case-insensitive.
 override_approvers:
   - "your-maintainer-login"
 

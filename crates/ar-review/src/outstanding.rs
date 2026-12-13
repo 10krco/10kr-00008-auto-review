@@ -45,6 +45,16 @@ pub(super) enum DismissFailure {
     Unconfirmed(HostError),
 }
 
+/// Recommendation recorded by the latest bot review on one revision.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordedRecommendation {
+    /// A negative recommendation, including the recorded reasons.
+    Declined(String),
+    /// Exact positive recommendation from a submitted review.
+    Ready,
+}
+
 /// Lookup and dismissal errors are separate from review submission.
 pub type DismissError = HostError;
 
@@ -157,6 +167,69 @@ pub(super) fn latest_bot_review(
         review.state = "DISMISSED".into();
     }
     latest
+}
+
+/// Select by revision and recency, unlike the outstanding change request
+/// lookup where a comment cannot withdraw an earlier decision. Never fall
+/// back to an older Ready when the latest review lacks a recommendation.
+#[inline]
+#[must_use = "only a recorded Ready permits policy approval"]
+pub fn latest_bot_recommendation(
+    reviews: &[PullReviewSummary],
+    bot_login: &str,
+    head: &str,
+) -> Option<RecordedRecommendation> {
+    if bot_login.trim().is_empty() || head.trim().is_empty() {
+        return None;
+    }
+    let review = reviews
+        .iter()
+        .filter(|review| {
+            review.user.login.eq_ignore_ascii_case(bot_login)
+                && review.commit_id.as_deref() == Some(head)
+        })
+        .max_by_key(|review| review.id)?;
+    if review.dismissed {
+        return None;
+    }
+    let line = recommendation_line(&review.body)?;
+    match line {
+        "Ready"
+            if review.state.eq_ignore_ascii_case("APPROVED")
+                || review.state.eq_ignore_ascii_case("COMMENT") =>
+        {
+            Some(RecordedRecommendation::Ready)
+        }
+        value
+            if value.starts_with("Changes requested \u{2014} ")
+                || value.starts_with("Needs human review \u{2014} ") =>
+        {
+            Some(RecordedRecommendation::Declined(value.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Only the generated preamble is authoritative. Later paragraphs can
+/// contain quoted text, model output or an override explanation.
+fn recommendation_line(body: &str) -> Option<&str> {
+    let mut paragraphs = body.split("\n\n");
+    let mut paragraph = paragraphs.next()?;
+    if paragraph.starts_with("**This approval only clears the earlier change request") {
+        paragraph = paragraphs.next()?;
+    }
+    if paragraph.contains("** \u{2014} Blocking findings: ") && paragraph.starts_with("**") {
+        paragraph = paragraphs.next()?;
+        if paragraph == "Would have approved (shadow mode)"
+            || paragraph.starts_with("Would not approve: ")
+        {
+            paragraph = paragraphs.next()?;
+        }
+    }
+    paragraph
+        .lines()
+        .next()?
+        .strip_prefix("Merge recommendation: ")
 }
 
 /// Read the latest bot review and its outstanding errors. If comment lookup

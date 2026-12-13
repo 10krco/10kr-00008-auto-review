@@ -257,6 +257,7 @@ impl ar_review::ReviewHost for RecordingHost {
             return Ok(vec![ar_forge::PullReviewSummary {
                 body: String::new(),
                 comments_count: Some(0),
+                commit_id: None,
                 dismissed: false,
                 id: 22,
                 state: "REQUEST_CHANGES".to_owned(),

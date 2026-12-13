@@ -35,11 +35,14 @@ use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
 use ar_prompts::markdown::{append_suggestion, escape_fences, pick_fence};
+use ar_review::approval::Mode;
 use ar_review::config::RepoConfig;
 use ar_review::ignored::{
     extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
 };
-use ar_review::outstanding::{latest_bot_review_state, BotReviewState};
+use ar_review::outstanding::{
+    latest_bot_recommendation, latest_bot_review_state, BotReviewState, RecordedRecommendation,
+};
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
 #[cfg(test)]
@@ -253,7 +256,7 @@ pub struct ChatContext<'thread> {
     /// reviews when reconstructing outstanding findings.
     pub bot_login: &'thread str,
     /// Login of the user whose comment triggered this command. Used to
-    /// authorize chat approvals against the repo's `override_approvers`
+    /// authorize overrides against the repo's `override_approvers`
     /// allow-list and to attribute the override on the PR.
     pub commenter_login: &'thread str,
     /// Number of the PR (issue) the comment was posted on.
@@ -556,10 +559,10 @@ impl ChatHandler<'_> {
         self.post(ctx, &reply).await
     }
 
-    /// Honor a request to approve from the base branch's `override_approvers`.
+    /// Apply the base branch's approval policy or an authorized override.
     /// An override of a blocking review also requires a substantive reason,
     /// which is recorded on the PR so it carries into the merge commit.
-    async fn handle_override_approval(
+    async fn handle_incoming_approval(
         &self,
         ctx: ChatContext<'_>,
         correction: &str,
@@ -580,19 +583,46 @@ impl ChatHandler<'_> {
         }
 
         let config = self.load_repo_config_for_chat(&ctx, &pr).await;
-        if !config.is_override_approver(ctx.commenter_login) {
+        let can_override = config.is_override_approver(ctx.commenter_login);
+        let policy_request = !can_override
+            && config
+                .approval()
+                .is_ok_and(|policy| policy.mode == Mode::On)
+            && !pr.author_login.trim().is_empty()
+            && !ctx.commenter_login.trim().is_empty()
+            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login);
+        if !can_override && !policy_request {
             self.remember_correction(&ctx, correction).await?;
             self.post(
                 ctx,
                 &format!(
                     "I can't approve on request, @{}. Only users listed under \
-                     `override_approvers` in the PR base branch's `.auto_review.yaml` can request an approval. \
+                     `override_approvers` in the PR base branch's `.auto_review.yaml` can override the approval policy. \
                      Ask a maintainer to add your login there. I've noted your feedback for future reviews.",
                     ctx.commenter_login
                 ),
             )
             .await?;
             return Ok(());
+        }
+
+        if policy_request {
+            let recommendation = self
+                .host
+                .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
+                .await
+                .ok()
+                .and_then(|reviews| {
+                    latest_bot_recommendation(&reviews, ctx.bot_login, &pr.head.sha)
+                });
+            let reply = match recommendation {
+                Some(RecordedRecommendation::Ready) => None,
+                Some(RecordedRecommendation::Declined(reason)) => Some(format!("I can't approve. Merge recommendation: {reason}")),
+                _ => Some("I can't verify a Ready recommendation for the current head. Please request a new review.".to_owned()),
+            };
+            if let Some(reason) = reply {
+                return self.post(ctx, &reason).await;
+            }
         }
 
         let Some(threads) = self
@@ -614,6 +644,20 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
+        if policy_request {
+            return self.approve(&ctx, &pr.head.sha, "Merge recommendation: Ready\n\nApproved on request under the base branch policy.").await;
+        }
+
+        self.handle_override(ctx, correction, &pr).await
+    }
+
+    /// Apply an authorized override after verifying the blocking threads.
+    async fn handle_override(
+        &self,
+        ctx: ChatContext<'_>,
+        correction: &str,
+        pr: &PullRequestSummary,
+    ) -> Result<(), ChatError> {
         // Nothing to override — just approve (and remember the note).
         let Some(block) = self.outstanding_block(&ctx).await else {
             self.remember_correction(&ctx, correction).await?;
@@ -807,7 +851,7 @@ impl ChatHandler<'_> {
             }
             ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
                 if approval {
-                    self.handle_override_approval(ctx, &text).await?;
+                    self.handle_incoming_approval(ctx, &text).await?;
                 } else {
                     self.handle_freeform(ctx, &text).await?;
                 }
