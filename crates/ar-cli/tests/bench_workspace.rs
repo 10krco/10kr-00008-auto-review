@@ -25,6 +25,7 @@ async fn bench_selects_workspace_tools() -> Result<(), Box<dyn Error + Send + Sy
     let root = tempdir()?;
     fs::create_dir_all(root.path().join("snapshot"))?;
     fs::write(root.path().join("snapshot/config.json"), "{}")?;
+    fs::write(root.path().join("martian-adjudications.json"), "{}")?;
     fs::write(
         root.path().join("fixture.json"),
         json!({
@@ -597,23 +598,30 @@ async fn martian_requires_judge_before_generation() -> Result<(), Box<dyn Error 
     Ok(())
 }
 
+/// A fixture carrying both location and semantic labels.
+fn labelled_fixture() -> Value {
+    json!({
+        "name":"semantic","pr_title":"Change","diff":"diff --git a/caller.py b/caller.py\n--- a/caller.py\n+++ b/caller.py\n@@ -0,0 +1,3 @@\n+one\n+two\n+three\n","changed_files":["caller.py"],
+        "expected":[{"path":"caller.py","line":1}],
+        "expected_issues":[{"category":"perf","comment":"slow","severity":"high"},
+        {"category":"bug","comment":"broken","severity":"high"}]
+    })
+}
+
 /// Run one labelled fixture with a separate judge and check credential isolation.
 #[expect(
     clippy::default_numeric_fallback,
     clippy::indexing_slicing,
     reason = "Inspect the public JSON contract and mocked requests after fallible setup."
 )]
-async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync>> {
+async fn judge_report(
+    shared: bool,
+    overlay: Option<Value>,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let root = tempdir()?;
     fs::write(
         root.path().join("fixture.json"),
-        json!({
-            "name":"semantic","pr_title":"Change","diff":"+one","changed_files":["caller.py"],
-            "expected":[{"path":"caller.py","line":1}],
-            "expected_issues":[{"category":"perf","comment":"slow","severity":"high"},
-            {"category":"bug","comment":"broken","severity":"high"}]
-        })
-        .to_string(),
+        labelled_fixture().to_string(),
     )?;
     let review = MockServer::start().await;
     let judge = MockServer::start().await;
@@ -623,6 +631,11 @@ async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync
     if shared {
         generated["findings"].as_array_mut().ok_or("missing findings")?.push(
             json!({"path":"caller.py","line_start":2,"severity":"warning","message":"unrelated"}));
+    }
+    if let Some(decisions) = overlay.as_ref() {
+        fs::write(root.path().join("overlay.json"), decisions.to_string())?;
+        generated["findings"].as_array_mut().ok_or("missing findings")?.push(
+            json!({"path":"caller.py","line_start":3,"severity":"warning","message":"unrelated noise"}));
     }
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -645,19 +658,33 @@ async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices":[{"message":{"content":verdict.to_string()}}]
         })))
-        .expect(if shared { 2 } else { 1 })
+        .expect(if overlay.is_some() && !matched {
+            4
+        } else if shared {
+            2
+        } else {
+            1
+        })
         .mount(&judge)
         .await;
     }
     let url = review.uri();
     let endpoint = judge.uri();
+    let dir = root.path().to_owned();
     let output = spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_auto-review"))
-            .current_dir(root.path())
+        let mut command = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+        command.current_dir(dir).args(["bench", "run"]);
+        if overlay.is_some() {
+            command.args([
+                "--adjudications",
+                "overlay.json",
+                "--dump-unmatched",
+                "dump.json",
+            ]);
+        }
+        command
             .args([
-                "bench",
-                "run",
-                "fixture.json",
+                ".",
                 "--json",
                 "--llm-base-url",
                 &url,
@@ -677,11 +704,56 @@ async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let mut report: Value = serde_json::from_slice(&output.stdout)?;
     for request in judge.received_requests().await.unwrap_or_default() {
         assert!(!request.headers.contains_key("authorization"));
     }
+    let dump = root.path().join("dump.json");
+    if dump.exists() {
+        report["dump"] = serde_json::from_slice(&fs::read(dump)?)?;
+    }
     Ok(report)
+}
+
+/// The overlay excludes only valid unmatched posts, leaving golden recall intact.
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "Assert the CLI JSON contract after fallible setup."
+)]
+async fn martian_adjudications() -> Result<(), Box<dyn Error + Send + Sync>> {
+    use ar_review::fingerprint::{fp_anchor, fp_text};
+    let valid = fp_text("caller.py", "unrelated");
+    let invalid = fp_text("caller.py", "unrelated noise");
+    let report = judge_report(
+        true,
+        Some(json!({
+            (valid.clone()):"valid_unlisted", (invalid.clone()):"invalid",
+            (fp_text("caller.py", "expensive loop")):"valid_unlisted"
+        })),
+    )
+    .await?;
+    assert_eq!(
+        report["dump"],
+        json!([
+            {"fixture":"semantic","path":"caller.py","line":2,"message":"unrelated","severity":"warning",
+            "fp_anchor":fp_anchor("caller.py","correctness","two"),"fp_text":valid},
+            {"fixture":"semantic","path":"caller.py","line":3,"message":"unrelated noise","severity":"warning",
+            "fp_anchor":fp_anchor("caller.py","correctness","three"),"fp_text":invalid}
+        ])
+    );
+    assert_eq!(report["fixtures"], 1);
+    for profile in ["all", "core", "strict"] {
+        let score = &report["issue_score"][profile];
+        assert_eq!(score["adjudicated_valid"], 1);
+        assert_eq!(score["false_positive"], 1);
+        assert_eq!(score["precision"], 0.5);
+        assert_eq!(score["precision_without_adjudications"], 1.0 / 3.0);
+        assert_eq!(score["recall"], 1.0);
+    }
+    Ok(())
 }
 
 /// The judge sees every posted finding and receives no review token on a separate endpoint.
@@ -693,7 +765,7 @@ async fn judge_report(shared: bool) -> Result<Value, Box<dyn Error + Send + Sync
     reason = "Inspect the public JSON contract and mocked requests after fallible setup."
 )]
 async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let report = judge_report(false).await?;
+    let report = judge_report(false, None).await?;
     let score = &report["issue_score"];
     assert_eq!(score["judge_model"], "judge");
     assert_eq!(score["findings_per_pr"], 1.0);
@@ -701,7 +773,7 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert_eq!(score["strict"]["matched"], 0);
     assert_eq!(
         score["core"],
-        json!({"matched":1,"missed":1,"false_positive":0,"precision":1.0,"recall":0.5,"f1":2.0/3.0,"f2":5.0/9.0})
+        json!({"adjudicated_valid":0,"precision_without_adjudications":1.0,"matched":1,"missed":1,"false_positive":0,"precision":1.0,"recall":0.5,"f1":2.0/3.0,"f2":5.0/9.0})
     );
     assert_eq!(score["all"], score["core"]);
     assert_eq!(report["label_score"]["matched_total"], 1);
@@ -717,7 +789,7 @@ async fn martian_profiles() -> Result<(), Box<dyn Error + Send + Sync>> {
     reason = "Inspect the public JSON contract and mocked requests after fallible setup."
 )]
 async fn martian_shared_winner() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let report = judge_report(true).await?;
+    let report = judge_report(true, None).await?;
     let score = &report["issue_score"];
     assert_eq!(score["core"]["matched"], 2);
     assert_eq!(score["core"]["false_positive"], 1);
@@ -776,6 +848,14 @@ async fn martian_gate() -> Result<(), Box<dyn Error + Send + Sync>> {
             .env_remove("LLM_API_KEY")
             .env("LLM_CHEAP_MODEL", "cheap");
         if let Some(score) = prior {
+            // Prior reports may predate the adjudication fields.
+            for profile in ["strict", "core", "all"] {
+                let fields = baseline["issue_score"][profile]
+                    .as_object_mut()
+                    .ok_or("missing profile")?;
+                fields.remove("precision_without_adjudications");
+                fields.remove("adjudicated_valid");
+            }
             baseline["issue_score"]["core"]["f1"] = json!(score);
             fs::write(root.path().join("prior.json"), baseline.to_string())?;
             command.args(["--baseline", "prior.json"]);
