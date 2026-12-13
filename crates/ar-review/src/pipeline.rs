@@ -83,6 +83,8 @@ pub struct ReviewOutcome {
     pub review_id: u64,
     /// Candidates discarded by category, excluded from posted and verifier counts.
     pub suppressed_count: usize,
+    /// Generated findings shortened before filtering, counted once per finding.
+    pub truncated_count: usize,
     /// Findings the verifier corrected away. Reasoning model
     /// emitted N findings; verifier kept (N - `verifier_dropped`).
     /// Surfaces as a counter so operators can chart their
@@ -1085,13 +1087,7 @@ pub async fn review_pull_request_with_workspace(
     increment: Option<&str>,
     workspace: Option<&PreparedWorkspace>,
 ) -> Result<ReviewOutcome, ReviewError> {
-    tracing::debug!(
-        repo = format!("{}/{}", args.owner, args.repo),
-        pr = args.pr_number,
-        base = %args.base_ref.name,
-        base_sha = %args.base_ref.sha,
-        "reviewing pull request against base branch"
-    );
+    log_review_target(&args);
     let (llm, usage) = router_with_usage_log(args.llm);
 
     let raw_diff = full_review_diff(&args).await?;
@@ -1185,9 +1181,21 @@ pub async fn review_pull_request_with_workspace(
         created.id,
         findings,
         draft.suppressed.total(),
+        draft.truncated_count,
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
+}
+
+/// Record the base revision before requesting the diff.
+fn log_review_target(args: &ReviewArgs<'_>) {
+    tracing::debug!(
+        repo = format!("{}/{}", args.owner, args.repo),
+        pr = args.pr_number,
+        base = %args.base_ref.name,
+        base_sha = %args.base_ref.sha,
+        "reviewing pull request against base branch"
+    );
 }
 
 /// Readback is best effort. A host may fold all inline comments into the review body.
@@ -1240,10 +1248,12 @@ fn review_outcome(
     review_id: u64,
     findings: PublishedFindings,
     suppressed_count: usize,
+    truncated_count: usize,
     verifier_dropped: usize,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     ReviewOutcome {
+        truncated_count,
         suppressed_count,
         category_counts: findings.category_counts,
         posted: findings.posted,
@@ -2198,6 +2208,7 @@ mod tests {
 
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
+            original_message: None,
             path: path.into(),
             line_start: 1,
             side: FindingSide::New,

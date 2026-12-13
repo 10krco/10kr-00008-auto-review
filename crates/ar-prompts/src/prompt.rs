@@ -76,6 +76,8 @@ Rules:
   change; `note` = optional improvement.
 
 Finding title and category:
+- Write at most 3 sentences per `message` (600 characters maximum). Do not restate the code or diff.
+- Limit the `title` to 100 characters.
 - Give every finding a short `title` (8 words or fewer) and exactly one \
   `category` from this list:
   - `correctness`: wrong behaviour, logic errors, broken invariants.

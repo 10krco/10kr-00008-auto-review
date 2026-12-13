@@ -51,6 +51,7 @@
           },
           "title": {
             "type": "string",
+            "maxLength": 100,
             "description": "Short headline for the finding, 8 words or fewer."
           },
           "category": {
@@ -60,6 +61,7 @@
           },
           "message": {
             "type": "string",
+            "maxLength": 600,
             "minLength": 1,
             "description": "Concrete, actionable comment for the PR author."
           }

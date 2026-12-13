@@ -9,7 +9,7 @@
 use crate::agentic_verify::verify_agentic_with_evidence;
 use crate::config::ReviewSettings;
 use crate::error::ReviewError;
-use crate::heal::{generate_with_self_heal, HealConfig};
+use crate::heal::{generate_counted, HealConfig};
 use crate::noise::{append_instructions, apply_category_filter, Suppressed};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
 use crate::verify::verify_with_evidence;
@@ -96,6 +96,8 @@ pub struct ReviewDraft {
     pub pre_verify_count: usize,
     /// Candidate counts for the posted review summary.
     pub suppressed: Suppressed,
+    /// Generated findings shortened before filtering and verification.
+    pub truncated_count: usize,
     /// Kept blockers the verifier could not corroborate.
     pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
@@ -176,21 +178,24 @@ async fn run_stages(
     let mut suppressed = Suppressed::default();
     // A recording fixes the verifier inputs, including older category choices.
     let replay = matches!(input, FindingInput::Replay(_));
-    let mut output = if let FindingInput::Replay(findings) = input {
-        ReviewOutput {
-            summary: String::new(),
-            walkthrough: String::new(),
-            mermaid: String::new(),
-            findings,
-        }
+    let (mut output, truncated_count) = if let FindingInput::Replay(findings) = input {
+        (
+            ReviewOutput {
+                summary: String::new(),
+                walkthrough: String::new(),
+                mermaid: String::new(),
+                findings,
+            },
+            0,
+        )
     } else {
-        let mut generated = generate_review(&args, &llm, increment).await?;
+        let (mut generated, count) = generate_review(&args, &llm, increment).await?;
         apply_category_filter(&mut generated, &args.review, &mut suppressed);
         apply_severity_floor(&mut generated, args.min_severity);
         if let FindingInput::Record(recorded) = input {
             recorded.clone_from(&generated.findings);
         }
-        generated
+        (generated, count)
     };
     let pre_verify_count = output.findings.len();
     let verification = match (args.verify_mode, args.workspace_path) {
@@ -221,6 +226,7 @@ async fn run_stages(
 
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     Ok(ReviewDraft {
+        truncated_count,
         suppressed,
         output,
         uncertain: verification.uncertain,
@@ -237,7 +243,7 @@ async fn generate_review(
     args: &ReviewCoreArgs<'_>,
     llm: &LlmRouter,
     increment: Option<&str>,
-) -> Result<ReviewOutput, ReviewError> {
+) -> Result<(ReviewOutput, usize), ReviewError> {
     let mut prompt = render_review_prompt_with_increment(
         &ReviewPromptInputs {
             repo_full_name: args.repo_full_name,
@@ -256,7 +262,7 @@ async fn generate_review(
     );
 
     append_instructions(&mut prompt, &args.review);
-    generate_with_self_heal(llm, system_prompt(), &prompt, HealConfig::default()).await
+    generate_counted(llm, system_prompt(), &prompt, HealConfig::default()).await
 }
 
 #[cfg(test)]

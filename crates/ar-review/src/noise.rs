@@ -121,6 +121,7 @@ mod tests {
     fn ranking_is_stable_and_severity_takes_priority() {
         use ar_prompts::FindingSide;
         let candidate = |line_start, severity, category| ReviewFinding {
+            original_message: None,
             path: "src/lib.rs".into(),
             line_start,
             line_end: None,

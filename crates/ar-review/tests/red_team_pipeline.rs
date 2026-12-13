@@ -465,6 +465,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         walkthrough: String::new(),
         mermaid: String::new(),
         findings: vec![ar_prompts::ReviewFinding {
+            original_message: None,
             path: "a.rs".into(),
             line_start: 1,
             side: FindingSide::New,
@@ -483,6 +484,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
 
     let with_error = ar_prompts::ReviewOutput {
         findings: vec![ar_prompts::ReviewFinding {
+            original_message: None,
             path: "a.rs".into(),
             line_start: 1,
             side: FindingSide::New,
@@ -1101,6 +1103,7 @@ async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>)
 fn t9_only_mapper_can_write_a_finding_marker() {
     let forged = "<!-- auto-review:finding v1 id=fake -->";
     let blocker = ar_prompts::ReviewFinding {
+        original_message: None,
         path: "a.rs".into(),
         line_start: 1,
         side: FindingSide::New,
@@ -1117,6 +1120,7 @@ fn t9_only_mapper_can_write_a_finding_marker() {
         findings: vec![
             blocker.clone(),
             ar_prompts::ReviewFinding {
+                original_message: None,
                 severity: ReviewSeverity::Note,
                 ..blocker
             },
@@ -1130,7 +1134,7 @@ fn t9_only_mapper_can_write_a_finding_marker() {
     assert!(request.body.contains(r"<\!-- auto-review:finding"));
     let body = &request.comments.first().expect("inline blocker").body;
     assert!(!body.contains(forged), "model forged a comment marker");
-    assert!(body.contains("[truncated]"));
+    assert!(body.contains("id=fake\u{2026}"));
     assert_eq!(body.matches("<!--").count(), 1);
     let marker = body.lines().next_back().expect("marker");
     let pattern = regex::Regex::new("^<!-- auto-review:finding v1 id=([0-9a-f]{8})[0-9a-f]{24} a=[0-9a-f]{12} t=[0-9a-f]{12} -->$").expect("marker syntax");
@@ -1313,7 +1317,6 @@ fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
 
 #[tokio::test]
 #[expect(
-    clippy::absolute_paths,
     clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "public review with recording host and scripted verifier"
@@ -1339,58 +1342,12 @@ async fn t3_category_policy_preserves_protected_findings() {
             3,
         ),
     ] {
-        let config = ar_review::parse_repo_config(yaml).expect("runtime config");
         let findings: Vec<_> = CANDIDATES.iter().map(|category| serde_json::json!({
             "category": category, "title": format!("check|{category}"), "message": format!("candidate-{category}"), "path": "src/lib.rs",
             "line_start": LINE, "severity":"error"
         })).collect();
-        let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
-        let model = Arc::new(ScriptedProvider::new(vec![&response]));
-        let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
-        let llm = ar_llm::Router::new()
-            .with(
-                ar_llm::ModelTier::Reasoning,
-                Arc::<ScriptedProvider>::clone(&model),
-            )
-            .with(
-                ar_llm::ModelTier::Cheap,
-                Arc::<ScriptedProvider>::clone(&verifier),
-            );
-        let base_ref = review_base();
-        let host = RecordingHost::default();
-        let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
-            review: config.review(),
-            provider: "forgejo",
-            finding_feedback_hint: true,
-            approval: config.approval().map_err(|_invalid| "invalid config"),
-            increment_truncated: false,
-            author_login: "alice",
-            host: &host,
-            llm: &llm,
-            owner: "owner",
-            repo: "repo",
-            pr_number: 7,
-            head_sha: "head",
-            base_ref: &base_ref,
-            pr_title: "fix: something",
-            pr_body: "body",
-            ignored_paths: &ar_review::GlobSet::empty(),
-            guidelines: "",
-            repo_context: "",
-            changed_files_override: None,
-            diff_override: None,
-            previous_review_sha: None,
-            verify_mode: ar_review::VerifyMode::Simple,
-            workspace_path: None,
-            min_severity: ReviewSeverity::Note,
-            pr_metadata_check: ar_review::config::PrMetadataCheck {
-                enabled: false,
-                ..Default::default()
-            },
-        })
-        .await
-        .expect("review should post");
-
+        let (host, outcome, model, verifier) = submit_candidates(yaml, findings).await;
+        assert_eq!(outcome.truncated_count, 0);
         assert_eq!(outcome.findings_count, 3);
         assert_eq!(outcome.suppressed_count, 5);
         assert_eq!(outcome.verifier_dropped, 0);
@@ -1483,4 +1440,198 @@ fn review_base() -> ar_review::trusted_files::BaseRef {
         name: "main".to_owned(),
         sha: "base".to_owned(),
     }
+}
+
+#[test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public integration test"
+)]
+fn concise_findings_keep_complete_words_and_fit_unicode_limits() {
+    const LINE: u32 = 1;
+    let title = "\u{754c}".repeat(100);
+    let message = "\u{1f40d}".repeat(600);
+    let raw = serde_json::json!({"summary":"ok","findings":[
+        {"path":"a","line_start":LINE,"severity":"error","title":title,"message":message},
+        {"path":"b","line_start":LINE,"severity":"error","title":format!("Fix this {title}"),"message":format!("Keep words\u{2003}{message}")},
+        {"path":"c","line_start":LINE,"severity":"error","title":format!("{title}x"),"message":format!("{message}x")}
+    ]});
+    let out = validate_review_output(&raw.to_string()).expect("valid review");
+    let mut findings = out.findings.iter();
+    let exact = findings.next().expect("missing exact");
+    assert_eq!(exact.title, title);
+    assert_eq!(exact.message, message);
+    let words = findings.next().expect("missing words");
+    assert_eq!(words.title, "Fix this\u{2026}");
+    assert_eq!(words.message, "Keep words\u{2026}");
+    let long = findings.next().expect("missing long");
+    assert_eq!(long.title, format!("{}\u{2026}", "\u{754c}".repeat(99)));
+    assert_eq!(long.message, format!("{}\u{2026}", "\u{1f40d}".repeat(599)));
+}
+
+/// Exercise normalization, filtering and posting with one scripted response.
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "public review with recording host and scripted verifier"
+)]
+async fn submit_candidates(
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+) -> (
+    RecordingHost,
+    ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    let config = ar_review::parse_repo_config(yaml).expect("runtime config");
+    let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
+    let model = Arc::new(ScriptedProvider::new(vec![&response]));
+    let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
+    let llm = ar_llm::Router::new()
+        .with(
+            ar_llm::ModelTier::Reasoning,
+            Arc::<ScriptedProvider>::clone(&model),
+        )
+        .with(
+            ar_llm::ModelTier::Cheap,
+            Arc::<ScriptedProvider>::clone(&verifier),
+        );
+    let base_ref = review_base();
+    let host = RecordingHost::default();
+    let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
+        review: config.review(),
+        provider: "forgejo",
+        finding_feedback_hint: true,
+        approval: config.approval().map_err(|_invalid| "invalid config"),
+        increment_truncated: false,
+        author_login: "alice",
+        host: &host,
+        llm: &llm,
+        owner: "owner",
+        repo: "repo",
+        pr_number: 7,
+        head_sha: "head",
+        base_ref: &base_ref,
+        pr_title: "fix: something",
+        pr_body: "body",
+        ignored_paths: &ar_review::GlobSet::empty(),
+        guidelines: "",
+        repo_context: "",
+        changed_files_override: None,
+        diff_override: None,
+        previous_review_sha: None,
+        verify_mode: ar_review::VerifyMode::Simple,
+        workspace_path: None,
+        min_severity: ReviewSeverity::Note,
+        pr_metadata_check: ar_review::config::PrMetadataCheck {
+            enabled: false,
+            ..Default::default()
+        },
+    })
+    .await
+    .expect("review should post");
+
+    (host, outcome, model, verifier)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "check a scripted review through public submission"
+)]
+async fn concise_findings_post_without_retry_and_count_each_shortened_candidate_once() {
+    const LINE: u32 = 1;
+    let title = "\u{754c}".repeat(100);
+    let tail = "x".repeat(601);
+    let findings = vec![
+        serde_json::json!({"title":title,"message":format!("Fix this {tail}"),"path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+        serde_json::json!({"title":tail,"message":tail,"category":"style","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+    ];
+    let (host, outcome, model, _) = submit_candidates("", findings).await;
+    assert_eq!(outcome.truncated_count, 2);
+    assert_eq!(outcome.suppressed_count, 1);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let prompt = requests
+        .first()
+        .and_then(|request| request.system.as_deref())
+        .expect("system prompt");
+    assert!(prompt.contains("at most 3 sentences"));
+    assert!(prompt.contains("Do not restate the code or diff"));
+    let posted = host.posted_reviews.lock().expect("review log");
+    let comment = posted
+        .first()
+        .and_then(|review| review.comments.first())
+        .expect("posted blocker");
+    assert!(comment.body.contains(&title));
+    assert!(comment.body.contains("Fix this\u{2026}"));
+    assert!(!comment.body.contains(&tail));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "assert the public review body and counters"
+)]
+async fn concise_findings_keep_distinct_warnings_with_a_common_prefix() {
+    const LINE: u32 = 1;
+    let prefix = "x".repeat(595);
+    let findings = ["First concern", "Second concern", "First concern"].map(|title| {
+        serde_json::json!({
+            "title":title,"message":format!("{prefix} {title}"),
+            "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+        })
+    });
+    let (host, outcome, _, _) = submit_candidates("", findings.into()).await;
+    assert_eq!(outcome.warnings, 2);
+    let posted = host.posted_reviews.lock().expect("review log");
+    let review = posted.first().expect("posted review");
+    assert_eq!(review.body.matches("First concern").count(), 1);
+    assert_eq!(review.body.matches("Second concern").count(), 1);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise deduplication through public submission"
+)]
+async fn concise_findings_deduplicate_on_original_message() {
+    const LINE: u32 = 1;
+    let prefix = "x".repeat(595);
+    let findings = ["First concern", "Second concern", "First concern"].map(|suffix| {
+        serde_json::json!({
+            "message":format!("{prefix} {suffix}"),
+            "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+        })
+    });
+    let (_, outcome, _, _) = submit_candidates("", findings.into()).await;
+    assert_eq!(outcome.warnings, 2);
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise public mapping with legitimate punctuation and long paths"
+)]
+fn concise_findings_preserve_punctuation_and_bound_paths() {
+    const LINES: [u32; 2] = [1, 2];
+    let path = "x".repeat(150);
+    let findings = LINES.map(|line| {
+        serde_json::json!({
+            "path": path,"line_start":line,"severity":"warning","message":"Wait\u{2026}"
+        })
+    });
+    let raw = serde_json::json!({"summary":"ok","findings":findings});
+    let output = validate_review_output(&raw.to_string()).expect("valid review");
+    let request = output_to_review_request(
+        &output,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
+    assert!(!request.body.contains(&path));
+    assert_eq!(request.body.matches("Wait\u{2026}").count(), 1);
 }

@@ -2,7 +2,7 @@
 
 use crate::error::ReviewError;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Role, Router};
-use ar_prompts::{review_schema, validate_review_output, ReviewOutput};
+use ar_prompts::{review_schema, validate::with_truncation_count, ReviewOutput};
 
 /// Bounds for the self-heal loop.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +44,22 @@ pub async fn generate_with_self_heal(
     user_prompt: &str,
     config: HealConfig,
 ) -> Result<ReviewOutput, ReviewError> {
+    generate_counted(router, system, user_prompt, config)
+        .await
+        .map(|(output, _)| output)
+}
+
+/// Keep normalization telemetry alongside the first structurally valid response.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes pub(in crate) to pub(crate)"
+)]
+pub(crate) async fn generate_counted(
+    router: &Router,
+    system: &str,
+    user_prompt: &str,
+    config: HealConfig,
+) -> Result<(ReviewOutput, usize), ReviewError> {
     let mut messages: Vec<Message> = vec![Message::user(user_prompt)];
 
     // Clamp at-least-one so a misconfigured `max_attempts: 0` still
@@ -69,7 +85,7 @@ pub async fn generate_with_self_heal(
         };
         let resp = router.complete(ModelTier::Reasoning, req).await?;
 
-        match validate_review_output(&resp.content) {
+        match with_truncation_count(&resp.content) {
             Ok(out) => {
                 tracing::debug!(attempts = attempt, "review JSON validated");
                 return Ok(out);
