@@ -3510,6 +3510,62 @@ async fn repeated_findings_reconcile_outage_after_code_or_title_change() {
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
+    reason = "replay two anonymous forced reviews of the same head"
+)]
+async fn repeated_findings_reconcile_same_id_outage_reposts() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    for latest in ["Original prose", "Reworded"] {
+        let mut host = RecordingHost {
+            unavailable_on_head: Some("head"),
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        };
+        let mut ids = Vec::new();
+        for (id, prose) in [(1, "Original prose"), (2, latest)] {
+            let (mut result, outcome, _, _) =
+                submit_with_history("", vec![candidate(1, prose)], host, None).await;
+            ids.push(outcome.posted.first().expect("outage").id.clone());
+            let body = result
+                .posted_reviews
+                .get_mut()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body;
+            let mut entry = with_inline("bot", body, None).inline.remove(0);
+            entry.id = id;
+            result.inline.push(entry);
+            host = result;
+        }
+        assert_eq!(ids.first(), ids.last());
+        host.unavailable_on_head = None;
+        let (result, outcome, _, _) = submit_with_history(
+            "",
+            vec![candidate(2, "New"), candidate(1, latest)],
+            host,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1, "{latest}");
+        assert_eq!(
+            result
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .new_position,
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
     reason = "rewording on a forced same-head rerun"
 )]
 async fn repeated_findings_reconcile_reworded_outage() {

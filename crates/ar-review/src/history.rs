@@ -542,7 +542,10 @@ where
             .review
             .zip(next.review)
             .map(|(left, right)| left != right);
-        let different_run = distinct.unwrap_or(!prior.marker.history_unavailable);
+        // Stamping reserves IDs across siblings in a submission. Reuse
+        // therefore proves separate submissions even without review IDs.
+        let reused = prior.marker.id == next.marker.id;
+        let different_run = distinct.unwrap_or(reused || !prior.marker.history_unavailable);
         let anchor = prior.marker.anchor == next.marker.anchor;
         let title = prior.marker.text == next.marker.text;
         let line = prior.report.line == next.report.line;
@@ -554,19 +557,11 @@ where
         let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
         // A reworded forced review can reuse the original occurrence
         // ID. Prefer exact prose in case the ordinal was reassigned.
-        let reworded =
-            distinct == Some(true) && range && anchor && title && prior.marker.id == next.marker.id;
+        let reworded = range && anchor && title && reused;
         if !(same_message || reworded) {
             continue;
         }
-        let rank = Some((
-            range,
-            line,
-            anchor && title,
-            anchor,
-            same_message,
-            prior.marker.id == next.marker.id,
-        ));
+        let rank = Some((range, line, anchor && title, anchor, same_message, reused));
         match rank.cmp(&best) {
             Ordering::Greater => {
                 best = rank;
