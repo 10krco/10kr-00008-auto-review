@@ -204,6 +204,15 @@ impl OwnedReviewThread {
     }
 }
 
+/// A comment reaction. Deleted accounts have an empty login.
+#[derive(Debug, Deserialize)]
+#[non_exhaustive]
+pub struct Reaction {
+    pub content: String,
+    #[serde(rename = "user", deserialize_with = "author_login")]
+    pub user_login: String,
+}
+
 #[async_trait]
 pub trait ReviewHost: Send + Sync {
     /// Login of the account this host acts as, used to find the bot's own
@@ -366,6 +375,17 @@ pub trait ReviewHost: Send + Sync {
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<ChangedFile>, HostError>;
+
+    /// Read reactions on an inline review comment.
+    #[inline]
+    async fn list_comment_reactions(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _comment_id: u64,
+    ) -> Result<Vec<Reaction>, HostError> {
+        Err(HostError::new("comment reactions unsupported"))
+    }
 
     /// List inline review comments by all authors, including replies.
     /// Callers can match the author against [`Self::bot_login`].

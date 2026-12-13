@@ -417,6 +417,18 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        self.client
+            .list_comment_reactions(owner, repo, comment_id, &self.installation_token)
+            .await
+    }
+
+    #[inline]
     async fn list_inline_review_comments(
         &self,
         owner: &str,
@@ -1658,6 +1670,21 @@ impl Client {
         Ok(all)
     }
 
+    /// Read reactions using the installation token.
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        token: &str,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        self.review_pages(
+            &format!("repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions"),
+            token,
+        )
+        .await
+    }
+
     /// Read inline anchors from the PR-wide endpoint, including replies.
     async fn list_inline_review_comments(
         &self,
@@ -1679,31 +1706,15 @@ impl Client {
             user: Option<ar_forge::PrReviewCommentUser>,
         }
 
-        let mut all = Vec::new();
-        for page in 1..=MAX_LIST_PAGES {
-            let url = self
-                .url(&format!(
-                    "repos/{owner}/{repo}/pulls/{number}/comments?page={page}&per_page=100"
-                ))
-                .map_err(|error| host_error(&error))?;
-            let response = self
-                .installation_get(url, token)
-                .await
-                .map_err(|error| host_error(&error))?;
-            // GitHub links to previous pages even when the last page is full.
-            // Keep the short-page fallback for responses without Link headers.
-            let links = response.headers().get_all(LINK);
-            let has_links = links.iter().next().is_some();
-            let has_next = links.iter().any(|value| {
-                value
-                    .to_str()
-                    .is_ok_and(|link| link.contains(r#"rel="next""#))
-            });
-            let rows: Vec<Comment> = Self::decode_installation_get(response)
-                .await
-                .map_err(|error| host_error(&error))?;
-            let complete = !has_next && (has_links || rows.len() < 100);
-            all.extend(rows.into_iter().map(|row| ar_forge::InlineReviewComment {
+        let rows: Vec<Comment> = self
+            .review_pages(
+                &format!("repos/{owner}/{repo}/pulls/{number}/comments"),
+                token,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ar_forge::InlineReviewComment {
                 author: row.user.map_or_else(String::new, |user| user.login),
                 body: row.body,
                 id: row.id,
@@ -1718,14 +1729,8 @@ impl Client {
                     (Some(_), Some("RIGHT")) => Some(ar_forge::DiffSide::New),
                     _ => None,
                 },
-            }));
-            if complete {
-                return Ok(all);
-            }
-        }
-        Err(ar_forge::HostError::new(
-            "incomplete GitHub inline comment pagination",
-        ))
+            })
+            .collect())
     }
 
     /// List a pull request's conversation comments, up to 30 pages of 100.
@@ -1917,6 +1922,47 @@ impl Client {
         }
 
         Ok(serde_json::from_str(&response_body)?)
+    }
+
+    /// Read every page or fail without returning a partial list.
+    async fn review_pages<T>(
+        &self,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Vec<T>, ar_forge::HostError>
+    where
+        T: DeserializeOwned,
+    {
+        let mut all = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let url = self
+                .url(&format!("{endpoint}?page={page}&per_page=100"))
+                .map_err(|error| host_error(&error))?;
+            let response = self
+                .installation_get(url, token)
+                .await
+                .map_err(|error| host_error(&error))?;
+            // GitHub links to previous pages even when the last page is full.
+            // Keep the short-page fallback for responses without Link headers.
+            let links = response.headers().get_all(LINK);
+            let has_links = links.iter().next().is_some();
+            let has_next = links.iter().any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|link| link.contains(r#"rel="next""#))
+            });
+            let rows: Vec<T> = Self::decode_installation_get(response)
+                .await
+                .map_err(|error| host_error(&error))?;
+            let complete = !has_next && (has_links || rows.len() < 100);
+            all.extend(rows);
+            if complete {
+                return Ok(all);
+            }
+        }
+        Err(ar_forge::HostError::new(
+            "incomplete GitHub review pagination",
+        ))
     }
 
     /// Update a pull request's title and/or body; `None` leaves a field

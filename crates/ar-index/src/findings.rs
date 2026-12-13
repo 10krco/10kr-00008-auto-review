@@ -209,6 +209,13 @@ pub trait FindingStore: Send + Sync {
     ) -> Result<bool, sqlx::Error>;
     /// Bind an inline comment to a posted marker.
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error>;
+    /// Refresh observations without changing the verdict. Missing observations retain their previous values.
+    async fn set_comment_signals(
+        &self,
+        row: &StoredFinding,
+        reactions: Option<(u32, u32)>,
+        resolved: Option<bool>,
+    ) -> Result<(), sqlx::Error>;
     /// Set the first automatic outcome or update one on the same head.
     #[inline]
     async fn set_outcome(

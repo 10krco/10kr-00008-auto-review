@@ -10,8 +10,10 @@ use ar_review::addressed::{
 };
 use ar_review::ReviewSeverity;
 use core::mem;
+use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
+use tokio::time::{timeout, Instant};
 
 /// Closed set of finding states reported by a close evaluation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub trait OutcomeObserver: Send + Sync {
     fn finding(&self, outcome: FindingOutcome, severity: ReviewSeverity);
     /// Count a judge batch before awaiting the provider.
     fn judge_call(&self);
+    /// Report supplementary reactions observed at close.
+    #[inline]
+    fn reactions(&self, _positive: u32, _negative: u32) {}
 }
 
 /// A reserved batch is persisted before collecting the next one.
@@ -282,6 +287,7 @@ async fn evaluate(
     pr_state: &str,
     judge: Option<&OutcomeJudge<'_>>,
 ) -> Result<(), EvaluationError> {
+    let started = Instant::now();
     let snapshot = store
         .begin_evaluation(key, final_head_sha, pr_state)
         .await?;
@@ -372,16 +378,117 @@ async fn evaluate(
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.
     let rows = store.findings_for_pr(key).await?;
+    check_reconciled(&rows, final_head_sha)?;
+    let observer = judge.and_then(|configured| configured.observer);
+    if let Some(metrics) = observer {
+        observe(metrics, &rows, pr_state);
+    }
+    sample_within_budget(host, store, key, &rows, observer, started).await;
+    Ok(())
+}
+
+/// Limit all supplemental reads and writes together, leaving headroom
+/// inside the gateway's five-minute close deadline.
+async fn sample_within_budget(
+    host: &dyn ReviewHost,
+    store: &dyn FindingStore,
+    key: &FindingPr,
+    rows: &[StoredFinding],
+    observer: Option<&dyn OutcomeObserver>,
+    started: Instant,
+) {
+    let remaining = Duration::from_secs(290).saturating_sub(started.elapsed());
+    let budget = remaining.min(Duration::from_secs(15));
+    if !budget.is_zero()
+        && timeout(budget, collect_reactions(host, store, key, rows, observer))
+            .await
+            .is_err()
+    {
+        tracing::warn!("finding reaction sampling timed out");
+    }
+}
+
+/// Verify all automatic outcomes still refer to the requested head.
+fn check_reconciled(rows: &[StoredFinding], final_head_sha: &str) -> Result<(), EvaluationError> {
     if rows.iter().any(|row| {
         row.outcome_source.as_deref() != Some("feedback")
             && row.final_head_sha.as_deref() != Some(final_head_sha)
     }) {
         return Err(EvaluationError::HeadConflict);
     }
-    if let Some(observer) = judge.and_then(|configured| configured.observer) {
-        observe(observer, &rows, pr_state);
-    }
     Ok(())
+}
+
+/// Sample after reconciliation so feedback and previously judged rows are included.
+/// Missing identity means we cannot reliably exclude the reviewing account.
+async fn collect_reactions(
+    host: &dyn ReviewHost,
+    store: &dyn FindingStore,
+    key: &FindingPr,
+    rows: &[StoredFinding],
+    observer: Option<&dyn OutcomeObserver>,
+) {
+    if !rows.iter().any(|row| row.comment_id.is_some()) {
+        return;
+    }
+    let bot = host
+        .bot_login()
+        .await
+        .ok()
+        .filter(|login| !login.is_empty());
+    let mut resolutions = HashMap::new();
+    if key.provider == "forgejo" {
+        if let Ok(comments) = host
+            .list_inline_review_comments(&key.owner, &key.repo, key.pr_number)
+            .await
+        {
+            for comment in comments {
+                resolutions.insert(comment.id, comment.resolved);
+            }
+        }
+    }
+    for row in rows {
+        let Some(id) = row.comment_id else { continue };
+        let counts = if let Some(login) = bot.as_deref() {
+            host.list_comment_reactions(&key.owner, &key.repo, id)
+                .await
+                .ok()
+                .map(|reactions| reaction_counts(login, reactions))
+        } else {
+            None
+        };
+        let resolved = resolutions.get(&id).copied().flatten();
+        if counts.is_none() && resolved.is_none() {
+            continue;
+        }
+        if store
+            .set_comment_signals(row, counts, resolved)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not store finding reactions");
+        }
+        if let (Some(metrics), Some((positive, negative))) = (observer, counts) {
+            metrics.reactions(positive, negative);
+        }
+    }
+}
+
+/// Count only reactions from identified users other than the reviewer.
+fn reaction_counts(login: &str, reactions: Vec<ar_forge::Reaction>) -> (u32, u32) {
+    let mut positive: u32 = 0;
+    let mut negative: u32 = 0;
+    for reaction in reactions {
+        if reaction.user_login.is_empty() || reaction.user_login.eq_ignore_ascii_case(login) {
+            continue;
+        }
+        match reaction.content.as_str() {
+            "+1" | "heart" | "hooray" | "rocket" => positive = positive.saturating_add(1),
+            "-1" | "confused" => negative = negative.saturating_add(1),
+            _ => {}
+        }
+    }
+    (positive, negative)
 }
 
 /// Decode only known values from the final snapshot. A human dismissal

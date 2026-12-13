@@ -378,6 +378,35 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn set_comment_signals(
+        &self,
+        row: &StoredFinding,
+        reactions: Option<(u32, u32)>,
+        resolved: Option<bool>,
+    ) -> Result<(), sqlx::Error> {
+        let Some(id) = row.comment_id else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE review_findings SET reactions_positive=COALESCE(?, reactions_positive),
+                     reactions_negative=COALESCE(?, reactions_negative),
+                     thread_resolved=COALESCE(?, thread_resolved)
+                     WHERE finding_id=? AND review_id=? AND comment_id=?
+                     AND (outcome_source='feedback' OR observed_head IS ?)",
+        )
+        .bind(reactions.map(|(positive, _)| positive))
+        .bind(reactions.map(|(_, negative)| negative))
+        .bind(resolved)
+        .bind(&row.finding.finding_id)
+        .bind(sql_id(row.review_id)?)
+        .bind(sql_id(id)?)
+        .bind(&row.final_head_sha)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[inline]
     async fn set_outcome_if_current(
         &self,
         key: &FindingKey,

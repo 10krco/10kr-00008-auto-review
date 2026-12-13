@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Mutex;
 use tokio::runtime::Builder;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 use tokio::time::{advance, pause, resume, sleep, timeout};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
@@ -1844,4 +1844,149 @@ async fn unreadable_required_actions_jobs_time_out_without_dispatch() {
     let description = statuses[1]["description"].as_str().unwrap();
     assert!(description.contains("timed out") && description.contains("re-review"));
     assert!(fixture.recorder.jobs().is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    clippy::default_numeric_fallback,
+    reason = "fixture requires a persisted finding"
+)]
+async fn forgejo_finding_reactions_and_resolution_at_close() {
+    use ar_index::FindingStore as _;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    for (endpoint, body) in [
+        ("user", json!({"login":"bot"})),
+        (
+            "repos/o/r/pulls/7/reviews",
+            json!([{"id":42,"comments_count":1}]),
+        ),
+        (
+            "repos/o/r/pulls/7/reviews/42/comments",
+            json!([{"id":ROOT,"resolver":{"login":"user"},"path":"a.rs","body":"finding"}]),
+        ),
+        (
+            "repos/o/r/issues/comments/44/reactions",
+            json!([
+                {"content":"+1","user":{"login":"user"}},
+                {"content":"heart","user":{"login":"another"}},
+                {"content":"-1","user":{"login":"user2"}},
+                {"content":"-1","user":{"login":"bot"}}
+            ]),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/{endpoint}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "1")
+                    .set_body_json(body),
+            )
+            .up_to_n_times(1)
+            .mount(&fixture.server)
+            .await;
+    }
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let observer = MetricsObserver::new(Arc::clone(&fixture.state.metrics));
+    outcome_judge(&llm)
+        .with_observer(&observer)
+        .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+        .await
+        .unwrap();
+    let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+    assert_eq!(row.outcome, "not_addressed");
+    assert_eq!(
+        (
+            row.reactions_positive,
+            row.reactions_negative,
+            row.thread_resolved
+        ),
+        (2, 1, Some(true))
+    );
+    let text = fixture.state.metrics.render();
+    for (polarity, count) in [("positive", 2), ("negative", 1)] {
+        assert!(text.contains(&format!(
+            "auto_review_finding_reactions_total{{polarity=\"{polarity}\"}} {count}\n"
+        )));
+    }
+    for (response, expected) in [
+        (ResponseTemplate::new(403), (2, 1)),
+        (ResponseTemplate::new(200).set_body_json(json!([])), (0, 0)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/comments/44/reactions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&fixture.server)
+            .await;
+        outcome_judge(&llm)
+            .with_observer(&observer)
+            .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+            .await
+            .unwrap();
+        let refreshed = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (refreshed.reactions_positive, refreshed.reactions_negative),
+            expected
+        );
+        assert_eq!(refreshed.thread_resolved, Some(true));
+        for line in text
+            .lines()
+            .filter(|line| line.starts_with("auto_review_finding_reactions_total{"))
+        {
+            assert!(fixture
+                .state
+                .metrics
+                .render()
+                .lines()
+                .any(|new| new == line));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture requires a successful verdict despite stalled sampling"
+)]
+async fn stalled_finding_reactions_do_not_delay_close_past_sampling_budget() {
+    use ar_index::FindingStore as _;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":"bot"})))
+        .mount(&fixture.server)
+        .await;
+    let requested = Arc::new(Notify::new());
+    let started = Arc::clone(&requested);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/issues/comments/44/reactions"))
+        .respond_with(move |_: &MockRequest| {
+            started.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .mount(&fixture.server)
+        .await;
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let judge = outcome_judge(&llm);
+    let evaluation = judge.evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged");
+    tokio::pin!(evaluation);
+    // Keep the clock running through real database and HTTP setup.
+    let reached = tokio::select! {
+        () = requested.notified() => true,
+        _ = &mut evaluation => false,
+    };
+    assert!(reached);
+    pause();
+    let result = timeout(Duration::from_secs(16), evaluation).await;
+    resume();
+    result.unwrap().unwrap();
+    let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+    assert_eq!(row.outcome, "not_addressed");
 }
