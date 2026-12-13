@@ -7,7 +7,6 @@ use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
 
@@ -22,16 +21,27 @@ enum State {
     Open,
 }
 
+/// One prior occurrence with its optional current host position.
+#[derive(Clone, Copy)]
+struct Report {
+    /// Host comment identity.
+    id: u64,
+    /// One-based start line, when known.
+    line: Option<u64>,
+    /// Current disposition of the occurrence.
+    state: State,
+}
+
 /// Per-PR snapshot taken before prompting.
 #[derive(Default)]
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct History {
     /// Distinct reports at each code location, newest first.
-    anchors: HashMap<String, Vec<(u64, State)>>,
-    /// Newest report for each distinct pair of fingerprints.
-    pairs: HashMap<(String, String), (u64, State)>,
+    anchors: HashMap<String, Vec<Report>>,
+    /// Occurrences with both fingerprints in common, newest first.
+    pairs: HashMap<(String, String), Vec<Report>>,
     /// Distinct reports for each normalized title, newest first.
-    texts: HashMap<String, Vec<(u64, State)>>,
+    texts: HashMap<String, Vec<Report>>,
     /// Headline hints for the fenced prior discussion.
     titles: String,
 }
@@ -73,29 +83,32 @@ impl History {
             .iter()
             .map(|finding| {
                 let pair = finding_fingerprints(diff, args.workspace_path, finding);
-                let matched = self
-                    .pairs
-                    .get(&pair)
-                    .filter(|entry| used.insert(entry.0))
-                    .map(|entry| entry.1);
-                (pair, matched)
+                let line = u64::from(finding.line_start);
+                let matched = claim(self.pairs.get(&pair), Some(line), &mut used);
+                (pair, line, matched)
             })
             .collect();
-        // Reserve exact pairs before choosing a report by one fingerprint.
+        // Prefer a known position before letting moved code consume a report.
         for candidate in &mut candidates {
-            let pair = &candidate.0;
-            let anchor = &pair.0;
-            let matched = &mut candidate.1;
-            if matched.is_none() {
-                *matched = claim(self.anchors.get(anchor), &mut used);
+            if candidate.2.is_none() {
+                candidate.2 = claim(self.pairs.get(&candidate.0), None, &mut used);
+            }
+        }
+        for (index, by_anchor) in [(&self.anchors, true), (&self.texts, false)] {
+            for same_line in [true, false] {
+                for candidate in &mut candidates {
+                    let pair = &candidate.0;
+                    let key = if by_anchor { &pair.0 } else { &pair.1 };
+                    if candidate.2.is_none() {
+                        candidate.2 =
+                            claim(index.get(key), same_line.then_some(candidate.1), &mut used);
+                    }
+                }
             }
         }
         let mut matches = candidates.into_iter();
         findings.retain(|finding| {
-            let Some(((_, text), exact)) = matches.next() else {
-                return fallback(finding);
-            };
-            let Some(state) = exact.or_else(|| claim(self.texts.get(&text), &mut used)) else {
+            let Some((_, _, Some(state))) = matches.next() else {
                 return fallback(finding);
             };
             labels.keep(finding, state)
@@ -121,11 +134,15 @@ impl Annotations {
 }
 
 /// Take the newest unassigned report for this fingerprint.
-fn claim(reports: Option<&Vec<(u64, State)>>, used: &mut HashSet<u64>) -> Option<State> {
+fn claim(
+    reports: Option<&Vec<Report>>,
+    line: Option<u64>,
+    used: &mut HashSet<u64>,
+) -> Option<State> {
     reports?
         .iter()
-        .find(|entry| used.insert(entry.0))
-        .map(|entry| entry.1)
+        .find(|report| (line.is_none() || line == report.line) && used.insert(report.id))
+        .map(|report| report.state)
 }
 
 /// Absent records fall back to visible marker state.
@@ -186,7 +203,17 @@ pub(super) async fn load(
             .or_insert(true);
         reports.push((comment, marker));
     }
+    let mut newest = HashMap::new();
     for (comment, marker) in reports {
+        // A new review supersedes earlier wordings at the same position.
+        // Keep separate positions and siblings posted together in one review.
+        let position = (marker.anchor, comment.line, comment.line_end);
+        let latest = newest
+            .entry(position)
+            .or_insert((comment.review_id, comment.id));
+        if latest.1 != comment.id && (latest.0.is_none() || latest.0 != comment.review_id) {
+            continue;
+        }
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
         let outcome = rows
@@ -208,10 +235,12 @@ pub(super) async fn load(
             _ => State::Open,
         };
         let pair = (marker.anchor.to_owned(), marker.text.to_owned());
-        let Entry::Vacant(slot) = history.pairs.entry(pair) else {
-            continue;
+        let report = Report {
+            id: comment.id,
+            line: comment.line,
+            state,
         };
-        slot.insert((comment.id, state));
+        history.pairs.entry(pair).or_default().push(report);
         if matches!(state, State::Open) {
             if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
                 if let Some((title, _)) = headline.split_once("** \u{2014}") {
@@ -227,12 +256,12 @@ pub(super) async fn load(
             .anchors
             .entry(marker.anchor.to_owned())
             .or_default()
-            .push((comment.id, state));
+            .push(report);
         history
             .texts
             .entry(marker.text.to_owned())
             .or_default()
-            .push((comment.id, state));
+            .push(report);
     }
     history
 }

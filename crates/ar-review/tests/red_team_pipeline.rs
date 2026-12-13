@@ -103,6 +103,7 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 #[derive(Default)]
 struct RecordingHost {
     dismissed: Mutex<bool>,
+    duplicate_lines: bool,
     inline: Vec<ar_forge::InlineReviewComment>,
     issue_comments: Mutex<usize>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
@@ -171,6 +172,12 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<String, ar_forge::HostError> {
+        if self.duplicate_lines {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new\n+new\n"
+                    .to_owned(),
+            );
+        }
         Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned())
     }
 
@@ -2415,4 +2422,86 @@ async fn repeated_findings_reserve_each_report_for_one_anchor() {
             .body
             .contains("New occurrence"));
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "identical code occurs at two positions"
+)]
+async fn repeated_findings_preserve_identical_lines() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Identical","message":"Same problem"});
+    let findings = vec![candidate(1), candidate(2)];
+    let (initial, _, _, _) = submit_with_history(
+        "",
+        findings.clone(),
+        RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        },
+        None,
+    )
+    .await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 2);
+    let mut host = with_inline("bot", comments.remove(0).body, Some(1));
+    host.duplicate_lines = true;
+    let mut other = with_inline("bot", comments.remove(0).body, Some(1))
+        .inline
+        .remove(0);
+    other.line = Some(2);
+    other.id = 2;
+    host.inline.push(other);
+    let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "recurrence with a revised title"
+)]
+async fn repeated_findings_do_not_revive_an_old_title() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":"Same problem"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("Original")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let (second, _, _, _) = submit_with_history(
+        "",
+        vec![candidate("Reworded")],
+        with_inline("bot", fixed.clone(), Some(1)),
+        None,
+    )
+    .await;
+    let reopened = second
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(reopened.contains("reappeared"));
+    let mut host = with_inline("bot", fixed, Some(1));
+    let mut latest = with_inline("bot", reopened, Some(2)).inline.remove(0);
+    latest.id = 2;
+    host.inline.push(latest);
+    let (_, outcome, _, _) = submit_with_history("", vec![candidate("Original")], host, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    assert_eq!(outcome.findings_count, 0);
 }
