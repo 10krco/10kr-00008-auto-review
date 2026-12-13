@@ -2474,6 +2474,25 @@ async fn repeated_findings_preserve_identical_lines() {
         comment.line = None;
         comment.line_end = None;
     }
+    let mut repeated = RecordingHost {
+        duplicate_lines: true,
+        inline: unknown.inline.clone(),
+        ..RecordingHost::default()
+    };
+    let original = repeated.inline.first().expect("first marker").body.clone();
+    repeated.inline.last_mut().expect("second marker").body = original;
+    let (posted, forced, _, _) = submit_with_history("", findings.clone(), repeated, None).await;
+    assert_eq!(forced.deduplicated_count, 1);
+    assert_eq!(
+        posted
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .len(),
+        1
+    );
     let (_, unpositioned, _, _) = submit_with_history("", findings.clone(), unknown, None).await;
     assert_eq!(unpositioned.deduplicated_count, 2);
     let (_, outcome, _, _) = submit_with_history("", findings, host, None).await;
@@ -2727,4 +2746,52 @@ async fn repeated_findings_preserve_sole_matches_when_anchors_tie() {
     )
     .await;
     assert_eq!(outcome.deduplicated_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "a contested anchor has a title alternative"
+)]
+async fn repeated_findings_resolve_contested_anchors_in_both_orders() {
+    let candidate = |title: &str, line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":title,"message":title});
+    let (initial, _, _, _) = submit_with_history(
+        "",
+        vec![candidate("Original", 1), candidate("Other", 3)],
+        RecordingHost {
+            duplicate_lines: true,
+            ..RecordingHost::default()
+        },
+        None,
+    )
+    .await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut prior = with_inline("bot", comments.remove(0).body, Some(1));
+    let mut sibling = with_inline("bot", comments.remove(0).body, Some(1))
+        .inline
+        .remove(0);
+    sibling.id = 2;
+    sibling.line = Some(3);
+    prior.inline.push(sibling);
+    for titles in [["Other", "Third"], ["Third", "Other"]] {
+        let host = RecordingHost {
+            duplicate_lines: true,
+            inline: prior.inline.clone(),
+            ..RecordingHost::default()
+        };
+        let (_, outcome, _, _) = submit_with_history(
+            "",
+            titles.map(|title| candidate(title, 1)).to_vec(),
+            host,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 2);
+    }
 }

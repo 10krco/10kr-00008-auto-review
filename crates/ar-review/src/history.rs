@@ -8,7 +8,7 @@ use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
 
 /// How to handle a repeat of a previous report.
@@ -77,6 +77,36 @@ impl History {
         discussion.insert_str(0, &self.titles);
     }
 
+    /// Prefer the original position to a copy of the code elsewhere.
+    fn choices(&self, line: u64, pair: &(String, String)) -> Vec<Choice> {
+        let exact = self.pairs.get(pair);
+        let anchor = self.anchors.get(&pair.0);
+        let title = self.texts.get(&pair.1);
+        let mut choices = Vec::new();
+        let mut seen = HashSet::new();
+        for (tier, (reports, position)) in [
+            (exact, Some(line)),
+            (anchor, Some(line)),
+            (exact, None),
+            (anchor, None),
+            (title, Some(line)),
+            (title, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for report in reports.into_iter().flatten() {
+                if (position.is_none() || position == report.line) && seen.insert(report.id) {
+                    choices.push(Choice {
+                        report: *report,
+                        tier,
+                    });
+                }
+            }
+        }
+        choices
+    }
+
     /// Reserve exact anchors before title-only matches, regardless of model order.
     /// Each report can account for at most one current occurrence.
     pub(super) fn reconcile(
@@ -91,45 +121,26 @@ impl History {
             findings.retain(fallback);
             return;
         }
-        let candidates: Vec<_> = findings
+        // Canonical order breaks otherwise equivalent ties independently
+        // of the order in which the model returned candidates.
+        let mut candidates: Vec<_> = findings
             .iter()
-            .map(|finding| {
+            .enumerate()
+            .map(|(index, finding)| {
                 (
-                    finding_fingerprints(diff, args.workspace_path, finding),
                     u64::from(finding.line_start),
+                    finding_fingerprints(diff, args.workspace_path, finding),
+                    index,
                 )
             })
             .collect();
+        candidates.sort_unstable();
         let mut matching = Matching::default();
-        // Prefer the original position to a copy of the code elsewhere.
-        // Keep equally strong alternatives available for later ties.
-        for tier in [
-            Tier::PairAtLine,
-            Tier::AnchorAtLine,
-            Tier::Pair,
-            Tier::Anchor,
-            Tier::TitleAtLine,
-            Tier::Title,
-        ] {
-            for (index, candidate) in candidates.iter().enumerate() {
-                let pair = &candidate.0;
-                let line = candidate.1;
-                let (reports, position) = match tier {
-                    Tier::PairAtLine => (self.pairs.get(pair), Some(line)),
-                    Tier::AnchorAtLine => (self.anchors.get(&pair.0), Some(line)),
-                    Tier::Pair => (self.pairs.get(pair), None),
-                    Tier::Anchor => (self.anchors.get(&pair.0), None),
-                    Tier::TitleAtLine => (self.texts.get(&pair.1), Some(line)),
-                    Tier::Title => (self.texts.get(&pair.1), None),
-                };
-                if let Some(options) = reports {
-                    if !matching.selected.contains_key(&index) {
-                        matching.claim(index, options, position);
-                    }
-                }
-            }
+        for (line, pair, index) in candidates {
+            matching.claim(index, self.choices(line, &pair));
         }
-        let mut matches = (0..candidates.len()).map(|index| matching.selected.get(&index).copied());
+        let mut matches = (0..findings.len())
+            .map(|index| matching.selected.get(&index).map(|choice| choice.report));
         findings.retain(|finding| {
             let Some(Some(state)) = matches.next() else {
                 return fallback(finding);
@@ -159,69 +170,86 @@ impl Annotations {
     }
 }
 
-/// Match strength used to rank alternatives.
-enum Tier {
-    /// Same code.
-    Anchor,
-    /// Reworded at the same position.
-    AnchorAtLine,
-    /// Both fingerprints after moving.
-    Pair,
-    /// Both fingerprints at the original position.
-    PairAtLine,
-    /// Same title after moving.
-    Title,
-    /// Same title at the original position.
-    TitleAtLine,
+/// Report and its strongest match to a particular candidate.
+#[derive(Clone, Copy)]
+struct Choice {
+    /// Prior occurrence.
+    report: Report,
+    /// Index in the preference order returned by `History::choices`.
+    tier: usize,
 }
 
-/// One-to-one assignment with alternatives of equal strength.
+/// Changes to match counts, compared lexicographically, strongest first.
+type Gain = [isize; 6];
+
+/// One-to-one maximum weight assignment of reports to candidates.
 #[derive(Default)]
-struct Matching<'history> {
-    /// Equally strong choices for each candidate.
-    options: HashMap<usize, (&'history [Report], Option<u64>)>,
+struct Matching {
+    /// Reports available to each candidate.
+    options: HashMap<usize, Vec<Choice>>,
     /// Report ID to assigned candidate index.
     owners: HashMap<u64, usize>,
     /// Candidate index to assigned report.
-    selected: HashMap<usize, Report>,
+    selected: HashMap<usize, Choice>,
 }
 
-impl<'history> Matching<'history> {
-    /// Breadth-first search prefers free reports, then the fewest
-    /// reassignments. No existing match can drop to a weaker tier.
-    fn claim(&mut self, index: usize, reports: &'history [Report], line: Option<u64>) {
-        self.options.insert(index, (reports, line));
+impl Matching {
+    /// Find the best alternating path starting at a new candidate.
+    /// Taking an occupied report credits the new tier and debits the
+    /// displaced tier. An optimal prior assignment has no improving
+    /// cycles, so only strictly better paths need to be revisited.
+    fn claim(&mut self, index: usize, options: Vec<Choice>) {
+        self.options.insert(index, options);
         let mut pending = VecDeque::from([index]);
         let mut parents = HashMap::new();
+        let mut gains = HashMap::from([(index, Gain::default())]);
+        let mut best = (Gain::default(), index, None);
         while let Some(current) = pending.pop_front() {
-            let Some(&(choices, position)) = self.options.get(&current) else {
+            let Some(&gain) = gains.get(&current) else {
                 continue;
             };
-            for report in choices {
-                if position.is_some() && position != report.line {
-                    continue;
+            // Leaving the last candidate unmatched is also legal.
+            if gain > best.0 {
+                best = (gain, current, None);
+            }
+            for choice in self.options.get(&current).into_iter().flatten() {
+                let mut score = gain;
+                if let Some(count) = score.get_mut(choice.tier) {
+                    *count = count.saturating_add(1);
                 }
-                if let Some(&owner) = self.owners.get(&report.id) {
-                    parents.entry(owner).or_insert_with(|| {
+                if let Some(&owner) = self.owners.get(&choice.report.id) {
+                    if let Some(count) = self
+                        .selected
+                        .get(&owner)
+                        .and_then(|prior| score.get_mut(prior.tier))
+                    {
+                        *count = count.saturating_sub(1);
+                    }
+                    if gains.get(&owner).is_none_or(|old| score > *old) {
+                        gains.insert(owner, score);
+                        parents.insert(owner, (current, *choice));
                         pending.push_back(owner);
-                        current
-                    });
+                    }
                     continue;
                 }
-                let mut candidate = current;
-                let mut next = *report;
-                loop {
-                    self.owners.insert(next.id, candidate);
-                    let Some(prior) = self.selected.insert(candidate, next) else {
-                        return;
-                    };
-                    let Some(&parent) = parents.get(&candidate) else {
-                        return;
-                    };
-                    candidate = parent;
-                    next = prior;
+                if score > best.0 {
+                    best = (score, current, Some(*choice));
                 }
             }
+        }
+        let (_, mut candidate, mut next) = best;
+        loop {
+            if let Some(choice) = next {
+                self.owners.insert(choice.report.id, candidate);
+                self.selected.insert(candidate, choice);
+            } else {
+                self.selected.remove(&candidate);
+            }
+            let Some((parent, choice)) = parents.remove(&candidate) else {
+                return;
+            };
+            candidate = parent;
+            next = Some(choice);
         }
     }
 }
@@ -379,7 +407,7 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
             .iter()
             .rposition(|prior| match (prior.review, next.review) {
                 (Some(before), Some(after)) => before != after,
-                _ => next.report.line.is_some(),
+                _ => next.report.line.is_some() || prior.marker.id == next.marker.id,
             })
         {
             siblings.remove(index);
