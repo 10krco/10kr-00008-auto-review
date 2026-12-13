@@ -1,6 +1,9 @@
 //! Match new candidates against the bot's earlier inline findings.
 
-use crate::mapping::{finding_fingerprints, finding_to_comment, parse_marker, Marker};
+use crate::mapping::{
+    finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
+    REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
+};
 use crate::pipeline::ReviewArgs;
 use crate::scope::posted_range;
 use alloc::collections::VecDeque;
@@ -62,6 +65,9 @@ pub(super) struct History {
     texts: HashMap<String, Vec<Report>>,
     /// Headline hints for the fenced prior discussion.
     titles: String,
+
+    /// The bot could not read inline history before this submission.
+    unavailable: bool,
 }
 
 /// Keep display annotations separate from original finding identities.
@@ -70,6 +76,8 @@ pub(super) struct History {
 pub(super) struct Annotations {
     /// Candidates already reported and still open.
     pub deduplicated: Vec<ReviewSeverity>,
+    /// Reports issued while inline history could not be read.
+    pub history_unavailable: bool,
     /// Host comment replaced by each repost, including dismissed reports.
     pub predecessors: Vec<(ReviewFinding, u64)>,
     /// Candidates matching addressed findings.
@@ -137,6 +145,7 @@ impl History {
         labels: &mut Annotations,
         fallback: impl Fn(&ReviewFinding) -> bool,
     ) {
+        labels.history_unavailable = self.unavailable;
         if self.anchors.is_empty() {
             findings.retain(fallback);
             return;
@@ -307,7 +316,10 @@ pub(super) async fn load(
     bot: &str,
     store: Option<&dyn FindingStore>,
 ) -> History {
-    let mut history = History::default();
+    let mut history = History {
+        unavailable: true,
+        ..History::default()
+    };
     if bot.trim().is_empty() {
         return history;
     }
@@ -318,6 +330,7 @@ pub(super) async fn load(
         tracing::warn!("could not load prior inline findings");
         return history;
     };
+    history.unavailable = false;
     let mut rows = HashMap::new();
     if let Some(source) = store.filter(|_| !comments.is_empty()) {
         for row in outcomes(args, source).await {
@@ -427,7 +440,15 @@ fn message_text(content: &str) -> &str {
         .strip_prefix("**Lines ")
         .and_then(|range| range.split_once(":** "))
         .map_or(text, |parts| parts.1);
-    message.split_once("\n\n").map_or(message, |parts| parts.0)
+    let prose = [EVIDENCE_MARKER, REPLACEMENT_MARKER]
+        .into_iter()
+        .fold(message, |body, separator| {
+            body.split_once(separator).map_or(body, |parts| parts.0)
+        });
+    let verified = prose.strip_suffix(UNCERTAINTY_FOOTER).unwrap_or(prose);
+    verified
+        .strip_suffix("\n\n**reappeared**")
+        .unwrap_or(verified)
 }
 
 /// Populate both fingerprint indexes and the prompt from current reports.
@@ -483,8 +504,8 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
                 // siblings can lack review IDs and share the same range.
                 let same_message =
                     !message.is_empty() && message_text(prior.marker.content) == message;
-                let legacy_repeat = next.marker.line.is_none() && same_message;
-                (!same_review && (same_id || legacy_repeat)).then_some((
+                let unlinked = next.marker.line.is_none() || next.marker.history_unavailable;
+                (!same_review && (same_id || (unlinked && same_message))).then_some((
                     same_message,
                     same_id,
                     index,

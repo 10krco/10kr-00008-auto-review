@@ -110,6 +110,7 @@ struct RecordingHost {
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
     stale: Option<bool>,
+    unavailable_on_head: Option<&'static str>,
 }
 
 #[async_trait::async_trait]
@@ -238,6 +239,11 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        if self.unavailable_on_head.is_some() {
+            return Err(ar_forge::HostError::refused_dismissal(
+                "history unavailable",
+            ));
+        }
         Ok(self.inline.clone())
     }
 
@@ -1577,7 +1583,7 @@ async fn submit_with_history(
             owner: "owner",
             repo: "repo",
             pr_number: 7,
-            head_sha: "head",
+            head_sha: host.unavailable_on_head.unwrap_or("head"),
             base_ref: &base_ref,
             pr_title: "fix: something",
             pr_body: "body",
@@ -3125,30 +3131,36 @@ async fn repeated_findings_disambiguate_legacy_ordinal_reuse() {
 async fn repeated_findings_keep_distinguishable_legacy_siblings_without_review_ids() {
     const LINE: u32 = 1;
     let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
-    let findings = vec![candidate("A"), candidate("B")];
-    let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
-    for reviews in [[None, None], [None, Some(1)], [Some(1), None]] {
-        let mut host = RecordingHost::default();
-        for ((posted, review), (id, message)) in
-            initial.posted.iter().zip(reviews).zip([(1, "A"), (2, "B")])
-        {
-            let body=format!("**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",posted.id,posted.fp_anchor,posted.fp_text);
-            let mut comment = with_inline("bot", body, review).inline.remove(0);
-            comment.id = id;
-            host.inline.push(comment);
+    for (first, second) in [("A", "B"), ("Intro\n\nA", "Intro\n\nB")] {
+        let findings = vec![candidate(first), candidate(second)];
+        let (_, initial, _, _) = submit_candidates("", findings.clone()).await;
+        for reviews in [[None, None], [None, Some(1)], [Some(1), None]] {
+            let mut host = RecordingHost::default();
+            for ((posted, review), (id, message)) in initial
+                .posted
+                .iter()
+                .zip(reviews)
+                .zip([(1, first), (2, second)])
+            {
+                let body=format!("**Original** \u{2014} {message}\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",posted.id,posted.fp_anchor,posted.fp_text);
+                let mut comment = with_inline("bot", body, review).inline.remove(0);
+                comment.id = id;
+                host.inline.push(comment);
+            }
+            let (result, outcome, _, _) =
+                submit_with_history("", findings.clone(), host, None).await;
+            assert_eq!(outcome.deduplicated_count, 2);
+            assert_eq!(
+                result
+                    .posted_reviews
+                    .into_inner()
+                    .expect("review")
+                    .remove(0)
+                    .comments
+                    .len(),
+                0
+            );
         }
-        let (result, outcome, _, _) = submit_with_history("", findings.clone(), host, None).await;
-        assert_eq!(outcome.deduplicated_count, 2);
-        assert_eq!(
-            result
-                .posted_reviews
-                .into_inner()
-                .expect("review")
-                .remove(0)
-                .comments
-                .len(),
-            0
-        );
     }
 }
 
@@ -3301,4 +3313,61 @@ fn guideline_files_strict_settings() {
         serde_yaml::from_str("enabled: false\nguideline_files: {sources: unknown}")
             .expect("optional settings isolated");
     assert!(!cfg.enabled);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "review history recovers after an unlinked repost"
+)]
+async fn repeated_findings_reconcile_reposts_after_an_outage() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let mut host = with_inline(
+        "bot",
+        initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body,
+        Some(1),
+    );
+    host.unavailable_on_head = Some("new-head");
+    let (mut recovered, second, _, _) =
+        submit_with_history("", vec![candidate(1)], host, None).await;
+    assert_ne!(
+        first.posted.first().expect("original").id,
+        second.posted.first().expect("outage").id
+    );
+    recovered.unavailable_on_head = None;
+    recovered.duplicate_lines = true;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
+    repost.id = 2;
+    recovered.inline.push(repost);
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(1), candidate(2)], recovered, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    assert_eq!(
+        result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .new_position,
+        Some(2)
+    );
 }

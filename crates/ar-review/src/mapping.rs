@@ -19,6 +19,9 @@ use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, Revi
 use core::fmt::Write as _;
 use std::path::Path;
 
+/// A failed history read prevents linking an otherwise repeated finding.
+const HISTORY_UNAVAILABLE: &str = "\n\n<!-- auto-review:history-unavailable v1 -->";
+
 /// Cap on the rendered review body posted to Forgejo. Forgejo
 /// accepts large review bodies but a multi-MB markdown blob from
 /// a misbehaving LLM (no length cap on the schema's `summary` /
@@ -168,6 +171,8 @@ pub(super) struct Marker<'body> {
     pub content: &'body str,
     /// Original range end for hosts reporting only a start.
     pub end: Option<u64>,
+    /// This review was published without access to prior reports.
+    pub history_unavailable: bool,
     /// Run-specific identity.
     pub id: &'body str,
     /// Original position when neither host nor store has a range.
@@ -260,6 +265,9 @@ fn stamp(
         }
         occurrence = occurrence.saturating_add(1);
     };
+    if labels.history_unavailable {
+        comment.body.push_str(HISTORY_UNAVAILABLE);
+    }
     let (line_start, line_end) = posted_range(posting.diff, finding);
     comment
         .body
@@ -323,7 +331,10 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
                 };
                 Some((body_text, line.parse::<u64>().ok()?, end))
             });
-        let original = position.map_or(prose, |entry| entry.0);
+        let positionless = position.map_or(prose, |entry| entry.0);
+        let available = positionless.strip_suffix(HISTORY_UNAVAILABLE);
+        let history_unavailable = available.is_some();
+        let original = available.unwrap_or(positionless);
         // Early incremental reposts wrote the comparison after the link.
         let (without_base, legacy) = comparison_footer(original);
         let link = without_base
@@ -335,6 +346,7 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
         return Some(Marker {
             anchor,
             comparison: legacy.or(current),
+            history_unavailable,
             content: concern,
             end: position.and_then(|entry| entry.2),
             line: position.map(|entry| entry.1),
