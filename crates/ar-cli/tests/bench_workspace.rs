@@ -25,6 +25,7 @@ async fn bench_selects_workspace_tools() -> Result<(), Box<dyn Error + Send + Sy
     let root = tempdir()?;
     fs::create_dir_all(root.path().join("snapshot"))?;
     fs::write(root.path().join("snapshot/config.json"), "{}")?;
+    fs::write(root.path().join("martian-adjudications.json"), "{}")?;
     fs::write(
         root.path().join("fixture.json"),
         json!({
@@ -683,7 +684,7 @@ async fn judge_report(
         }
         command
             .args([
-                "fixture.json",
+                ".",
                 "--json",
                 "--llm-base-url",
                 &url,
@@ -743,6 +744,7 @@ async fn martian_adjudications() -> Result<(), Box<dyn Error + Send + Sync>> {
             "fp_anchor":fp_anchor("caller.py","correctness","three"),"fp_text":invalid}
         ])
     );
+    assert_eq!(report["fixtures"], 1);
     for profile in ["all", "core", "strict"] {
         let score = &report["issue_score"][profile];
         assert_eq!(score["adjudicated_valid"], 1);

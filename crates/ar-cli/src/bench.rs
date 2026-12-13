@@ -355,6 +355,10 @@ impl Comparison {
 /// aggregate (or the JSON aggregate), and compare against a baseline.
 pub async fn run(args: BenchArgs) -> Result<()> {
     let mut fixture_paths = expand_fixture_paths(&args.fixtures)?;
+    if let Some(path) = args.adjudications.as_deref() {
+        let overlay = path.canonicalize().context("locate adjudications")?;
+        fixture_paths.retain(|fixture| fixture.canonicalize().ok().as_ref() != Some(&overlay));
+    }
     let mut findings = Findings::open(&args, &mut fixture_paths)?;
     if fixture_paths.is_empty() {
         anyhow::bail!("no fixtures matched the supplied paths");
@@ -639,7 +643,7 @@ fn expand_fixture_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Append every `*.json` regular file under `dir` to `out`.
+/// Collect fixture JSON, excluding snapshots and the bundled adjudication overlay.
 fn collect_json_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let mut snapshots = Vec::new();
     collect_directory(dir, out, &mut snapshots)
@@ -661,7 +665,9 @@ fn collect_directory(
             .with_context(|| format!("file_type {}", path.display()))?;
         if file_type.is_dir() {
             children.push(path);
-        } else if is_regular_json_file(file_type, &path) {
+        } else if is_regular_json_file(file_type, &path)
+            && path.file_name() != Some("martian-adjudications.json".as_ref())
+        {
             if let Ok((_, Some(snapshot))) = load_fixture(&path) {
                 snapshots.push(snapshot);
             }

@@ -124,7 +124,9 @@ and `fp_text` (description). Treat the dump as private review content.
 
 Inspect each post and record decisions in
 [`bench/martian-adjudications.json`](../bench/martian-adjudications.json),
-which starts as `{}`. The schema maps each `fp_text` string to one of two verdicts.
+which starts as `{}`. Directory scans skip files named `martian-adjudications.json`
+and the file supplied with `--adjudications`. The schema maps each `fp_text`
+string to one of two verdicts.
 
 ```json
 {
