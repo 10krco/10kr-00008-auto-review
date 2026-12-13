@@ -10,6 +10,8 @@ extern crate alloc;
 
 pub mod config;
 pub mod dedup;
+#[cfg(test)]
+mod feedback_fixture;
 mod forgejo_review;
 mod forgejo_submissions;
 mod github_review;
@@ -30,11 +32,12 @@ pub mod webhook;
     clippy::useless_attribute,
     reason = "Clippy honors the local pub_use expectation on this re-export"
 )]
-pub use startup::{run_from_env, StartupOptions};
+pub use startup::{findings_path, outcome_backfill, outcome_judge, run_from_env, StartupOptions};
 
 use alloc::sync::Arc;
 use ar_forgejo::Client as ForgejoClient;
 use ar_github::AppReviewHost;
+use ar_index::findings::FindingPr;
 use ar_index::LearningsStore;
 use ar_llm::Router as LlmRouter;
 use ar_orchestrator::JobDispatcher;
@@ -51,7 +54,10 @@ use ratelimit::TokenBucket;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Instant;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{mpsc, Mutex, OnceCell};
+
+/// Enqueue a final-head evaluation without waiting for host or model calls.
+type OutcomeEvaluator = mpsc::Sender<(FindingPr, String, &'static str)>;
 
 #[expect(
     clippy::arbitrary_source_item_ordering,
@@ -63,6 +69,10 @@ use tokio::sync::{Mutex, OnceCell};
 )]
 #[derive(Clone)]
 pub struct AppState {
+    /// Findings shared by review dispatch and chat.
+    pub findings: Option<Arc<dyn ar_index::FindingStore>>,
+    /// Schedule lightweight evaluation after a signed close.
+    outcomes: Option<OutcomeEvaluator>,
     pub webhook_secret: Arc<String>,
     pub dispatcher: Arc<dyn JobDispatcher>,
     /// Optional chat-handler dependencies. Populated when running the
@@ -457,10 +467,16 @@ pub struct ChatDeps {
     reason = "Group handler wiring and runtime overrides by purpose rather than name"
 )]
 impl AppState {
+    /// Only an explicit zero disables the automatic close hook.
+    fn configure_outcomes(&mut self, setting: Option<u8>, evaluator: OutcomeEvaluator) {
+        self.outcomes = (setting != Some(0)).then_some(evaluator);
+    }
+
     #[inline]
     pub fn new(webhook_secret: impl Into<String>, dispatcher: Arc<dyn JobDispatcher>) -> Self {
         Self {
             webhook_secret: Arc::new(webhook_secret.into()),
+            outcomes: None,
             dispatcher,
             chat: None,
             metrics: Arc::new(Metrics::new()),
@@ -471,6 +487,7 @@ impl AppState {
             webhook_rate_limit: None,
             webhook_dedup: None,
             chat_comment_cursors: None,
+            findings: None,
             ci_review_endpoint: None,
             forgejo: None,
             forgejo_triggers: Arc::default(),

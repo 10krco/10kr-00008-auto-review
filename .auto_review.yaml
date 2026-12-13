@@ -26,3 +26,6 @@ guidelines: |
   crates inherit workspace lints; lint exceptions are narrow and have a reason.
   Architecture decisions add or supersede an ADR and update docs/ARCHITECTURE.md
   rather than rewriting settled ADRs.
+
+approval:
+  mode: on

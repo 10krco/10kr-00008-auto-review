@@ -43,3 +43,39 @@ jobs:
             --runtime-session-id "${{ github.run_id }}-${{ github.run_attempt }}" \
             --agent-runtime-arn "${{ vars.AUTO_REVIEW_AGENTCORE_RUNTIME_ARN }}" \
             --payload "$payload"
+
+# Optional separate workflow for trusted repositories. Copy into a new file.
+# on:
+#   pull_request:
+#     types: [closed]
+# permissions:
+#   contents: read
+#   id-token: write
+# jobs:
+#   outcome-evaluation:
+#     runs-on: ubuntu-latest
+#     steps:
+#       - name: Configure AWS credentials
+#         uses: aws-actions/configure-aws-credentials@REPLACE_WITH_REVIEWED_COMMIT_SHA
+#         with:
+#           role-to-assume: ${{ vars.AUTO_REVIEW_AGENTCORE_INVOKE_ROLE_ARN }}
+#           aws-region: ${{ vars.AWS_REGION }}
+#
+#       - name: Evaluate pull request outcomes
+#         env:
+#           AWS_REGION: ${{ vars.AWS_REGION }}
+#           RUNTIME_ARN: ${{ vars.AUTO_REVIEW_AGENTCORE_RUNTIME_ARN }}
+#           INSTALLATION: ${{ vars.AUTO_REVIEW_GITHUB_INSTALLATION_ID }}
+#           OWNER: ${{ github.repository_owner }}
+#           REPO: ${{ github.event.repository.name }}
+#           PR: ${{ github.event.pull_request.number }}
+#         run: |
+#           set -eu
+#           payload="$(jq -nc --arg owner "$OWNER" --arg repo "$REPO" \
+#             --argjson pr "$PR" --argjson installation "$INSTALLATION" \
+#             '{kind:"outcome_evaluation",provider:"github",owner:$owner,
+#               repo:$repo,pr_number:$pr,installation_id:$installation}')"
+#           aws bedrock-agentcore invoke-agent-runtime \
+#             --agent-runtime-arn "$RUNTIME_ARN" --content-type application/json \
+#             --cli-binary-format raw-in-base64-out --payload "$payload" result.json
+#           jq -e '.status == "completed"' result.json

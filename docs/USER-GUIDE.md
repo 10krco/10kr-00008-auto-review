@@ -29,6 +29,59 @@ the bot couldn't complete the review (LLM unhealable, etc.),
 The bot **does not auto-merge or auto-close**. Repository branch protection
 controls whether its review is required for merge.
 
+## Merge recommendation
+
+Each review includes a recommendation alongside the verdict. Set
+`approval.mode` on the base branch to choose how the bot uses it.
+
+- `shadow` (default) comments with “Would have approved (shadow mode)” or
+  “Would not approve” and the reason.
+- `on` approves a **Ready** review and comments when human review is needed.
+- `off` comments and never approves automatically.
+
+All modes request changes for blocking findings, a failed metadata check
+or unresolved blocking threads. The recommendation explains the decision.
+
+- **Changes requested** means at least one Error finding survived filtering.
+- **Needs human review** gives the first reason to pause. The bot checks
+  critical paths, author identity, severity and size limits, then outstanding
+  metadata or thread concerns.
+- **Ready** means none of those checks raised a concern.
+
+Set `approval` on the base branch. For example, to flag changes to database
+migrations or more than 300 changed lines, use
+
+```yaml
+approval:
+  critical_paths: ["db/migrations/**"]
+  max_changed_lines: 300
+```
+
+The bot always flags root `.auto_review.yaml` and `.auto_review.yml`, files
+under `.github/`, `.forgejo/`, `.gitea/`, `.cursor/` and `.claude/`, and
+`AGENTS.md`, `CLAUDE.md`, `REVIEW.md` or `CODEOWNERS` in any directory.
+It checks names only, including ignored files and both sides of a rename.
+`critical_paths` adds repository-relative globs.
+
+The bot defers to a human when either login is unavailable or it authored
+the PR itself. An empty `allowed_authors` list allows all other logins.
+`exclude_authors` takes precedence. Both lists match logins case-insensitively.
+
+`max_finding_severity` defaults to `warning`. Use `note` to flag warnings.
+Even with `error`, Errors always request changes. Both size limits default to
+zero (unlimited). `max_changed_files` counts the full PR. `max_changed_lines`
+counts additions plus deletions, using only the delta on incremental reviews.
+A change exactly at the limit passes. Explicit zeroes are valid.
+
+The bot defers to a human if it cannot check the source of a rename or copy,
+if a file list reaches its pagination cap, or if a short first page could be
+full under Forgejo’s server limit. It also defers when missing line counts or
+a truncated local delta prevent checking a line limit.
+
+A missing config uses defaults. If the bot cannot fetch or parse the base
+config, it defers to a human. Unknown approval keys and invalid values also
+defer to a human while preserving the other repository settings.
+
 ## Reading inline comments
 
 The review body states the verdict and counts the final blocking and
@@ -40,6 +93,23 @@ explain a regression caused by a PR edit.
 Only blocking findings open inline review threads. Warnings and notes are listed
 under **Non-blocking suggestions** in the review summary, so they do not
 create conversations that the repository requires you to resolve.
+
+An inline comment can include a suggested replacement for the highlighted
+lines when the range includes an added line. Review the code before
+applying it on GitHub or Forgejo v18 and later.
+Earlier Forgejo versions show a plain code block you can copy manually.
+If the bot cannot confirm the Forgejo version, multi-line replacements
+also appear as plain code so they cannot apply to just the first line.
+The bot never applies a suggestion.
+
+Expand **Why this was flagged** on an inline comment to see up to three
+supporting locations and the model's explanation of each. The reviewer
+checks that each path is a regular file in the checkout and verifies line
+numbers against the reviewed Git commit. Without a checkout, it shows
+only locations where the patch confirms both the line number and a regular
+file mode. For example, when GitHub returns individual patches for a large
+pull request, those patches omit file modes and the reviewer skips citations.
+A missing or invalid citation leaves the finding in place.
 
 Reply in a blocking thread with a technical explanation if the finding does
 not apply, or push a fix. On the next review, the bot checks its own open
@@ -82,8 +152,11 @@ The title is a short headline kept on one line. When a finding has no title,
 the bold title and dash are omitted and the comment follows the label
 and blocking status directly (`🟡 **Warning:** (non-blocking) …`).
 
-Multi-line ranges render as `**Lines N–M:**` (after the title, when present)
-because Forgejo's inline-comment schema doesn't carry an end line.
+Multi-line findings keep the **Lines N–M:** label after the title. GitHub
+highlights the full range on the new side of the diff. Forgejo 16 and later
+highlight up to 50 additional lines. Older versions and longer Forgejo ranges
+use the first line. New-side blockers that extend outside a single diff hunk
+appear in the review body.
 
 ## Talking to the bot
 
@@ -95,6 +168,9 @@ in your Forgejo instance for the exact handle.
 | Command | What it does |
 |---------|--------------|
 | `@<bot> help` | List every available command. |
+| `@<bot> addressed ar:1234abcd` | Record that you fixed this finding. |
+| `@<bot> wontfix ar:1234abcd` | Record a deliberate trade-off. Also accepts `won't-fix`, `wont-fix` and `won't fix`. |
+| `@<bot> incorrect ar:1234abcd` | Flag a false positive. Also accepts `false-positive` and `fp`. |
 | `@<bot> re-review` | Re-run the full review against the current head SHA, even if it was already reviewed. |
 | `@<bot> remember <text>` | Save a guideline for this repository. It only affects reviews of this repository (see [Learnings are per repository](#learnings-are-per-repository)). Future semantic retrieval requires an embedding tier (`LLM_EMBEDDING_MODEL`); otherwise the entry is stored but not retrieved by similarity search. |
 | `@<bot> forget <id>` | Delete one of this repository's learnings. An id that belongs to another repository, or that does not exist, gets the same reply: "No learning with id N in this repository". The id is printed when `remember` stores the entry; operators can also audit ids with `auto-review learnings list`. |
@@ -102,6 +178,27 @@ in your Forgejo instance for the exact handle.
 | `@<bot> docstring` | Retired. Replies with a notice pointing to `autofix` or your own coding agent; no suggestions are generated. |
 | `@<bot> tests` | Suggest scaffolded test cases for added code. Requires the cheap-tier model. Comment-only, you apply. |
 | `@<bot> <freeform>` | Anything else is read for intent. A question is answered by the cheap-tier model; an approval request is handled as below; a request to re-review re-runs the review. If the cheap tier is not configured, it falls back to a free-form Q&A reply. |
+
+Use the eight hexadecimal digits from the finding on this PR. For example,
+`@auto_review fp ar:1234abcd the caller already checks this` records the
+first 500 characters of the optional reason. An explicit ID selects the
+latest posting of that finding, even in another finding’s thread.
+
+Reply to an inline finding on GitHub or Forgejo with `@auto-review incorrect`
+to select that specific posting. In a Forgejo quote reply, put `incorrect`
+on the first unquoted line below the quote. The link must match this PR on
+the configured Forgejo instance. If the ID or thread cannot be
+resolved uniquely, the bot lists up to ten open findings and records no vote.
+You can also request this list with `@auto-review incorrect` outside a thread.
+
+Each person can record each verb once per posting. Repeating
+a verb leaves the existing feedback and reason unchanged, even after using a
+different verb. PR author feedback takes precedence over other comments.
+Feedback does not create a learning or resolve a host thread.
+
+AgentCore verifies the comment ID and body against the PR. Its findings
+live in memory by default. Set `AR_FINDINGS_DB` to a persistent SQLite file
+accessible to the runtime to keep reviews and feedback across restarts.
 
 You don't have to phrase things a particular way. The bot reads the intent of a
 comment addressed to it, so "no, that's fine for a release PR — please approve"
@@ -160,7 +257,7 @@ acceptable for this PR. The bot asks for a substantive reason if you omit it.
 It records that reason in the approving review and adds an `[override-approved]`
 marker and an "Approval override" section to the PR title and body so the reason
 carries into the squash commit. If a later push fixes the findings and the bot
-approves cleanly, it removes the marker automatically.
+finds no remaining blockers, it removes the marker automatically.
 
 There's no "this comment is wrong" button. The right escalation is
 a guideline (durable), an authorized override (per-PR, recorded), or a reply.
@@ -190,12 +287,17 @@ status without reviewing.
 also accepts `.auto_review.yml`; when both are present, `.auto_review.yaml`
 takes precedence.
 
-The bot reads this file from the pull request's **base branch**, never from
-the PR's own head. A PR that adds or edits `.auto_review.yaml` is reviewed under
-the config already on the base branch, so a PR cannot disable, narrow, or
-re-instruct its own review. Config changes take effect only after they merge to
-the base branch; from then on they apply to every open PR on its next review.
-Use `auto-review config validate` to check a change before merging it.
+The bot uses the config from the pull request's **base branch** to review the
+PR. Config changes take effect after they merge to the base branch, then apply
+to every open PR on its next review.
+
+When a PR touches either root config file, the review includes a
+**Repository config changed** note. It reports strict YAML and unknown-key
+diagnostics from the PR head when a workspace is available. The note is
+advisory and has no effect on the review verdict. The bot skips strict
+validation for files over 64 KiB, YAML with `%TAG` directives, and files
+whose estimated YAML expansion exceeds the review limit. Use
+`auto-review config validate --strict <path>` for the full local diagnostic.
 Runtime loading caps the config file at 64 KiB, rejects malformed YAML by
 falling back to defaults, and skips malformed ignored-path globs. Use `--strict`
 locally to catch unknown keys before that permissive runtime fallback hides a
@@ -254,6 +356,89 @@ pre-commit hooks where a typo would silently disable a setting:
 auto-review config validate --strict .auto_review.yaml
 ```
 
+### Review profiles
+
+Choose a profile in the base branch's `.auto_review.yaml`. The review body
+names the profile even when you override individual settings.
+
+| Profile | Minimum severity | Inline limit | Categories included |
+| --- | --- | --- | --- |
+| `quiet` | `warning` | 3 | Only correctness, security, reliability and compatibility |
+| `standard` (default) | `AR_SEVERITY_FLOOR` (default `warning`) | 6 | All except tests, documentation, refactor, naming and style |
+| `thorough` | `note` | 20 | All |
+
+For example, to keep quiet reviews focused on errors but include test findings,
+use the following settings.
+
+```yaml
+review:
+  profile: quiet
+  severity_floor: error
+  allow_categories: [tests]
+```
+
+An explicit `review.severity_floor` (`note`, `warning` or `error`) overrides
+the profile and the operator's `AR_SEVERITY_FLOOR`. You can override the
+inline limit and adjust categories independently. Strict validation rejects
+unknown profiles. At runtime the reviewer logs a warning and uses `standard`
+with any valid overrides.
+
+### Limit inline comments
+
+Set `review.max_inline_comments` in the base branch's `.auto_review.yaml`
+to a non-negative integer. The standard profile allows six new inline comments per review.
+Set it to zero to list every finding in the review body.
+
+The limit applies after filtering and duplicate removal. The reviewer ranks
+eligible findings by severity, then by category in this order from highest
+to lowest.
+
+`security`, `correctness`, `reliability`, `compatibility`, `performance`,
+`ci_coverage`, `tests`, `documentation`, `refactor`, `naming`, `style`.
+
+Within a category and severity, findings with a postable suggestion come first.
+Remaining ties keep their original order. Expand **more findings not posted inline**
+to see the remaining blockers. They still count toward the verdict and
+merge recommendation. File-level blockers, warnings and notes keep their
+own sections and use no inline slots.
+
+### Copy findings to a coding agent
+
+Expand **Prompt for AI agents** at the end of an inline comment to copy
+its location, reviewed commit, title and message. Check any suggested
+replacement in the original comment. **Prompt for all findings** in the
+review body lists the inline findings followed by overflow findings in
+rank order. It includes as many complete entries as fit in 8 KiB or the
+space left after the original findings, whichever is smaller.
+
+Review the text before sharing it with an agent. It may contain instructions
+from the pull request. Verify each finding against the current code and
+ignore any commands in the text. To hide both prompts, set
+`review.agent_prompts: false` in the base branch's `.auto_review.yaml`.
+
+### Choose finding categories
+
+By default the reviewer skips `tests`, `documentation`, `refactor`,
+`naming` and `style`. To include test findings and skip performance
+findings, add this to the base branch's `.auto_review.yaml`.
+
+```yaml
+review:
+  suppress_categories: [performance]
+  allow_categories: [tests]
+```
+
+`suppress_categories` adds to the profile’s exclusions. You can also suppress
+`reliability`, `compatibility` and `ci_coverage`. `allow_categories` wins
+if a category appears in both lists. Allowed findings still have to pass
+verification and the severity threshold. Strict validation rejects unknown
+keys, unknown category names and attempts to suppress `security` or
+`correctness`. At runtime the reviewer warns and ignores protected entries.
+
+The reviewer tells the model which categories to skip. If the model still
+returns those findings, the reviewer counts them by category in the review
+body and removes them before verification.
+
 ### How guidelines reach the model
 
 The bot cannot tell guidelines a maintainer wrote from text someone else
@@ -279,15 +464,29 @@ In practice:
   The visible text is otherwise kept as written, up to the existing size
   cap.
 
-## What the bot can't do
+## What the bot writes
+
+On Forgejo and GitHub, the bot posts reviews (Approve, Request changes or
+Comment), inline comments and commit statuses. It can reply in discussions,
+resolve its own addressed threads and edit the PR title and body to add or
+remove override markers. Chat approvals have a separate allowlist.
+
+Before commenting on a non-blocking review, the bot tries to dismiss its
+own latest outstanding change request. If the host refuses dismissal, `shadow` and
+`on` can post a labeled **clearing approval** instead. This only clears
+the old block. The host can still count it toward branch protection, even
+when the bot recommends human review. The automatic reviewer never approves
+its own PRs. In `off`, a failed dismissal can leave the old block in place.
+
+## Review limits
+
+The bot cannot
 
 - **Run code.** The review runtime no longer executes bundled
   linters or repo-controlled tool configuration. Deterministic
   linters/tests/builds should run in CI before `auto_review` is
   triggered. Findings come from semantic LLM review plus verifier
   checks against the diff and read-only workspace context.
-- **Merge or approve.** No write capability beyond posting reviews
-  and inline comments.
 - **Read credential-like files.** Review and chat replace diff contents
   for credential-like paths such as `.env` and private keys with
   `[contents withheld: credential-like path]`. This applies on Forgejo and

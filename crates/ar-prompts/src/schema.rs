@@ -1,4 +1,6 @@
 use std::sync::OnceLock;
+/// Closed output contract for the finding outcome judge.
+pub const ADDRESSED: &str = include_str!("../schemas/addressed.json");
 
 /// Source text of the review JSON Schema, embedded at compile time.
 const REVIEW_SCHEMA_JSON: &str = include_str!("../schemas/review.json");
@@ -168,7 +170,24 @@ mod tests {
             .collect();
         assert!(required.contains(&"title"));
         assert!(required.contains(&"category"));
+        assert!(required.contains(&"suggestion"));
+        assert!(required.contains(&"evidence"));
+        let evidence = &item["properties"]["evidence"];
+        assert_eq!(evidence["maxItems"].as_u64(), Some(3));
+        assert_eq!(
+            evidence["items"]["properties"]["note"]["maxLength"].as_u64(),
+            Some(120)
+        );
+        assert_eq!(
+            item["properties"]["suggestion"]["type"],
+            serde_json::json!(["string", "null"])
+        );
         assert_eq!(item["properties"]["title"]["type"], "string");
+        assert_eq!(item["properties"]["title"]["maxLength"].as_u64(), Some(100));
+        assert_eq!(
+            item["properties"]["message"]["maxLength"].as_u64(),
+            Some(600)
+        );
         assert_eq!(item["additionalProperties"], false);
     }
 
@@ -178,13 +197,15 @@ mod tests {
     /// every LLM call into a 400 from the API — caught the hard way during
     /// dogfooding (Review and Verification schemas both regressed).
     #[test]
-    fn every_response_schema_satisfies_openai_strict_mode() {
+    fn every_response_schema_satisfies_openai_strict_mode() -> serde_json::Result<()> {
         for (name, schema) in [
             ("review", review_schema()),
+            ("addressed", &serde_json::from_str(ADDRESSED)?),
             ("verification", verification_schema()),
         ] {
             assert_strict_mode_compatible(schema, name);
         }
+        Ok(())
     }
 
     fn assert_strict_mode_compatible(schema: &serde_json::Value, label: &str) {

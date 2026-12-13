@@ -91,6 +91,19 @@ pub enum FindingSide {
     Old,
 }
 
+/// A model-proposed location, subject to validation against the reviewed tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Evidence {
+    /// One-based line in the head revision.
+    pub line: u32,
+    /// How the cited code supports the finding.
+    pub note: String,
+    /// Repository-relative file name.
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[expect(
@@ -104,6 +117,9 @@ pub enum FindingSide {
               schemas/review.json; reordering would change emitted JSON"
 )]
 pub struct ReviewFinding {
+    /// Unabridged deduplication key when validation shortened the message.
+    #[serde(skip)]
+    pub original_message: Option<String>,
     pub path: String,
     /// One-based edit line, or zero for a proved rename or mode change on the new side.
     pub line_start: u32,
@@ -114,6 +130,11 @@ pub struct ReviewFinding {
     pub line_end: Option<u32>,
     pub severity: ReviewSeverity,
     pub message: String,
+    /// Optional supporting locations, absent in older recorded reviews.
+    #[serde(default, deserialize_with = "deserialize_evidence")]
+    pub evidence: Vec<Evidence>,
+    /// Complete new-side replacement, without Markdown fences.
+    pub suggestion: Option<String>,
     /// Short headline (8 words or fewer). Empty when the model omitted it.
     #[serde(default)]
     pub title: String,
@@ -144,6 +165,25 @@ pub struct ReviewOutput {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mermaid: String,
     pub findings: Vec<ReviewFinding>,
+}
+
+/// Treat a malformed citation as missing context, never a failed review.
+fn deserialize_evidence<'de, D>(input: D) -> Result<Vec<Evidence>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(input)?;
+    let serde_json::Value::Array(entries) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<Evidence>(entry).ok())
+        .filter(|entry| {
+            entry.line > 0 && !entry.path.is_empty() && entry.note.chars().count() <= 120
+        })
+        .take(3)
+        .collect())
 }
 
 #[cfg(test)]

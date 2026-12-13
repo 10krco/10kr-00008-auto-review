@@ -1,15 +1,17 @@
+use crate::findings;
 use crate::publication::{same_admission_state, PublicationHost};
 use crate::review_history::{InMemoryReviewHistory, PrKey, ReviewHistory};
 use alloc::sync::{Arc, Weak};
 use ar_forge::{PullRequestSummary, ReviewHost};
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
-use ar_index::{LearningsStore, VectorStore};
+use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
+use ar_review::approval::ApprovalPolicy;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
     pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_workspace, BaseRef,
-    LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError,
-    VerifyMode, WorkspaceError,
+    FindingCategory, LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs,
+    ReviewError, VerifyMode, WorkspaceError,
 };
 use async_trait::async_trait;
 use core::future::{ready, Future};
@@ -86,9 +88,15 @@ pub enum ReviewObservation {
     /// severity-floor filter); high rates point at the reasoning
     /// model hallucinating.
     Succeeded {
+        /// Posted findings in [`FindingCategory::ALL`] order.
+        category_counts: [usize; FindingCategory::ALL.len()],
         duration: Duration,
+        errors: usize,
+        estimated_cost_usd: f64,
         findings_count: usize,
+        notes: usize,
         verifier_dropped: usize,
+        warnings: usize,
     },
 }
 
@@ -254,6 +262,8 @@ impl JobDispatcher for NoOpDispatcher {
     reason = "ar-cli (commands) imports this public name; renaming it breaks that dependent"
 )]
 pub struct InlineDispatcher {
+    /// Store of published review results.
+    findings: Option<Arc<dyn FindingStore>>,
     /// Review history used for same-SHA dedup and incremental diffs.
     history: Arc<dyn ReviewHistory>,
     /// Repository host the review reads from and posts to.
@@ -274,6 +284,7 @@ impl InlineDispatcher {
     #[inline]
     pub fn new_with_host(host: Arc<dyn ReviewHost>, llm: Arc<LlmRouter>) -> Self {
         Self {
+            findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
             learnings: None,
@@ -291,12 +302,22 @@ impl InlineDispatcher {
             "",
             "",
             self.history.as_ref(),
+            self.findings.as_deref(),
             self.learnings.as_deref(),
             self.vector_store.as_deref(),
             self.observer.as_deref(),
+            true,
             input,
         )
         .await;
+    }
+
+    /// Persist successfully posted runs and findings.
+    #[inline]
+    #[must_use = "builder method returns the updated dispatcher"]
+    pub fn with_findings(mut self, findings: Arc<dyn FindingStore>) -> Self {
+        self.findings = Some(findings);
+        self
     }
 
     /// Replace the default in-memory history.
@@ -414,6 +435,10 @@ pub struct SpawningDispatcher {
     /// tmpdirs simultaneously. None = unlimited (back-compat
     /// default; small deployments and tests don't need a cap).
     concurrency_limit: Option<Arc<Semaphore>>,
+    /// Include visible reply instructions on inline comments.
+    finding_feedback_hint: bool,
+    /// Store of published review results.
+    findings: Option<Arc<dyn FindingStore>>,
     /// Forgejo base URL handed to each review job.
     forgejo_base: Arc<str>,
     /// Forgejo bot token handed to each review job.
@@ -451,9 +476,11 @@ impl SpawningDispatcher {
         let base = Arc::clone(&self.forgejo_base);
         let token = Arc::clone(&self.forgejo_token);
         let history = Arc::clone(&self.history);
+        let findings = self.findings.clone();
         let learnings = self.learnings.clone();
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
+        let finding_feedback_hint = self.finding_feedback_hint;
         let concurrency_limit = self.concurrency_limit.clone();
         let pr_queues = Arc::clone(&self.pr_queues);
         // Outer spawn returns immediately so the webhook handler can ack.
@@ -494,9 +521,11 @@ impl SpawningDispatcher {
                     &base,
                     &token,
                     history.as_ref(),
+                    findings.as_deref(),
                     learnings.as_deref(),
                     vector_store.as_deref(),
                     observer.as_deref(),
+                    finding_feedback_hint,
                     input,
                 )
                 .await;
@@ -572,8 +601,10 @@ impl SpawningDispatcher {
     ) -> Self {
         Self {
             concurrency_limit: None,
+            finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
+            findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
             learnings: None,
@@ -598,6 +629,22 @@ impl SpawningDispatcher {
     #[must_use = "builder method: returns the updated dispatcher and does nothing if dropped"]
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.concurrency_limit = Some(Arc::new(Semaphore::new(max.max(1))));
+        self
+    }
+
+    /// Control visible feedback instructions without disabling marker IDs.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_finding_feedback_hint(mut self, enabled: bool) -> Self {
+        self.finding_feedback_hint = enabled;
+        self
+    }
+
+    /// Persist successfully posted runs and findings.
+    #[inline]
+    #[must_use = "builder method returns the updated dispatcher"]
+    pub fn with_findings(mut self, findings: Arc<dyn FindingStore>) -> Self {
+        self.findings = Some(findings);
         self
     }
 
@@ -689,6 +736,8 @@ enum WorkspacePrep {
 
 /// Config, context and workspace prepared for a review.
 struct WorkspacePrepOutput {
+    /// Advisory policy, retaining failures separately from a missing config.
+    approval: Result<ApprovalPolicy, &'static str>,
     /// Files the pull request changes, computed locally alongside
     /// `raw_diff`. `Some` exactly when `raw_diff` is the local diff, so the
     /// pipeline uses neither the host's diff nor its file list (and none of
@@ -738,6 +787,7 @@ pub async fn run_review_job(
     forgejo_base: &str,
     forgejo_token: &str,
     history: &dyn ReviewHistory,
+    findings: Option<&dyn FindingStore>,
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
@@ -749,9 +799,11 @@ pub async fn run_review_job(
         forgejo_base,
         forgejo_token,
         history,
+        findings,
         learnings,
         vector_store,
         observer,
+        true,
         (job, None),
     )
     .await;
@@ -777,9 +829,11 @@ async fn run_review_input(
     forgejo_base: &str,
     forgejo_token: &str,
     history: &dyn ReviewHistory,
+    findings: Option<&dyn FindingStore>,
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
+    finding_feedback_hint: bool,
     (job, admission): ReviewInput,
 ) {
     let started_at = Instant::now();
@@ -952,6 +1006,7 @@ async fn run_review_input(
         WorkspacePrep::Ready(output) => *output,
     };
     let WorkspacePrepOutput {
+        approval,
         changed_files: local_changed_files,
         config,
         raw_diff,
@@ -1004,6 +1059,12 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
+            review: config.review(),
+            provider: forgejo.provider(),
+            finding_feedback_hint,
+            approval,
+            increment_truncated: incremental_diff.as_ref().is_some_and(|diff| diff.truncated),
+            author_login: &snapshot.author_login,
             host: &publication,
             llm,
             owner: &job.owner,
@@ -1032,7 +1093,7 @@ async fn run_review_input(
             workspace_path,
             pr_metadata_check: config.pr_metadata_check.clone(),
         },
-        incremental_diff.as_deref(),
+        incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
     )
     .await;
@@ -1054,6 +1115,11 @@ async fn run_review_input(
                 "review posted"
             );
             observe(ReviewObservation::Succeeded {
+                category_counts: outcome.category_counts,
+                errors: outcome.errors,
+                estimated_cost_usd: outcome.estimated_total_cost_usd,
+                notes: outcome.notes,
+                warnings: outcome.warnings,
                 duration: started_at.elapsed(),
                 findings_count: outcome.findings_count,
                 verifier_dropped: outcome.verifier_dropped,
@@ -1099,6 +1165,16 @@ async fn run_review_input(
     // Best-effort: a record failure just means the next review
     // will be a full one (same effective behaviour).
     if let Ok(outcome) = result.as_ref() {
+        if let Some(store) = findings {
+            findings::record(
+                store,
+                forgejo.provider(),
+                &job,
+                incremental_diff.is_some(),
+                outcome,
+            )
+            .await;
+        }
         if let Err(err) = history
             .record_with_cost(&pr_key, &job.head_sha, outcome.estimated_total_cost_usd)
             .await
@@ -1169,6 +1245,13 @@ async fn prepare_workspace_context(
         "loaded repo config"
     );
     let config = loaded.config;
+    let approval = if loaded.warning.is_some() {
+        Err("base configuration unavailable")
+    } else {
+        config
+            .approval()
+            .map_err(|_invalid| "invalid approval policy")
+    };
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
@@ -1183,6 +1266,7 @@ async fn prepare_workspace_context(
                  context"
             );
             return WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
+                approval,
                 changed_files: None,
                 config,
                 diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
@@ -1230,6 +1314,7 @@ async fn prepare_workspace_context(
     };
 
     WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
+        approval,
         changed_files,
         config,
         diff_fallback,
@@ -1329,6 +1414,12 @@ async fn local_pr_diff(
 /// naming the repository and pull request when git's output was cut at its
 /// read limit (the files after the cut are missing from the review text).
 fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
+    warn_if_truncated(job, &diff);
+    diff.text
+}
+
+/// Report incomplete local diffs to the operator.
+fn warn_if_truncated(job: &ReviewJob, diff: &LocalDiff) {
     if diff.truncated {
         tracing::warn!(
             repo = format!("{}/{}", job.owner, job.repo),
@@ -1337,7 +1428,6 @@ fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
              text, including any listed after ignored paths"
         );
     }
-    diff.text
 }
 
 /// Bounded metrics label for why a local diff was unavailable.
@@ -1416,10 +1506,13 @@ async fn incremental_review_diff(
     job: &ReviewJob,
     previous_sha: &str,
     workspace: Option<&PreparedWorkspace>,
-) -> Option<String> {
+) -> Option<LocalDiff> {
     if let Some(prepared) = workspace {
         match prepared.incremental_diff().await {
-            Ok(diff) => return Some(local_diff_text(job, diff)),
+            Ok(diff) => {
+                warn_if_truncated(job, &diff);
+                return Some(diff);
+            }
             Err(err) => {
                 tracing::info!(
                     repo = format!("{}/{}", job.owner, job.repo),
@@ -1430,7 +1523,12 @@ async fn incremental_review_diff(
             }
         }
     }
-    fetch_incremental_diff(host, job, previous_sha).await
+    fetch_incremental_diff(host, job, previous_sha)
+        .await
+        .map(|text| LocalDiff {
+            text,
+            truncated: false,
+        })
 }
 
 /// Diff between the previously reviewed SHA and the job's head, or
@@ -1662,9 +1760,11 @@ mod tests {
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
+    use ar_review::parse_repo_config_strict;
 
     use crate::sqlite_history::SqliteReviewHistory;
 
+    use core::fmt::Write as _;
     use core::str::from_utf8;
 
     use std::collections::HashMap;
@@ -1710,6 +1810,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 \"code\":\"too_large\"}],\"status\":\"406\"}";
 
     struct CannedProvider {
+        input_tokens: u32,
         responses: Mutex<Vec<String>>,
         seen: Mutex<Vec<CompleteRequest>>,
     }
@@ -1737,6 +1838,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         fn new(responses: Vec<&str>) -> Self {
             Self {
+                input_tokens: 0,
                 responses: Mutex::new(responses.into_iter().map(String::from).collect()),
                 seen: Mutex::new(Vec::new()),
             }
@@ -1755,9 +1857,17 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .unwrap_or_else(|| r#"{"summary":"ok","findings":[]}"#.to_owned());
             Ok(CompleteResponse {
                 content: next,
-                input_tokens: 0,
+                input_tokens: self.input_tokens,
                 output_tokens: 0,
             })
+        }
+
+        fn completion_model_name(&self) -> String {
+            "gpt-4o".to_owned()
+        }
+
+        fn provider_base_url(&self) -> String {
+            "https://api.openai.com/v1".to_owned()
         }
     }
 
@@ -1804,6 +1914,26 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    enum Readback {
+        Folded,
+        Shuffled,
+        Stalled,
+        #[default]
+        Unavailable,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StaleRequest {
+        ChangedHead,
+        ChangedRequest,
+        Dismissible,
+        GuardFailure,
+        Incomplete,
+        Refused,
+        ResponseLost,
+    }
+
     #[derive(Default)]
     struct RecordingReviewHost {
         /// Base-branch files served by `get_file_content`, keyed by
@@ -1815,7 +1945,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// When set, `get_compare_diff` fails with this error.
         compare_error: Option<String>,
         compare_requests: Mutex<Vec<(String, String, String, String)>>,
+        dismissals: Mutex<Vec<u64>>,
         edit_during_diff: Option<fn(&mut ar_forge::PullRequestSummary)>,
+        fail_next_guard: Mutex<bool>,
         /// When set, `get_file_content` fails with this non-404 error.
         file_error: Option<String>,
         file_requests: Mutex<Vec<(String, String)>>,
@@ -1823,6 +1955,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
+        inventory_seen: Mutex<bool>,
         /// Opt in to native publication, readback and resolution over HTTP.
         native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
@@ -1836,9 +1969,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_fetches: Mutex<usize>,
         pr_head_sha: Mutex<Option<String>>,
         pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
+        readback: Readback,
+        reject_review: bool,
         resolved_threads: Mutex<Vec<String>>,
         review_published: Notify,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
+        stale_request: Option<StaleRequest>,
         status_requests: Mutex<Vec<(String, String, String, CommitStatus)>>,
         thread_inventory_unavailable: bool,
         thread_reopened_after_resolution: bool,
@@ -1913,6 +2049,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     #[async_trait]
     impl ar_forge::ReviewHost for RecordingReviewHost {
+        async fn bot_login(&self) -> Result<String, ar_forge::HostError> {
+            Ok("review-bot".to_owned())
+        }
         async fn clone_url(&self, owner: &str, repo: &str) -> Result<String, ar_forge::HostError> {
             self.clone_url_requests
                 .lock()
@@ -1942,6 +2081,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                     release.notified().await;
                 }
             }
+            if self.reject_review {
+                return Err(ar_forge::HostError::new("review rejected"));
+            }
             self.review_requests.lock().unwrap().push((
                 owner.to_owned(),
                 repo.to_owned(),
@@ -1953,6 +2095,25 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 id: 1,
                 state: "COMMENT".to_owned(),
             })
+        }
+
+        async fn dismiss_review(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _number: u64,
+            review_id: u64,
+            _message: &str,
+        ) -> Result<(), ar_forge::HostError> {
+            assert!(self.review_requests.lock().unwrap().is_empty());
+            self.dismissals.lock().unwrap().push(review_id);
+            if self.stale_request == Some(StaleRequest::ResponseLost) {
+                return Err(ar_forge::HostError::new("response lost after dismissal"));
+            }
+            if self.stale_request == Some(StaleRequest::Refused) {
+                return Err(ar_forge::HostError::refused_dismissal("dismissal refused"));
+            }
+            Ok(())
         }
 
         async fn get_compare_diff(
@@ -2022,9 +2183,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             pr_number: u64,
         ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
+            use core::mem::take;
             let mut fetches = self.pr_fetches.lock().unwrap();
             *fetches = fetches.saturating_add(1);
             drop(fetches);
+            if take(&mut *self.fail_next_guard.lock().unwrap()) {
+                return Err(ar_forge::HostError::new("snapshot unavailable"));
+            }
             if let Some(message) = self.pr_fetch_error.as_ref() {
                 return Err(ar_forge::HostError::new(message.clone()));
             }
@@ -2034,6 +2199,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 }
             }
             Ok(ar_forge::PullRequestSummary {
+                merged: false,
+                author_login: "alice".to_owned(),
                 number: pr_number,
                 title: "title".to_owned(),
                 body: "body".to_owned(),
@@ -2072,12 +2239,53 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(vec![ar_forge::ChangedFile {
                 filename: self.changed_filename.unwrap_or("src/lib.rs").to_owned(),
                 status: "modified".to_owned(),
-                additions: 1,
-                deletions: 0,
+                additions: Some(1),
+                deletions: Some(0),
                 changes: 1,
                 patch: None,
                 previous_filename: None,
             }])
+        }
+
+        async fn list_inline_review_comments(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+        ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+            use core::future::pending;
+
+            match self.readback {
+                Readback::Unavailable => Err(ar_forge::HostError::new("listing failed")),
+                Readback::Folded => Ok(Vec::new()),
+                Readback::Stalled => pending().await,
+                Readback::Shuffled => {
+                    let requests = self.review_requests.lock().unwrap();
+                    let comments = &requests[0].3.comments;
+                    assert_eq!(comments.len(), 3);
+                    let comment =
+                        |id, author: &str, review_id, index: usize| ar_forge::InlineReviewComment {
+                            id,
+                            author: author.to_owned(),
+                            body: format!("{}\n", comments[index].body),
+                            in_reply_to: None,
+                            line: None,
+                            line_end: None,
+                            path: "src/lib.rs".to_owned(),
+                            resolved: None,
+                            review_id: Some(review_id),
+                            side: None,
+                        };
+                    Ok(vec![
+                        comment(11, "alice", 1, 0),
+                        comment(12, "review-bot", 2, 0),
+                        comment(13, "review-bot", 1, 1),
+                        comment(14, "review-bot", 1, 0),
+                        comment(15, "review-bot", 2, 2),
+                        comment(16, "alice", 1, 2),
+                    ])
+                }
+            }
         }
 
         async fn list_pr_review_comments(
@@ -2105,7 +2313,47 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
-            Ok(Vec::new())
+            if self.stale_request.is_none() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![ar_forge::PullReviewSummary {
+                body: String::new(),
+                comments_count: Some(0),
+                dismissed: false,
+                id: 22,
+                state: "REQUEST_CHANGES".to_owned(),
+                user: ar_forge::PrReviewCommentUser {
+                    is_bot: true,
+                    login: "review-bot".to_owned(),
+                },
+            }])
+        }
+
+        async fn list_pull_reviews_for_update(
+            &self,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
+        ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+            use core::mem::replace;
+            // Trigger changes at publication, after the initial inventory.
+            if !replace(&mut *self.inventory_seen.lock().unwrap(), true) {
+                return self.list_pull_reviews(owner, repo, pr_number).await;
+            }
+            match self.stale_request {
+                Some(StaleRequest::Incomplete) => {
+                    return Err(ar_forge::HostError::new("inventory incomplete"))
+                }
+                Some(StaleRequest::GuardFailure) => *self.fail_next_guard.lock().unwrap() = true,
+                Some(StaleRequest::ChangedHead) => self.set_pr_head_sha("changed"),
+                Some(StaleRequest::ChangedRequest) => {
+                    let mut reviews = self.list_pull_reviews(owner, repo, pr_number).await?;
+                    reviews[0].id = 23;
+                    return Ok(reviews);
+                }
+                _ => {}
+            }
+            self.list_pull_reviews(owner, repo, pr_number).await
         }
 
         async fn post_commit_status(
@@ -2477,7 +2725,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .unwrap();
         let llm = router_with(provider);
-        run_review_job(host, &llm, "", "", &history, None, None, None, job).await;
+        run_review_job(host, &llm, "", "", &history, None, None, None, None, job).await;
     }
 
     #[tokio::test]
@@ -2632,7 +2880,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if resolves {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2742,7 +2990,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if confirmed_revert && !reopened {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2788,8 +3036,39 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    async fn dispatched_shadow_review_only_clears_after_a_refused_dismissal() {
+        use ar_forge::ReviewEvent::{Approved, Comment};
+        for (request, dismissed, event) in [
+            (StaleRequest::Dismissible, vec![22], Some(Comment)),
+            (StaleRequest::Refused, vec![22], Some(Approved)),
+            (StaleRequest::ResponseLost, vec![22], Some(Comment)),
+            (StaleRequest::Incomplete, vec![], Some(Comment)),
+            (StaleRequest::GuardFailure, vec![], Some(Comment)),
+            (StaleRequest::ChangedHead, vec![], None),
+            (StaleRequest::ChangedRequest, vec![], Some(Comment)),
+        ] {
+            let host = Arc::new(RecordingReviewHost {
+                stale_request: Some(request),
+                ..RecordingReviewHost::default()
+            });
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(router_with(Arc::new(CannedProvider::new(vec![])))),
+            );
+            dispatcher.dispatch(job_at("head")).await;
+            let reviews = host.review_requests.lock().unwrap();
+            assert_eq!(
+                reviews.first().map(|review| &review.3.event),
+                event.as_ref()
+            );
+            assert_eq!(*host.dismissals.lock().unwrap(), dismissed);
+        }
+    }
+
+    #[tokio::test]
     async fn edit_during_diff_does_not_publish_or_record_a_stale_verdict() {
-        let edits: [fn(&mut ar_forge::PullRequestSummary); 7] = [
+        let edits: [fn(&mut ar_forge::PullRequestSummary); 8] = [
+            |pr| pr.author_login.clear(),
             |pr| pr.base.ref_name = "release".into(),
             |pr| pr.base.sha = "new-base".into(),
             |pr| pr.head.sha = "new-head".into(),
@@ -2883,7 +3162,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
             } else {
                 assert_eq!(*resolved, ["thread-1"]);
-                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
             }
         }
     }
@@ -2915,7 +3194,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
         assert_eq!(
             host.review_requests.lock().unwrap()[0].3.event,
-            ar_forge::ReviewEvent::Approved
+            ar_forge::ReviewEvent::Comment
         );
     }
 
@@ -2970,7 +3249,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if reopened {
                 ar_forge::ReviewEvent::RequestChanges
             } else {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             }
         );
         assert_eq!(reviews[0].3.comments.len(), 0);
@@ -3108,7 +3387,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("Base branch capacity is zero"));
     }
@@ -3141,7 +3420,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("capacity is zero"));
     }
@@ -3200,7 +3479,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
-        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
     }
 
     #[tokio::test]
@@ -3287,6 +3566,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 "",
                 "",
                 &InMemoryReviewHistory::new(),
+                None,
                 None,
                 None,
                 None,
@@ -3639,6 +3919,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             None,
+            None,
             ReviewJob {
                 base_sha: Some("stale-base".into()),
                 ..job_at(&pr.head_sha)
@@ -3740,6 +4021,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             None,
+            None,
             job_at(&head.sha),
         )
         .await;
@@ -3766,6 +4048,297 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
 
+    async fn review_with_ignored_config(
+        pr: &PrRepo,
+    ) -> (ar_forge::CreateReviewRequest, Option<String>) {
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_base_file(
+                "trunk",
+                ".auto_review.yaml",
+                "ignored_paths: [\".auto_review.yaml\", \".auto_review.yml\"]\n",
+            );
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Adds a new helper.","findings":[]}"#,
+        ]));
+
+        run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
+
+        let mut reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = reviews.pop().unwrap().3;
+        (posted, provider.last_user_prompt())
+    }
+
+    async fn posted_config_change_review(pr: &PrRepo) -> ar_forge::CreateReviewRequest {
+        let (posted, recorded) = review_with_ignored_config(pr).await;
+        let prompt = recorded.expect("review prompt");
+        assert!(prompt.contains("pub fn new()"), "{prompt}");
+        assert!(!prompt.contains("enabled: false"), "{prompt}");
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
+        posted
+    }
+
+    #[tokio::test]
+    async fn review_notes_ignored_config_as_only_change() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[(".auto_review.yaml", "enablde: false\n")],
+            &[],
+        );
+        let (posted, _prompt) = review_with_ignored_config(&pr).await;
+        assert!(posted.body.contains(
+            "Merge recommendation: Needs human review \u{2014} critical path `.auto_review.yaml`"
+        ));
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
+        assert!(posted.body.contains("Repository config changed"));
+        assert!(posted.body.contains("enablde"), "{}", posted.body);
+    }
+
+    #[tokio::test]
+    async fn review_notes_valid_changed_config_even_when_base_ignores_its_diff() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[
+                (".auto_review.yaml", HOSTILE_HEAD_CONFIG),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+        assert!(
+            posted.body.contains("base-branch configuration"),
+            "{}",
+            posted.body
+        );
+        assert!(posted.body.contains("after merge"), "{}", posted.body);
+        assert!(
+            posted.body.contains("No strict validation problems"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_lists_head_config_strict_errors_without_changing_approval() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[
+                (".auto_review.yaml", "enabled: [false,\n"),
+                (
+                    ".auto_review.yml",
+                    "enablde: false\npr_metadata_check:\n  enablde: true\n\"two\\n*parts*\": true\n",
+                ),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        for expected in [
+            "Repository config changed",
+            ".auto_review.yaml",
+            "Invalid YAML or configuration value",
+            ".auto_review.yml",
+            "Unknown keys",
+            "enablde",
+            "pr_metadata_check.enablde",
+            r#""two\n*parts*""#,
+        ] {
+            assert!(
+                posted.body.contains(expected),
+                "missing {expected:?}: {}",
+                posted.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_notes_comments_only_config_as_valid() {
+        let pr = pr_repo_with(
+            &[],
+            &[
+                (".auto_review.yaml", "# Use defaults\n"),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("No strict validation problems"),
+            "{}",
+            posted.body
+        );
+    }
+
+    async fn posted_yaml_review(yaml: &str) -> String {
+        let pr = pr_repo_with(
+            &[],
+            &[
+                (".auto_review.yaml", yaml),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+        posted_config_change_review(&pr).await.body
+    }
+
+    #[tokio::test]
+    async fn review_skips_yaml_tag_directives_before_parsing() {
+        for prefix in ["", "\u{feff}", "# ignored\r"] {
+            let yaml = format!("{prefix}%TAG !e! tag:example.com,2026:\n---\nenabled: true\n");
+            let body = posted_yaml_review(&yaml).await;
+            assert!(body.contains("Strict validation skipped"), "{body}");
+            assert!(body.contains("%TAG"), "{body}");
+        }
+        let malformed = posted_yaml_review("%TAGGED\n---\nenabled: true\n").await;
+        assert!(malformed.contains("Invalid YAML"), "{malformed}");
+        let body = posted_yaml_review("# %TAG in a comment\nenablde: false\n").await;
+        assert!(body.contains("enablde"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_matches_strict_validation_for_wide_integer_paths() {
+        for number in ["18446744073709551616", "-9223372036854775809"] {
+            for comment in ["", "# & and *\n"] {
+                let plain = format!("{comment}ignored_paths: [{number}]\n");
+                parse_repo_config_strict(&plain).unwrap_err();
+                let body = posted_yaml_review(&plain).await;
+                assert!(
+                    body.contains("Invalid YAML or configuration value"),
+                    "{body}"
+                );
+
+                let quoted = format!("{comment}ignored_paths: [\"{number}\"]\n");
+                parse_repo_config_strict(&quoted).unwrap();
+                let valid = posted_yaml_review(&quoted).await;
+                assert!(valid.contains("No strict validation problems"), "{valid}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_reports_typo_among_many_short_numbers() {
+        let yaml = format!(
+            "# & and * and \\ space\\\nenablde: false\nignored_paths: [{}]\n",
+            "1000,".repeat(512)
+        );
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("enablde"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_validates_only_complete_files_within_the_byte_limit() {
+        let mut yaml = format!("#{}\n", "x".repeat(64 * 1024 - 2));
+        let complete = posted_yaml_review(&yaml).await;
+        assert!(
+            complete.contains("No strict validation problems"),
+            "{complete}"
+        );
+
+        yaml.push('[');
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("65536-byte validation limit"), "{body}");
+        assert!(!body.contains("No strict validation problems"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_bounds_display_of_long_unknown_keys() {
+        let key = "\u{754c}".repeat(60);
+        let mut yaml = String::new();
+        let count: usize = 20;
+        for index in 0..count {
+            writeln!(yaml, "{index:02}{key}: true").unwrap();
+        }
+        let body = posted_yaml_review(&yaml).await;
+        assert!(
+            body.contains(&format!("00{}\u{2026}", "\u{754c}".repeat(52))),
+            "{body}"
+        );
+        assert!(body.contains("Additional unknown keys omitted"), "{body}");
+        assert!(!body.contains("19\u{754c}"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_bounds_expanded_config_before_strict_validation() {
+        assert_expansion_limited(&"x".repeat(16 * 1024)).await;
+        // Strings in ignored_paths retain the text even for plain numbers.
+        assert_expansion_limited(&format!("0.{}", "1".repeat(16 * 1024))).await;
+        // YAML joins escaped lines before deserializing the tagged number.
+        let digits = "1".repeat(8 * 1024);
+        assert_expansion_limited(&format!("!!float \"0.{digits}\\\n    {digits}\"")).await;
+        assert_expansion_limited(&format!("!!float \"0.{digits}\\\r\n  \\x31{digits}\"")).await;
+    }
+
+    async fn assert_expansion_limited(path: &str) {
+        let yaml = format!(
+            "ignored_paths:\n  - &path {path}\n{}",
+            "  - *path\n".repeat(64)
+        );
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("expanded YAML exceeds"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_omits_advisory_for_unchanged_root_config() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: [false,\n")],
+            &[
+                ("docs/.auto_review.yml", "enablde: false\n"),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            !posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_notes_root_config_renamed_away() {
+        let base_config = "enabled: true\n";
+        let (pr, _) = pr_repo_with_base_update(
+            &[(".auto_review.yaml", base_config)],
+            &[&[
+                ("docs/review-config.example", base_config),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ]],
+            &[],
+            false,
+            Some(".auto_review.yaml"),
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+        assert!(posted.body.contains(".auto_review.yaml"), "{}", posted.body);
+        assert!(
+            posted.body.contains("Removed at the PR head"),
+            "{}",
+            posted.body
+        );
+    }
+
     fn as_dyn_observer(observer: &RecordingObserver) -> &dyn ReviewObserver {
         observer
     }
@@ -3784,6 +4357,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             "",
             "",
             &InMemoryReviewHistory::new(),
+            None,
             None,
             None,
             observer.map(as_dyn_observer),
@@ -3931,6 +4505,34 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    async fn malformed_approval_defers_without_losing_guidelines() {
+        for config in [
+            "guidelines: KEEP-THIS-GUIDELINE\napproval: {max_changed_file: 1}",
+            "guidelines: KEEP-THIS-GUIDELINE\napproval: []",
+        ] {
+            let host =
+                RecordingReviewHost::default().with_base_file("trunk", ".auto_review.yaml", config);
+            let provider = Arc::new(CannedProvider::new(vec![]));
+            run_with(
+                &host,
+                Arc::clone(&provider),
+                None,
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .await;
+            assert!(provider
+                .first_request_text()
+                .contains("KEEP-THIS-GUIDELINE"));
+            let reviews = host.review_requests.lock().unwrap();
+            let body = &reviews[0].3.body;
+            assert!(
+                body.contains("Merge recommendation: Needs human review")
+                    && body.contains("invalid approval policy"),
+                "{body}"
+            );
+        }
+    }
+    #[tokio::test]
     async fn non_404_base_config_fetch_error_still_reviews() {
         let host = RecordingReviewHost {
             file_error: Some("API error 500: upstream unavailable".to_owned()),
@@ -3946,6 +4548,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await;
 
         assert_eq!(host.review_requests.lock().unwrap().len(), 1);
+        assert!(host.review_requests.lock().unwrap()[0]
+            .3
+            .body
+            .contains("base configuration unavailable"));
         let statuses = host.status_requests.lock().unwrap();
         let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
         assert_eq!(last.state, CommitStatusState::Success);
@@ -3971,6 +4577,157 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 ("trunk".to_owned(), ".auto_review.yml".to_owned()),
             ]
         );
+    }
+    #[tokio::test]
+    async fn dispatcher_records_deletion_at_its_posted_head_position() {
+        let pr = pr_repo_with(
+            &[(
+                "src/lib.rs",
+                "fn write() {\n    check_capacity();\n    check_space();\n    check_size();\n    store();\n}\n",
+            )],
+            &[(
+                "src/lib.rs",
+                "// a\n// b\n// c\n// d\nfn write() {\n    // one\n    // two\n    // three\n    // four\n    // five\n    // six\n    store();\n}\n",
+            )],
+            &[],
+        );
+        let recording = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Guard removed","findings":[{"path":"src/lib.rs","line_start":2,"line_end":3,"side":"old","severity":"error","message":"Keep the capacity check before storing."},{"path":"src/lib.rs","line_start":4,"line_end":5,"side":"old","severity":"error","message":"Check size before calling store."}]}"#,
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("findings.db");
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let host = Arc::new(recording);
+        let dispatcher = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(provider)),
+        )
+        .with_findings(Arc::new(store));
+        dispatcher.dispatch(job_at(&pr.head_sha)).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let ranges: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT line_start,line_end FROM review_findings ORDER BY line_end")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews[0].3.comments[0].old_position, Some(2));
+        assert_eq!(ranges, [(6, 6), (6, 12)]);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_binds_inline_comments_only_for_the_published_bot_review() {
+        use tokio::time::timeout;
+
+        let (pr, _) = pr_repo_with_pushes(
+            &[],
+            &[&[("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n")]],
+            &[],
+        );
+        for readback in [
+            Readback::Unavailable,
+            Readback::Folded,
+            Readback::Shuffled,
+            Readback::Stalled,
+        ] {
+            let mut host = RecordingReviewHost::default()
+                .with_head_clone_url(&pr.url)
+                .with_pr_base_sha(&pr.base_sha)
+                .with_pr_head_sha(&pr.head_sha);
+            host.readback = readback;
+            let llm = router_with(Arc::new(CannedProvider::new(vec![
+                r#"{
+                "summary":"Three blockers",
+                "findings":[
+                    {"path":"src/lib.rs","line_start":1,"severity":"error","message":"Missing a"},
+                    {"path":"src/lib.rs","line_start":2,"severity":"error","message":"Missing b"},
+                    {"path":"src/lib.rs","line_start":3,"severity":"error","message":"Missing c"}
+                ]
+            }"#,
+            ])));
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("findings.db");
+            let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+            let dispatcher = InlineDispatcher::new_with_host(Arc::new(host), Arc::new(llm))
+                .with_findings(Arc::new(store));
+            timeout(
+                Duration::from_secs(15),
+                dispatcher.dispatch(job_at(&pr.head_sha)),
+            )
+            .await
+            .expect("a stalled readback must not block publication");
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                .await
+                .unwrap();
+            let ids: Vec<Option<i64>> = sqlx::query_scalar(
+                "SELECT comment_id FROM review_findings WHERE review_id=1 ORDER BY line_start",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            match readback {
+                Readback::Unavailable | Readback::Folded | Readback::Stalled => {
+                    assert_eq!(ids, [None; 3]);
+                }
+                Readback::Shuffled => assert_eq!(ids, [Some(14), Some(13), None]),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reviews_leave_no_runs_and_store_errors_preserve_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("findings.db");
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let history = InMemoryReviewHistory::new();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut host = RecordingReviewHost::default().with_pr_head_sha(sha);
+        for expected in [None, Some(sha)] {
+            host.reject_review = expected.is_none();
+            if expected.is_some() {
+                sqlx::query("CREATE TRIGGER reject_run BEFORE INSERT ON review_runs BEGIN SELECT RAISE(ABORT, 'full'); END")
+                    .execute(&pool).await.unwrap();
+            }
+            let llm = router_with(Arc::new(CannedProvider::new(vec![
+                r#"{"summary":"looks fine","findings":[]}"#,
+            ])));
+            run_review_job(
+                &host,
+                &llm,
+                "",
+                "",
+                &history,
+                Some(&store),
+                None,
+                None,
+                None,
+                job_at(sha),
+            )
+            .await;
+            assert_eq!(
+                history
+                    .last_reviewed(&job_at(sha).pr_key())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+            let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(runs, 0);
+        }
+        assert_eq!(host.review_requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4290,6 +5047,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             None,
+            None,
             ReviewJob {
                 owner: "o".into(),
                 repo: "r".into(),
@@ -4368,16 +5126,22 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await;
 
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
-        let provider = Arc::new(CannedProvider::new(vec![
-            r#"{"summary":"looks fine","findings":[]}"#,
-        ]));
-        let llm = router_with(provider);
+        let provider = Arc::new(priced_review_with_capped_suggestions());
+        let llm = Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::<CannedProvider>::clone(&provider),
+            )
+            .with(ModelTier::Cheap, provider);
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("history.db");
         let history = SqliteReviewHistory::open(&db_path)
             .await
             .expect("sqlite history");
+        let findings = ar_index::SqliteFindingStore::open(&db_path)
+            .await
+            .expect("findings");
         history
             .record(
                 &PrKey {
@@ -4390,15 +5154,17 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .expect("record previous SHA");
 
+        let observer = RecordingObserver::default();
         run_review_job(
             &forgejo,
             &llm,
             &server.uri(),
             "tok",
             &history,
+            Some(&findings),
             None,
             None,
-            None,
+            Some(&observer),
             ReviewJob {
                 owner: "o".into(),
                 repo: "r".into(),
@@ -4412,6 +5178,61 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
 
+        let cost = assert_persisted_review(&db_path, head_sha).await;
+        assert_posted_observation(&observer, cost);
+    }
+
+    fn priced_review_with_capped_suggestions() -> CannedProvider {
+        // Fourteen distinct security suggestions fill the review body. A duplicate and
+        // the reliability suggestion beyond the cap must not inflate posted counts.
+        let line: u32 = 2;
+        let mut findings = vec![serde_json::json!({
+            "path":"src/lib.rs", "line_start":line, "severity":"error", "message":"LOCAL-FINDING"
+        })];
+        for index in [0].into_iter().chain(u8::MIN..14) {
+            findings.push(serde_json::json!({
+                "path":"src/lib.rs", "line_start":line, "severity":"warning",
+                "category":"security", "message":format!("{index}{}", "\u{1f40d}".repeat(599))
+            }));
+        }
+        findings.push(serde_json::json!({
+            "path":"src/lib.rs", "line_start":line, "severity":"warning",
+            "category":"reliability", "message":"omitted"
+        }));
+        let verdicts: Vec<_> = (0..findings.len())
+            .map(|index| serde_json::json!({"finding_index":index,"keep":true,"reasoning":"real"}))
+            .collect();
+        CannedProvider {
+            input_tokens: 1000,
+            ..CannedProvider::new(vec![
+                &serde_json::json!({"verdicts":verdicts}).to_string(),
+                &serde_json::json!({"summary":"mixed","findings":findings}).to_string(),
+            ])
+        }
+    }
+
+    fn assert_posted_observation(observer: &RecordingObserver, cost: f64) {
+        let expected = FindingCategory::ALL.map(|category| {
+            if category == FindingCategory::Security {
+                14
+            } else {
+                usize::from(category == FindingCategory::Correctness)
+            }
+        });
+        assert!(observer
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|observation| matches!(
+                observation,
+                ReviewObservation::Succeeded {
+                    category_counts, errors: 1, notes: 0, warnings: 14, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 15
+                } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
+            )));
+    }
+
+    async fn assert_persisted_review(db_path: &Path, head_sha: &str) -> f64 {
         let db_url = format!("sqlite://{}", db_path.display());
         let pr_number: i64 = 7;
         let pool = sqlx::SqlitePool::connect(&db_url)
@@ -4428,7 +5249,27 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await
         .expect("read persisted cost");
 
-        assert_eq!(cost, 0.0);
+        assert!(cost > f64::default());
+        let rows: Vec<(String, String, bool, i64, f64, String)> = sqlx::query_as(
+            "SELECT r.provider,r.head_sha,r.incremental,r.errors,r.cost_usd,f.outcome
+             FROM review_runs r JOIN review_findings f USING(review_id)
+             WHERE r.review_id=1239 AND f.path='src/lib.rs' AND f.line_start=2",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("query findings");
+        assert_eq!(
+            rows,
+            vec![(
+                "forgejo".into(),
+                head_sha.into(),
+                true,
+                1,
+                cost,
+                "pending".into()
+            )]
+        );
+        cost
     }
 
     #[tokio::test]
@@ -4669,7 +5510,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .expect("both same-head reviews must publish");
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[1].3.event, ReviewEvent::RequestChanges);
-        assert_eq!(reviews[2].3.event, ReviewEvent::Approved);
+        assert_eq!(reviews[2].3.event, ReviewEvent::Comment);
         let seen = provider.seen.lock().unwrap();
         let prompt = &seen.last().unwrap().messages;
         assert!(prompt
@@ -4839,6 +5680,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            truncated_count: 0,
+            suppressed_count: 0,
+            posted: Vec::new(),
+            category_counts: [0; FindingCategory::ALL.len()],
             findings_count: errors.saturating_add(warnings).saturating_add(notes),
             review_id: 1,
             errors,

@@ -24,6 +24,19 @@ enabled: true
 #     Test: pass
 #     Coverage: complete
 
+# By default reviews skip tests, documentation, refactor, naming and style.
+# Add categories to suppress_categories or restore them with allow_categories.
+# Allow wins on overlap. Security and correctness cannot be suppressed.
+review:
+  # quiet (warning, 3 inline), standard (operator floor, 6), thorough (note, 20).
+  profile: standard
+  # Uncomment to override the profile and AR_SEVERITY_FLOOR (note, warning, error).
+  # severity_floor: warning
+  # Override the profile limit. Use 0 to list every finding in the body.
+  # max_inline_comments: 6
+  suppress_categories: [] # e.g. [performance]
+  allow_categories: []    # e.g. [tests]
+
 # Qualitative PR metadata check. Existing repos may keep the boolean form
 # (`pr_metadata_check: true/false`). Use object form to tune individual
 # expectations while keeping the gate enabled.
@@ -77,3 +90,17 @@ ignored_paths:
 # case-insensitive.
 override_approvers:
   - "jwilger"
+
+# Zero means unlimited. Add globs to the built-in
+# sensitive paths, and use host logins (case-insensitive) for authors.
+approval:
+  # shadow reports eligibility. on approves Ready reviews. off never approves
+  # automatically. In shadow or on, a refused dismissal of the bot's stale
+  # change request can trigger an explicitly labeled clearing approval.
+  mode: shadow
+  max_finding_severity: warning
+  max_changed_lines: 0
+  max_changed_files: 0
+  critical_paths: []
+  allowed_authors: []
+  exclude_authors: []

@@ -2,9 +2,12 @@
 
 use super::*;
 use crate::dedup::RecentDeliveries;
+use crate::feedback_fixture;
 use crate::forgejo_review::recover_submissions;
 use crate::forgejo_submissions::Submissions;
+use crate::metrics::MetricsObserver;
 use crate::poller::{claim_chat_comment, ChatPoller, CommentCursor, SharedCommentCursors};
+use crate::startup::outcome_judge;
 use ar_forgejo::Client;
 use ar_llm::testing::ScriptedProvider;
 use core::future::{ready, Future};
@@ -14,7 +17,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Mutex;
 use tokio::runtime::Builder;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 use tokio::time::{advance, pause, resume, sleep, timeout};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
@@ -26,10 +29,20 @@ const RUNS: &str = "/api/v1/repos/o/r/actions/runs";
 const JOBS: &str = "/api/v1/repos/o/r/actions/runs/56/jobs";
 const PR: u64 = 7;
 const ONE: u64 = 1;
+const ROOT: u64 = 44;
+const NEXT_REVIEW: u64 = 57;
+const TWO: u64 = 2;
 const PAGE_LIMIT: u64 = 50;
 const LATE_REVIEW: u64 = 43;
 const RUN: u64 = 56;
 const WAIT: u64 = 17;
+
+#[derive(Clone, Copy)]
+enum Poll {
+    Conversation,
+    Inline,
+    OtherReview,
+}
 
 struct Fixture {
     app: axum::Router,
@@ -60,6 +73,18 @@ impl Fixture {
             self.post_event(action, draft, delivery).await.status(),
             StatusCode::ACCEPTED
         );
+    }
+
+    async fn has_reply(&self, comments: &str, text: &str) -> bool {
+        self.requests().await.iter().any(|request| {
+            request.method.as_str() == "POST"
+                && request.url.path() == comments
+                && request.body_json::<Value>().is_ok_and(|json| {
+                    json.get("body")
+                        .and_then(Value::as_str)
+                        .is_some_and(|body| body.contains(text))
+                })
+        })
     }
 
     #[expect(
@@ -431,6 +456,132 @@ async fn forgejo_webhook_admits_followup_independently_of_chat_claim() {
     .await;
 }
 
+async fn posted_finding(store: &dyn ar_index::FindingStore) -> FindingPr {
+    feedback_fixture::posted_finding(store, "forgejo", PR, ROOT).await
+}
+
+#[tokio::test]
+async fn forgejo_inline_feedback_does_not_cross_reviews_on_the_same_line() {
+    assert_forgejo_chat_comment_jobs_with_draft(
+        POLICY,
+        "@auto-review incorrect",
+        &[],
+        "Open findings: `ar:abcdef01`",
+        Some(Poll::OtherReview),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn forgejo_inline_feedback_uses_polled_thread_root() {
+    assert_forgejo_chat_comment_jobs_with_draft(
+        POLICY,
+        "@auto-review incorrect",
+        &[],
+        "Recorded: incorrect",
+        Some(Poll::Inline),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn forgejo_quoted_feedback_requires_this_instance_and_pr() {
+    for link in [
+        "https://?#issuecomment-44",
+        "https://other.example/o/r/pulls/7#issuecomment-44",
+        "{forge}/o/r/pulls/8#issuecomment-44",
+        "{forge}/o/other/pulls/7#issuecomment-44",
+        "{forge}/o/r/pulls/7#issuecomment-44oops",
+    ] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            &format!("@auto-review wrote in {link}:\n> old\nincorrect"),
+            &[],
+            "Open findings: `ar:abcdef01`",
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn forgejo_quoted_feedback_uses_anchor() {
+    assert_forgejo_chat_comment_jobs(
+        POLICY,
+        "@auto-review wrote in {forge}/o/r/pulls/7#issuecomment-44:\n> old\nincorrect",
+        &[],
+        "Recorded: incorrect",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture requires successful close and merge evaluations"
+)]
+async fn quality_counts_reconciled_outcomes_on_each_close() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let observer = MetricsObserver::new(Arc::clone(&fixture.state.metrics));
+    let judge = outcome_judge(&llm).with_observer(&observer);
+    for status in ["closed", "merged", "merged"] {
+        judge
+            .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", status)
+            .await
+            .unwrap();
+    }
+    assert!(judge
+        .evaluate_pr_outcomes(host, &store, &pr, "stale", "closed")
+        .await
+        .is_err());
+    let text = fixture.state.metrics.render();
+    assert!(text.contains("auto_review_outcome_evaluations_total{result=\"failed\"} 1\n"));
+
+    assert!(text.contains(
+        "auto_review_finding_outcomes_total{outcome=\"closed_unmerged\",severity=\"error\"} 1\n"
+    ));
+    assert!(text.contains(
+        "auto_review_finding_outcomes_total{outcome=\"not_addressed\",severity=\"error\"} 2\n"
+    ));
+    assert!(text.contains("auto_review_outcome_evaluations_total{result=\"ok\"} 3\n"));
+    assert!(text.contains("auto_review_outcome_judge_calls_total 0\n"));
+}
+
+#[tokio::test]
+async fn signed_feedback_counts_insert_once_across_delivery_paths() {
+    for poller_first in [false, true] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            "@auto-review incorrect ar:abcdef01",
+            &[],
+            "Recorded: incorrect",
+            poller_first,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn signed_forgejo_feedback_lists_open_findings_without_classification() {
+    for poller_first in [false, true] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            "@auto-review incorrect",
+            &[],
+            "Open findings: none",
+            poller_first,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn signed_forgejo_re_review_dispatches_exactly_one_job() {
     for policy in [POLICY, "automatic_review:\n  forgejo_trigger: ci\n"] {
@@ -502,7 +653,7 @@ async fn signed_forgejo_draft_re_reviews_obey_trusted_admission() {
                     body,
                     script,
                     "review",
-                    poller_first.then_some(false),
+                    poller_first.then_some(Poll::Conversation),
                     Some(allow),
                 )
                 .await;
@@ -520,7 +671,7 @@ async fn forgejo_poller_only_draft_re_review_obeys_trusted_admission() {
             "@auto-review re-review",
             &[],
             "review",
-            Some(true),
+            Some(Poll::Inline),
             Some(allow),
         )
         .await;
@@ -579,7 +730,7 @@ async fn signed_forgejo_and_poller_share_an_in_flight_re_review_route() {
     payload["comment"]["body"] = "@auto-review re-review".into();
     let comment = &payload["comment"];
     tokio::join!(
-        poll_comment(&fixture, &chat, &cursors, comment, false),
+        poll_comment(&fixture, &chat, &cursors, comment, Poll::Conversation),
         async {
             eventually(|| async {
                 fixture.requests().await.iter().any(|request| {
@@ -599,6 +750,22 @@ async fn signed_forgejo_and_poller_share_an_in_flight_re_review_route() {
     assert!(jobs.first().unwrap().base_sha.is_some());
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+async fn assert_duplicate_vote(fixture: &Fixture, comments: &str, mut payload: Value) {
+    // A new comment passes delivery deduplication but repeats the same vote.
+    let next_comment: u64 = 2048;
+    payload["comment"]["id"] = next_comment.into();
+    let response = fixture
+        .post_payload("issue_comment", payload, "same-vote")
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    eventually(|| fixture.has_reply(comments, "No new feedback recorded")).await;
+    fixture.idle().await;
+}
+
 async fn assert_forgejo_chat_comment_jobs(
     policy: &str,
     body: &str,
@@ -611,16 +778,12 @@ async fn assert_forgejo_chat_comment_jobs(
         body,
         script,
         reply,
-        poller_first.then_some(false),
+        poller_first.then_some(Poll::Conversation),
         None,
     )
     .await;
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "shared signed webhook and poller integration fixture"
-)]
 #[expect(
     clippy::indexing_slicing,
     reason = "A missing fixture entry fails this exact-shape check"
@@ -634,11 +797,20 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     body: &str,
     script: &[&str],
     reply: &str,
-    poller_only: Option<bool>,
+    poller_only: Option<Poll>,
     draft_allowed: Option<bool>,
 ) {
     let draft = Arc::new(AtomicBool::new(draft_allowed.is_some()));
     let mut fixture = Fixture::new(policy, "deadbeef", draft).await;
+    fixture.state.findings = Some(Arc::new(
+        ar_index::InMemoryFindingStore::new().await.unwrap(),
+    ));
+    let recorded = reply == "Recorded: incorrect";
+    let inline_only = matches!(poller_only, Some(Poll::Inline | Poll::OtherReview));
+    let repeat = recorded && !inline_only;
+    if recorded || inline_only || reply.starts_with("Open findings: `ar:") {
+        posted_finding(fixture.state.findings.as_deref().unwrap()).await;
+    }
     if draft_allowed.is_some() {
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
@@ -656,7 +828,7 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     Mock::given(method("POST"))
         .and(path(comments))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": reply_id})))
-        .expect(1)
+        .expect(if repeat { 2 } else { 1 })
         .mount(&fixture.server)
         .await;
     let provider = Arc::new(ScriptedProvider::new(script.to_vec()));
@@ -669,28 +841,10 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
         learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
     };
     let mut payload = comment_payload();
-    payload["comment"]["body"] = body.into();
+    payload["comment"]["body"] = body.replace("{forge}", &fixture.server.uri()).into();
     let cursors = SharedCommentCursors::default();
-    if poller_only.is_some() {
-        let comment = &payload["comment"];
-        poll_comment(
-            &fixture,
-            &chat,
-            &cursors,
-            comment,
-            poller_only == Some(true),
-        )
-        .await;
-        let key = PrKey {
-            owner: "o".into(),
-            repo: "r".into(),
-            pr_number: PR,
-        };
-        let id = comment["id"].as_u64().unwrap();
-        // Delay the signed webhook past the old 1,024-route retention limit.
-        for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
-            assert!(claim_chat_comment(&cursors, key.clone(), newer_id).await);
-        }
+    if let Some(inline) = poller_only {
+        poll_before_delayed_webhook(&fixture, &chat, &cursors, &payload, inline).await;
     }
     fixture.app = build_router(
         fixture
@@ -701,7 +855,7 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     );
     for (delivery, status) in [("first", StatusCode::ACCEPTED), ("replay", StatusCode::OK)]
         .into_iter()
-        .filter(|_| poller_only != Some(true))
+        .filter(|_| !inline_only)
     {
         let response = fixture
             .post_payload("issue_comment", payload.clone(), delivery)
@@ -717,7 +871,8 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     })
     .await;
     fixture.idle().await;
-    let expected_jobs = usize::from(draft_allowed != Some(false));
+    let expected_jobs =
+        usize::from(draft_allowed != Some(false) && (!inline_only || draft_allowed.is_some()));
     let jobs = fixture.recorder.jobs();
     assert_eq!(
         jobs.len(),
@@ -729,20 +884,47 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
         .all(|job| job.force && job.head_sha == "deadbeef"));
     assert_eq!(provider.call_count(), script.len());
     assert!(
-        fixture
-            .requests()
-            .await
-            .iter()
-            .any(|request| request.method.as_str() == "POST"
-                && request.url.path() == comments
-                && request.body_json::<Value>().unwrap()["body"]
-                    .as_str()
-                    .unwrap()
-                    .contains(reply)),
+        fixture.has_reply(comments, reply).await,
         "expected reply containing {reply:?}"
     );
+    if repeat {
+        assert_duplicate_vote(&fixture, comments, payload).await;
+    }
+    let count = usize::from(recorded);
+    assert!(fixture.state.metrics.render().contains(&format!(
+        "auto_review_finding_feedback_total{{verb=\"incorrect\"}} {count}\n"
+    )));
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "The signed comment fixture must include its numeric ID"
+)]
+async fn poll_before_delayed_webhook(
+    fixture: &Fixture,
+    chat: &crate::ChatDeps,
+    cursors: &SharedCommentCursors,
+    payload: &Value,
+    inline: Poll,
+) {
+    let comment = &payload["comment"];
+    poll_comment(fixture, chat, cursors, comment, inline).await;
+    let key = PrKey {
+        owner: "o".into(),
+        repo: "r".into(),
+        pr_number: PR,
+    };
+    let id = comment["id"].as_u64().unwrap();
+    // Delay the signed webhook past the old 1,024-route retention limit.
+    for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
+        assert!(claim_chat_comment(cursors, key.clone(), newer_id).await);
+    }
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Inline comment fixture adds fields to a JSON object"
+)]
 #[expect(
     clippy::unwrap_used,
     reason = "The Forgejo webhook fixture must complete before checking review scheduling"
@@ -752,7 +934,7 @@ async fn poll_comment(
     chat: &crate::ChatDeps,
     cursors: &SharedCommentCursors,
     comment: &Value,
-    inline: bool,
+    inline: Poll,
 ) {
     use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory as _};
     let history = Arc::new(InMemoryReviewHistory::new());
@@ -763,12 +945,30 @@ async fn poll_comment(
     };
     history.record(&key, "deadbeef").await.unwrap();
     cursors.lock().await.insert(key, CommentCursor::at(0));
-    let (conversation, reviews, thread) = if inline {
-        (
-            json!([]),
-            json!([{"id": RUN, "state": "COMMENT", "comments_count": ONE}]),
-            json!([comment]),
-        )
+    let (conversation, reviews, thread) = if matches!(inline, Poll::Inline | Poll::OtherReview) {
+        let mut reply = comment.clone();
+        reply["path"] = "a.rs".into();
+        reply["position"] = ONE.into();
+        reply["created_at"] = "2026-11-20T00:00:01Z".into();
+        let root = json!({"id":ROOT, "body":"finding", "user":{"login":"auto-review"}, "path":"a.rs","position":ONE, "created_at":"2026-11-20T00:00:00Z"});
+        if matches!(inline, Poll::OtherReview) {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/repos/o/r/pulls/7/reviews/57/comments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([reply])))
+                .mount(&fixture.server)
+                .await;
+            (
+                json!([]),
+                json!([{"id": RUN,"state":"COMMENT","comments_count":ONE},{"id":NEXT_REVIEW,"state":"COMMENT","comments_count":ONE}]),
+                json!([root]),
+            )
+        } else {
+            (
+                json!([]),
+                json!([{"id": RUN,"state":"COMMENT","comments_count":TWO}]),
+                json!([root, reply]),
+            )
+        }
     } else {
         (json!([comment]), json!([]), json!([]))
     };
@@ -1644,4 +1844,149 @@ async fn unreadable_required_actions_jobs_time_out_without_dispatch() {
     let description = statuses[1]["description"].as_str().unwrap();
     assert!(description.contains("timed out") && description.contains("re-review"));
     assert!(fixture.recorder.jobs().is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    clippy::default_numeric_fallback,
+    reason = "fixture requires a persisted finding"
+)]
+async fn forgejo_finding_reactions_and_resolution_at_close() {
+    use ar_index::FindingStore as _;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    for (endpoint, body) in [
+        ("user", json!({"login":"bot"})),
+        (
+            "repos/o/r/pulls/7/reviews",
+            json!([{"id":42,"comments_count":1}]),
+        ),
+        (
+            "repos/o/r/pulls/7/reviews/42/comments",
+            json!([{"id":ROOT,"resolver":{"login":"user"},"path":"a.rs","body":"finding"}]),
+        ),
+        (
+            "repos/o/r/issues/comments/44/reactions",
+            json!([
+                {"content":"+1","user":{"login":"user"}},
+                {"content":"heart","user":{"login":"another"}},
+                {"content":"-1","user":{"login":"user2"}},
+                {"content":"-1","user":{"login":"bot"}}
+            ]),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/{endpoint}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "1")
+                    .set_body_json(body),
+            )
+            .up_to_n_times(1)
+            .mount(&fixture.server)
+            .await;
+    }
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let observer = MetricsObserver::new(Arc::clone(&fixture.state.metrics));
+    outcome_judge(&llm)
+        .with_observer(&observer)
+        .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+        .await
+        .unwrap();
+    let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+    assert_eq!(row.outcome, "not_addressed");
+    assert_eq!(
+        (
+            row.reactions_positive,
+            row.reactions_negative,
+            row.thread_resolved
+        ),
+        (2, 1, Some(true))
+    );
+    let text = fixture.state.metrics.render();
+    for (polarity, count) in [("positive", 2), ("negative", 1)] {
+        assert!(text.contains(&format!(
+            "auto_review_finding_reactions_total{{polarity=\"{polarity}\"}} {count}\n"
+        )));
+    }
+    for (response, expected) in [
+        (ResponseTemplate::new(403), (2, 1)),
+        (ResponseTemplate::new(200).set_body_json(json!([])), (0, 0)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/comments/44/reactions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&fixture.server)
+            .await;
+        outcome_judge(&llm)
+            .with_observer(&observer)
+            .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+            .await
+            .unwrap();
+        let refreshed = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (refreshed.reactions_positive, refreshed.reactions_negative),
+            expected
+        );
+        assert_eq!(refreshed.thread_resolved, Some(true));
+        for line in text
+            .lines()
+            .filter(|line| line.starts_with("auto_review_finding_reactions_total{"))
+        {
+            assert!(fixture
+                .state
+                .metrics
+                .render()
+                .lines()
+                .any(|new| new == line));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture requires a successful verdict despite stalled sampling"
+)]
+async fn stalled_finding_reactions_do_not_delay_close_past_sampling_budget() {
+    use ar_index::FindingStore as _;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":"bot"})))
+        .mount(&fixture.server)
+        .await;
+    let requested = Arc::new(Notify::new());
+    let started = Arc::clone(&requested);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/issues/comments/44/reactions"))
+        .respond_with(move |_: &MockRequest| {
+            started.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .mount(&fixture.server)
+        .await;
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let judge = outcome_judge(&llm);
+    let evaluation = judge.evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged");
+    tokio::pin!(evaluation);
+    // Keep the clock running through real database and HTTP setup.
+    let reached = tokio::select! {
+        () = requested.notified() => true,
+        _ = &mut evaluation => false,
+    };
+    assert!(reached);
+    pause();
+    let result = timeout(Duration::from_secs(16), evaluation).await;
+    resume();
+    result.unwrap().unwrap();
+    let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+    assert_eq!(row.outcome, "not_addressed");
 }

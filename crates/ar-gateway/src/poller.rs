@@ -275,15 +275,31 @@ impl ChatPoller {
             owned_root,
             route,
         } = chat;
-        let reply_to = owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)));
+        // The legacy reply destination can span reviews at the same line.
+        // Only a root in this review can identify a feedback target.
+        #[expect(
+            clippy::rest_pattern_accessible_field,
+            reason = "All feedback verbs require a review-specific root"
+        )]
+        let reply_to = if matches!(command, ChatCommand::Feedback { .. }) {
+            owned_root
+        } else {
+            owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)))
+        };
         let id = comment.id;
         let handler = ChatHandler {
+            findings: self
+                .automatic_admission
+                .as_ref()
+                .and_then(|state| state.findings.as_deref()),
             host: self.forgejo.as_ref(),
             llm: &self.llm,
             learnings: self.learnings.as_ref(),
             dispatcher: Some(Arc::clone(&self.dispatcher)),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(id),
+            pr_author_login: None,
             owner: &key.owner,
             repo: &key.repo,
             issue_number: key.pr_number,
@@ -299,7 +315,14 @@ impl ChatPoller {
         } else {
             finish_chat_route(&self.cursors, key, id, &route, false).await;
         }
-        match handler.handle_resolved(ctx, command, selected).await {
+        match handler
+            .handle_resolved_observed(ctx, command, selected, |verb| {
+                if let Some(state) = self.automatic_admission.as_ref() {
+                    state.metrics.record_feedback(verb);
+                }
+            })
+            .await
+        {
             Ok(()) => {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.record_poll_mention_dispatched();

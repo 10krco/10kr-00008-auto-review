@@ -17,7 +17,7 @@ const THREAD_QUERIES: &str = "
                 baseRefOid headRefOid state
                 reviewThreads(first: 100, after: $after) {
                     nodes {
-                        id isResolved isOutdated path line diffSide
+                        id isResolved isOutdated path line diffSide startLine originalStartLine
                         comments(first: 1) {
                             ...CommentPage
                             nodes { originalCommit { oid } originalLine path }
@@ -91,7 +91,12 @@ struct Comment {
 impl Comment {
     /// Use only matching root coordinates on the head side. GitHub supplies
     /// the side on the thread, but no historical comparison base for LEFT.
-    fn historical_anchor(&self, path: &str, side: Option<&str>) -> Option<ReviewThreadAnchor> {
+    fn historical_anchor(
+        &self,
+        path: &str,
+        side: Option<&str>,
+        start: Option<u32>,
+    ) -> Option<ReviewThreadAnchor> {
         if side != Some("RIGHT") || self.path.as_deref() != Some(path) {
             return None;
         }
@@ -99,7 +104,10 @@ impl Comment {
         if oid.len() != 40 || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let line = self.original_line.filter(|line| *line > 0)?;
+        let line = self
+            .original_line
+            .map(|end| start.unwrap_or(end))
+            .filter(|line| *line > 0)?;
         Some(ReviewThreadAnchor::new_side(oid.clone(), line))
     }
 }
@@ -246,8 +254,12 @@ struct ReviewThread {
     is_outdated: Option<bool>,
     /// Current line, absent when GitHub cannot locate it.
     line: Option<u32>,
+    /// First line of a range at creation.
+    original_start_line: Option<u32>,
     /// Repository path referenced by this thread.
     path: String,
+    /// Current first line of a range.
+    start_line: Option<u32>,
     /// Thread identity and resolution state.
     #[serde(flatten)]
     state: ThreadState,
@@ -257,7 +269,10 @@ impl ReviewThread {
     /// Never use an outdated or original line to suppress a current finding.
     fn anchor(&self, head: Option<&str>, base: Option<&str>) -> Option<ReviewThreadAnchor> {
         let head_sha = head.filter(|sha| !sha.is_empty())?;
-        let line = self.line.filter(|line| *line > 0)?;
+        let line = self
+            .line
+            .map(|end| self.start_line.unwrap_or(end))
+            .filter(|line| *line > 0)?;
         if self.is_outdated != Some(false) {
             return None;
         }
@@ -457,7 +472,11 @@ impl<'client> ThreadClient<'client> {
         if thread.path.is_empty() {
             return Err(incomplete("missing blocking thread path"));
         }
-        let historical_anchor = root.historical_anchor(&thread.path, thread.diff_side.as_deref());
+        let historical_anchor = root.historical_anchor(
+            &thread.path,
+            thread.diff_side.as_deref(),
+            thread.original_start_line,
+        );
         let mut ids = HashSet::from([root.id]);
         let mut replies = Vec::new();
         loop {

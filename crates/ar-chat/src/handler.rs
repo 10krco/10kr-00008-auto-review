@@ -24,25 +24,30 @@
 //! - `NotMentioned`: silently returns; the gateway shouldn't have
 //!   called us in this case.
 
-use crate::command::ChatCommand;
+use crate::command::{ChatCommand, FeedbackTarget};
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use ar_forge::{CreateReviewRequest, PullRequestSummary, ReviewComment, ReviewEvent, ReviewHost};
+use ar_index::findings::{FeedbackVerb, StoredFinding};
 use ar_index::{LearningSource, LearningsStore, RepoScope};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
+use ar_prompts::markdown::{append_suggestion, escape_fences, pick_fence};
 use ar_review::config::RepoConfig;
 use ar_review::ignored::{
     extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
 };
+use ar_review::outstanding::{latest_bot_review_state, BotReviewState};
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
+#[cfg(test)]
+use core::error::Error;
 use core::future::ready;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Byte cap on the diff snippet we feed into freeform-chat prompts.
 /// Cheap-tier models tend to have smaller context windows than the
@@ -68,7 +73,7 @@ const AUTOFIX_MAX_PATCHES: usize = 5;
 
 /// System prompt for the cheap-tier autofix call.
 const AUTOFIX_SYSTEM_PROMPT: &str = "\
-You are an autofix assistant for a Forgejo pull request review bot. \
+You are an autofix assistant for a pull request review bot. \
 Given a unified diff, propose at most a handful of small, high-confidence \
 inline patches: typo fixes, dead-code removal, obvious off-by-one fixes, \
 clarifying renames, and similar mechanical changes. Skip anything that \
@@ -80,7 +85,7 @@ nothing is clearly safe.";
 /// System prompt for the cheap-tier test-scaffolding call.
 const TESTS_SYSTEM_PROMPT: &str = "\
 You scaffold unit tests for newly-added or substantially-modified \
-items in a Forgejo pull request diff. For each item that lacks test \
+items in a pull request diff. For each item that lacks test \
 coverage in the diff, propose one focused test case that exercises a \
 representative happy path or edge case. Use the language's idiomatic \
 test framework: `#[test]` + `#[cfg(test)] mod tests` for Rust, \
@@ -98,7 +103,7 @@ docstrings, ask your own coding agent. Run `@auto-review help` to see the curren
 
 /// System prompt for the cheap-tier freeform chat reply.
 const FREEFORM_SYSTEM_PROMPT: &str = "\
-You are a code-review chat assistant for Forgejo pull requests. \
+You are a code-review chat assistant for pull requests. \
 Answer the user's question about the diff concisely and accurately. \
 Cite specific line numbers from the diff when useful. If you don't \
 know the answer, say so \u{2014} don't hallucinate. Markdown is fine; \
@@ -120,6 +125,7 @@ mechanical fixes (typos, dead code, obvious off-by-ones). Capped at \
 - `tests` \u{2014} scaffold unit tests for newly-added items in the diff \
 that lack coverage. Posts a single comment with copy-pasteable test \
 cases (tests live in separate files, so no inline suggestion).
+- `addressed ar:<8 hex>`, `wontfix ar:<8 hex>`, `incorrect ar:<8 hex>` \u{2014} record feedback on this PR. Append an optional reason (500 characters). Omit the id in a finding thread to select that posting, or elsewhere to list open findings.
 - `help` \u{2014} print this message.
 
 Anything else after the mention is treated as a freeform question.";
@@ -193,28 +199,10 @@ impl CommandRoute {
     }
 }
 
-/// The bot's currently-outstanding findings on a PR, reconstructed from its
-/// most recent review.
-struct OutstandingFindings {
-    /// Whether the bot's latest review is a `REQUEST_CHANGES` (i.e. it blocks).
-    blocked: bool,
-    /// Short summaries of the substantive (inline) Error findings. Empty when
-    /// the block is a metadata-only objection.
-    error_findings: Vec<String>,
-}
-
-impl OutstandingFindings {
-    /// No outstanding findings: the bot does not block the PR.
-    fn clear() -> Self {
-        Self {
-            blocked: false,
-            error_findings: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
+    #[error("findings store: {0}")]
+    Findings(String),
     #[error("repository host: {0}")]
     Host(#[from] ar_forge::HostError),
     #[error("learnings store: {0}")]
@@ -242,6 +230,8 @@ pub struct ChatHandler<'deps> {
     /// Optional review dispatcher. When set, `ReReview` queues a
     /// fresh review job. When unset, `ReReview` just acks.
     pub dispatcher: Option<Arc<dyn JobDispatcher>>,
+    /// Posted findings shared with the review dispatcher.
+    pub findings: Option<&'deps dyn ar_index::FindingStore>,
     /// Repository host the handler reads the PR from and posts replies to.
     pub host: &'deps dyn ReviewHost,
     /// Store that `remember`, `forget` and review corrections write to.
@@ -270,12 +260,16 @@ pub struct ChatContext<'thread> {
     pub issue_number: u64,
     /// Owner of the PR's repository.
     pub owner: &'thread str,
+    /// Already loaded PR author, if available.
+    pub pr_author_login: Option<&'thread str>,
     /// Root comment id of the inline review thread the triggering
     /// comment replied in, when the command came from an inline reply.
     /// `None` for top-level PR conversation comments.
     pub reply_to_comment_id: Option<u64>,
     /// Name of the PR's repository.
     pub repo: &'thread str,
+    /// Triggering comment, distinct from its thread root.
+    pub source_comment_id: Option<u64>,
 }
 
 impl ChatContext<'_> {
@@ -380,6 +374,107 @@ impl ChatHandler<'_> {
     ) -> Result<(), ChatError> {
         let route = self.resolve_route(&ctx, &command).await;
         self.handle_resolved(ctx, command, &route).await
+    }
+
+    /// Resolve only markers posted to this PR. A rerun can repeat a marker,
+    /// so select its latest posting unless two full identities collide.
+    async fn handle_feedback(
+        &self,
+        ctx: ChatContext<'_>,
+        verb: FeedbackVerb,
+        target: FeedbackTarget,
+        reason: Option<String>,
+        recorded: impl FnOnce(FeedbackVerb),
+    ) -> Result<(), ChatError> {
+        use ar_index::findings::{Feedback, FindingKey, FindingPr};
+        let Some(store) = self.findings else {
+            return self.post(ctx, "Finding feedback is unavailable.").await;
+        };
+        let rows = store
+            .findings_for_pr(&FindingPr {
+                provider: self.host.provider().to_owned(),
+                owner: ctx.owner.to_owned(),
+                repo: ctx.repo.to_owned(),
+                pr_number: ctx.issue_number,
+            })
+            .await
+            .map_err(|error| ChatError::Findings(error.to_string()))?;
+        // Newest posting wins for a repeated finding. Distinct full IDs
+        // sharing a marker make that marker unusable for explicit selection.
+        let mut markers = HashMap::new();
+        let mut ordered = Vec::new();
+        for row in rows.iter().rev() {
+            let Some(short) = row.finding.finding_id.get(..8) else {
+                continue;
+            };
+            let latest = markers.entry(short).or_insert_with(|| {
+                ordered.push(short);
+                Some(row)
+            });
+            if latest.is_some_and(|other| other.finding.finding_id != row.finding.finding_id) {
+                *latest = None;
+            }
+        }
+        let by_comment = |parent| {
+            let mut postings = rows.iter().filter(|row| row.comment_id == Some(parent));
+            let row = postings.next()?;
+            postings.next().is_none().then_some(row)
+        };
+        let selected = match target {
+            FeedbackTarget::Invalid => None,
+            FeedbackTarget::Marker(id) => markers.get(id.as_str()).copied().flatten(),
+            FeedbackTarget::Quote(link) => self
+                .host
+                .quoted_comment_id(ctx.owner, ctx.repo, ctx.issue_number, &link)
+                .and_then(by_comment),
+            FeedbackTarget::Reply => ctx.reply_to_comment_id.and_then(by_comment),
+        };
+        let Some((id, row)) =
+            selected.and_then(|row| Some((row.finding.finding_id.get(..8)?, row)))
+        else {
+            return self.post(ctx, &feedback_help(&ordered, &markers)).await;
+        };
+        let Some(source_comment_id) = ctx
+            .source_comment_id
+            .filter(|_| !ctx.commenter_login.is_empty())
+        else {
+            return self
+                .post(ctx, "Cannot verify the source of this feedback.")
+                .await;
+        };
+        let actor_is_author = match ctx.pr_author_login {
+            Some(author) => author.eq_ignore_ascii_case(ctx.commenter_login),
+            None => self
+                .host
+                .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
+                .await?
+                .author_login
+                .eq_ignore_ascii_case(ctx.commenter_login),
+        };
+        let inserted = store
+            .record_feedback(
+                &FindingKey {
+                    pr: row.pr.clone(),
+                    finding_id: row.finding.finding_id.clone(),
+                    review_id: row.review_id,
+                },
+                &Feedback {
+                    verb,
+                    actor_login: ctx.commenter_login.to_owned(),
+                    actor_is_author,
+                    source_comment_id,
+                    reason,
+                    created_at: current_unix_seconds()?,
+                },
+            )
+            .await
+            .map_err(|error| ChatError::Findings(error.to_string()))?;
+        if !inserted {
+            return self.post(ctx, &format!("No new feedback recorded for `ar:{id}`. Each person can use each verb once per posting.")).await;
+        }
+        recorded(verb);
+        self.post(ctx, &format!("Recorded: {} for `ar:{id}`", verb.as_str()))
+            .await
     }
 
     /// `forget <id>`: remove the learning when it belongs to this PR's
@@ -519,10 +614,8 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        let outstanding = self.outstanding_findings(&ctx).await;
-
         // Nothing to override — just approve (and remember the note).
-        if !outstanding.blocked {
+        let Some(block) = self.outstanding_block(&ctx).await else {
             self.remember_correction(&ctx, correction).await?;
             self.approve(
                 &ctx,
@@ -531,7 +624,7 @@ impl ChatHandler<'_> {
             )
             .await?;
             return Ok(());
-        }
+        };
 
         // Require a substantive "why" for the override.
         let Some(reason) = self.judge_override_reason(correction).await else {
@@ -546,15 +639,18 @@ impl ChatHandler<'_> {
         };
 
         self.remember_correction(&ctx, correction).await?;
-        let caveat =
-            render_override_review_body(ctx.commenter_login, &reason, &outstanding.error_findings);
+        let error_findings: Vec<_> = block
+            .error_findings
+            .iter()
+            .map(|body| summarize_finding(body))
+            .collect();
+        let caveat = render_override_review_body(ctx.commenter_login, &reason, &error_findings);
         self.approve(&ctx, &pr.head.sha, &caveat).await?;
 
         // Stamp the reversible override marker onto the PR so a maintainer's
         // squash commit (built from the PR title/body) records the override.
         let new_title = apply_title_marker(&pr.title);
-        let section =
-            render_override_pr_section(ctx.commenter_login, &reason, &outstanding.error_findings);
+        let section = render_override_pr_section(ctx.commenter_login, &reason, &error_findings);
         let new_body = apply_body_section(&pr.body, &section);
         if let Err(error) = self
             .host
@@ -658,15 +754,31 @@ impl ChatHandler<'_> {
     ///
     /// Returns a chat error if the selected action fails.
     #[inline]
-    #[expect(
-        clippy::pattern_type_mismatch,
-        reason = "borrow the captured PR from the chosen route"
-    )]
     pub async fn handle_resolved(
         &self,
         ctx: ChatContext<'_>,
         command: ChatCommand,
         route: &CommandRoute,
+    ) -> Result<(), ChatError> {
+        self.handle_resolved_observed(ctx, command, route, |_| {})
+            .await
+    }
+
+    /// Notify the caller after a feedback insert, before posting the reply.
+    ///
+    /// # Errors
+    /// Returns a chat error if the selected action fails.
+    #[inline]
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow the captured PR from the chosen route"
+    )]
+    pub async fn handle_resolved_observed(
+        &self,
+        ctx: ChatContext<'_>,
+        command: ChatCommand,
+        route: &CommandRoute,
+        recorded: impl FnOnce(FeedbackVerb),
     ) -> Result<(), ChatError> {
         let approval = match &route.0 {
             &Route::Automatic(reply) => return self.post(ctx, reply).await,
@@ -676,6 +788,14 @@ impl ChatHandler<'_> {
             &Route::Unconfigured => return self.post(ctx, "Re-review isn't wired up here (no dispatcher configured). The next review on this PR will run when the next webhook fires.").await,
         };
         match command {
+            ChatCommand::Feedback {
+                verb,
+                target,
+                reason,
+            } => {
+                self.handle_feedback(ctx, verb, target, reason, recorded)
+                    .await?;
+            }
             ChatCommand::Help => {
                 self.post(ctx, HELP_TEXT).await?;
             }
@@ -753,7 +873,7 @@ impl ChatHandler<'_> {
             });
         if diff.trim().is_empty() {
             let msg = format!(
-                "{} can't run without a diff (none returned by Forgejo).",
+                "{} can't run without a diff (none returned by the repository host).",
                 kind.label()
             );
             self.post(ctx, &msg).await?;
@@ -862,7 +982,7 @@ impl ChatHandler<'_> {
         if diff.trim().is_empty() {
             self.post(
                 ctx,
-                "Test scaffolding can't run without a diff (none returned by Forgejo).",
+                "Test scaffolding can't run without a diff (none returned by the repository host).",
             )
             .await?;
             return Ok(());
@@ -983,42 +1103,19 @@ impl ChatHandler<'_> {
             .config
     }
 
-    /// Reconstruct the bot's currently-outstanding findings from its most
-    /// recent review on the PR. `blocked` is true when that review is a
-    /// `REQUEST_CHANGES`; `error_findings` lists the substantive (inline) Error
-    /// findings — empty when the block is a metadata-only objection (which
-    /// lives in the review body, not an inline comment). Best-effort: any API
-    /// failure degrades to "not blocked".
-    async fn outstanding_findings(&self, ctx: &ChatContext<'_>) -> OutstandingFindings {
-        let reviews = self
-            .host
-            .list_pull_reviews(ctx.owner, ctx.repo, ctx.issue_number)
-            .await
-            .unwrap_or_default();
-        let Some(review) = reviews
-            .into_iter()
-            .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(ctx.bot_login))
-            .max_by_key(|candidate| candidate.id)
-        else {
-            return OutstandingFindings::clear();
-        };
-        if !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
-            return OutstandingFindings::clear();
-        }
-        let comments = self
-            .host
-            .list_pull_review_comments(ctx.owner, ctx.repo, ctx.issue_number, review.id)
-            .await
-            .unwrap_or_default();
-        let error_findings = comments
-            .into_iter()
-            .filter(|comment| comment.body.contains("Error:"))
-            .map(|comment| summarize_finding(&comment.body))
-            .collect();
-        OutstandingFindings {
-            blocked: true,
-            error_findings,
-        }
+    /// Keep chat's best-effort behavior when the host cannot list reviews.
+    async fn outstanding_block(&self, ctx: &ChatContext<'_>) -> Option<BotReviewState> {
+        latest_bot_review_state(
+            self.host,
+            ctx.owner,
+            ctx.repo,
+            ctx.issue_number,
+            ctx.bot_login,
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|review| review.event.eq_ignore_ascii_case("REQUEST_CHANGES"))
     }
 
     /// Post `body` as a comment on the PR conversation.
@@ -1044,12 +1141,13 @@ impl ChatHandler<'_> {
                 path: patch.path.clone(),
                 body: format_suggestion_body(patch),
                 old_position: None,
+                new_line_end: None,
                 new_position: Some(patch.line),
             })
             .collect();
         let body = format!(
-            "{} posted {} suggested {}. Each is applicable inline; \
-             review and click 'Apply suggestion' on the ones you want.",
+            "{} posted {} suggested {}. Review before applying on GitHub or Forgejo v18 and later. \
+             On older Forgejo versions, copy the code manually.",
             kind.label(),
             comments.len(),
             kind.unit_plural(comments.len()),
@@ -1100,6 +1198,10 @@ impl ChatHandler<'_> {
         clippy::pattern_type_mismatch,
         reason = "classify a borrowed command without cloning the text"
     )]
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "Only the feedback variant or selected field matters here"
+    )]
     pub async fn resolve_route(
         &self,
         ctx: &ChatContext<'_>,
@@ -1112,6 +1214,7 @@ impl ChatHandler<'_> {
             &ChatCommand::ReReview => Some(DirectedIntent::ReReview),
             &ChatCommand::Autofix
             | &ChatCommand::DocstringRetired
+            | &ChatCommand::Feedback { .. }
             | &ChatCommand::Forget(_)
             | &ChatCommand::Help
             | &ChatCommand::NotMentioned
@@ -1240,6 +1343,29 @@ struct TestScaffold {
     /// Full test source the user can copy into their test file.
     #[serde(default)]
     source: String,
+}
+
+/// List unambiguous markers for open findings in most recent order.
+fn feedback_help(ordered: &[&str], markers: &HashMap<&str, Option<&StoredFinding>>) -> String {
+    let ids = ordered
+        .iter()
+        .filter_map(|short| {
+            let entry = markers.get(short).copied()??;
+            (entry.outcome == "pending" && entry.thread_resolved != Some(true))
+                .then(|| format!("`ar:{short}`"))
+        })
+        .take(10)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let notice = if markers.values().any(Option::is_none) {
+        " Some IDs are ambiguous and cannot be selected."
+    } else {
+        ""
+    };
+    format!(
+        "Specify a unique finding on this PR.{notice} Open findings: {}",
+        if ids.is_empty() { "none" } else { &ids }
+    )
 }
 
 /// Map the intent classifier's JSON output to a [`DirectedIntent`],
@@ -1508,50 +1634,11 @@ fn format_suggestion_body(patch: &AutofixPatch) -> String {
             .saturating_add(64),
     );
     if !reason.trim().is_empty() {
-        out.push_str(reason.trim());
+        out.push_str(&escape_fences(reason.trim()));
         out.push_str("\n\n");
     }
-    // Pick a fence longer than any backtick run inside the
-    // replacement, so a replacement that contains ```...``` (e.g. a
-    // markdown file diff or a bash heredoc) doesn't prematurely
-    // close the suggestion block. CommonMark requires the opening
-    // and closing fences to use the same length, and the closing
-    // fence's length must be >= the longest internal run.
-    let fence = pick_fence(&replacement);
-    out.push_str(&fence);
-    out.push_str("suggestion\n");
-    out.push_str(&replacement);
-    if !replacement.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&fence);
+    append_suggestion(&mut out, &replacement);
     out
-}
-
-/// Return a backtick fence (≥ 3 backticks) that's strictly longer
-/// than the longest backtick run inside `body`. CommonMark fenced
-/// code blocks require the closing fence's length to match the
-/// opening fence and exceed any internal backtick run.
-fn pick_fence(body: &str) -> String {
-    let max_internal = longest_backtick_run(body);
-    "`".repeat(max_internal.max(2).saturating_add(1))
-}
-
-/// Length of the longest run of consecutive backticks in `body`.
-fn longest_backtick_run(body: &str) -> usize {
-    let mut max: usize = 0;
-    let mut current: usize = 0;
-    for ch in body.chars() {
-        if ch == '`' {
-            current = current.saturating_add(1);
-            if current > max {
-                max = current;
-            }
-        } else {
-            current = 0;
-        }
-    }
-    max
 }
 
 /// Extract paths for inline suggestions from visible sections of the diff.
@@ -1723,6 +1810,8 @@ mod tests {
             pr_number: u64,
         ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
             Ok(ar_forge::PullRequestSummary {
+                merged: false,
+                author_login: "alice".to_owned(),
                 number: pr_number,
                 title: "title".to_owned(),
                 body: "body".to_owned(),
@@ -1908,8 +1997,326 @@ mod tests {
         }
     }
 
+    async fn feedback_fixture(
+        repeated: bool,
+    ) -> Result<ar_index::InMemoryFindingStore, Box<dyn Error>> {
+        use ar_index::{
+            findings::{Finding, FindingKey, FindingPr, ReviewRun},
+            FindingStore as _,
+        };
+        let store = ar_index::InMemoryFindingStore::new().await?;
+        for (repo, pr_number, review_id, id) in [
+            ("widgets", 42, 1, "abcdef01"),
+            ("widgets", 43, 2, "deadbeef"),
+            ("other", 42, 3, "ffeeddaa"),
+            ("widgets", 42, 4, "001122330"),
+            ("widgets", 42, 5, "001122331"),
+        ]
+        .into_iter()
+        .chain(repeated.then_some(("widgets", 42, 6, "abcdef01")))
+        {
+            let run = ReviewRun {
+                pr: FindingPr {
+                    provider: "forgejo".into(),
+                    owner: "alice".into(),
+                    repo: repo.into(),
+                    pr_number,
+                },
+                review_id,
+                head_sha: "head".into(),
+                posted_at: 10,
+                incremental: false,
+                findings_posted: 1,
+                errors: 1,
+                warnings: 0,
+                notes: 0,
+                verifier_dropped: 2,
+                cost_usd: 0.015,
+            };
+            let findings = [Finding {
+                finding_id: format!("{id:0<32}"),
+                fp_anchor: "anchor".into(),
+                fp_text: "text".into(),
+                path: "a.rs".into(),
+                line_start: 1,
+                line_end: Some(2),
+                severity: "error".into(),
+                category: "correctness".into(),
+                title: "issue".into(),
+                message_excerpt: "short".into(),
+            }];
+            store.record_findings(&run, &findings).await?;
+            store
+                .set_comment_id(
+                    &FindingKey {
+                        pr: run.pr.clone(),
+                        finding_id: format!("{id:0<32}"),
+                        review_id,
+                    },
+                    review_id.saturating_add(100),
+                )
+                .await?;
+        }
+        Ok(store)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert stored outcomes while propagating fixture errors"
+    )]
+    async fn feedback_reply_selects_the_original_posting_unless_overridden(
+    ) -> Result<(), Box<dyn Error>> {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        for (body, selected) in [
+            ("@auto-review incorrect", 1),
+            ("@auto-review incorrect ar:abcdef01", 6),
+        ] {
+            let store = feedback_fixture(true).await?;
+            let host = RecordingReviewHost::default();
+            let handler = ChatHandler {
+                findings: Some(&store),
+                host: &host,
+                llm: &Router::new(),
+                learnings: &InMemoryLearningsStore::new(),
+                dispatcher: None,
+            };
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(999),
+                        reply_to_comment_id: Some(101),
+                        ..ctx()
+                    },
+                    crate::parse_chat_command(body, "auto-review"),
+                )
+                .await?;
+            let rows = store
+                .findings_for_pr(&FindingPr {
+                    provider: "forgejo".into(),
+                    owner: "alice".into(),
+                    repo: "widgets".into(),
+                    pr_number: 42,
+                })
+                .await?;
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.outcome == "dismissed_incorrect")
+                    .map(|row| row.review_id)
+                    .collect::<Vec<_>>(),
+                [selected]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn feedback_infers_only_a_local_reply_without_an_explicit_marker(
+    ) -> Result<(), Box<dyn Error>> {
+        for (parent, body, recorded) in [
+            (Some(101), "@auto-review incorrect", true),
+            (
+                None,
+                "@auto-review wrote in junk#issuecomment-101:\nincorrect",
+                false,
+            ),
+            (Some(102), "@auto-review incorrect", false),
+            (Some(103), "@auto-review incorrect", false),
+            (Some(101), "@auto-review incorrect ar:deadbeef", false),
+            (Some(101), "@auto-review incorrect ar:abc", false),
+            (Some(102), "@auto-review incorrect ar:abcdef01", true),
+            (
+                None,
+                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101:
+> note
+incorrect ar:deadbeef",
+                false,
+            ),
+            (
+                None,
+                "@auto-review wrote in https://git/o/r/pulls/42#issuecomment-101oops:
+> note
+incorrect",
+                false,
+            ),
+        ] {
+            let store = feedback_fixture(false).await?;
+            let host = RecordingReviewHost::default();
+            let handler = ChatHandler {
+                findings: Some(&store),
+                host: &host,
+                llm: &Router::new(),
+                learnings: &InMemoryLearningsStore::new(),
+                dispatcher: None,
+            };
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(999),
+                        reply_to_comment_id: parent,
+                        ..ctx()
+                    },
+                    crate::parse_chat_command(body, "auto-review"),
+                )
+                .await?;
+            let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+            let reply = &replies.last().ok_or("missing reply")?.3;
+            let expected = if recorded {
+                "Recorded: incorrect for `ar:abcdef01`"
+            } else {
+                "Open findings: `ar:abcdef01`"
+            };
+            if !reply.contains(expected) {
+                return Err(format!("{parent:?} {body}: {reply}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert replies while propagating fixture errors"
+    )]
+    async fn feedback_only_acknowledges_new_rows() -> Result<(), Box<dyn Error>> {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        let store = feedback_fixture(false).await?;
+        let host = RecordingReviewHost::default();
+        let handler = ChatHandler {
+            findings: Some(&store),
+            host: &host,
+            llm: &Router::new(),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        let pr = FindingPr {
+            provider: "forgejo".into(),
+            owner: "alice".into(),
+            repo: "widgets".into(),
+            pr_number: 42,
+        };
+        for (source, verb, expected, outcome) in [
+            (6, "addressed", "Recorded: addressed", "addressed"),
+            (7, "wontfix", "Recorded: wontfix", "dismissed_wont_fix"),
+            (
+                8,
+                "addressed",
+                "No new feedback recorded",
+                "dismissed_wont_fix",
+            ),
+            (
+                7,
+                "wontfix",
+                "No new feedback recorded",
+                "dismissed_wont_fix",
+            ),
+        ] {
+            let command = crate::parse_chat_command(
+                &format!("@auto-review {verb} ar:abcdef01"),
+                "auto-review",
+            );
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(source),
+                        pr_author_login: Some("Alice"),
+                        ..ctx()
+                    },
+                    command,
+                )
+                .await?;
+            let rows = store.findings_for_pr(&pr).await?;
+            let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+            let reply = &replies.last().ok_or("missing reply")?.3;
+            assert!(reply.starts_with(expected), "{reply}");
+            assert_eq!(rows.first().ok_or("missing row")?.outcome, outcome);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert replies while propagating fixture errors"
+    )]
+    async fn feedback_only_changes_the_referenced_finding_on_this_pr() -> Result<(), Box<dyn Error>>
+    {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        let store = feedback_fixture(false).await?;
+        let host = RecordingReviewHost::default();
+        let handler = ChatHandler {
+            findings: Some(&store),
+            host: &host,
+            llm: &Router::new(),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        let pr = FindingPr {
+            provider: "forgejo".into(),
+            owner: "alice".into(),
+            repo: "widgets".into(),
+            pr_number: 42,
+        };
+        for (source, body) in [
+            (1, "incorrect ar:deadbeef"),
+            (2, "addressed ar:ffeeddaa"),
+            (3, "wontfix"),
+            (5, "addressed ar:00112233"),
+            (4, "fp ar:ABCDEF01 already safe"),
+        ] {
+            let command = crate::parse_chat_command(&format!("@auto_review {body}"), "auto-review");
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(source),
+                        ..ctx()
+                    },
+                    command,
+                )
+                .await?;
+            let [row, first, second]: [_; 3] = store
+                .findings_for_pr(&pr)
+                .await?
+                .try_into()
+                .map_err(|_rows| "three rows")?;
+            assert_eq!(first.outcome, "pending");
+            assert_eq!(second.outcome, "pending");
+            let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+            let reply = &replies.last().ok_or("missing reply")?.3;
+            if source == 4 {
+                assert_eq!(reply, "Recorded: incorrect for `ar:abcdef01`");
+                assert_eq!(row.outcome, "dismissed_incorrect");
+                assert_eq!(row.outcome_source.as_deref(), Some("feedback"));
+                assert_eq!(row.outcome_reason.as_deref(), Some("already safe"));
+            } else {
+                assert!(reply.contains("ar:abcdef01"), "{reply}");
+                assert!(!reply.contains("ar:00112233"), "{reply}");
+                assert!(reply.contains("ambiguous"), "{reply}");
+                assert!(!reply.contains("deadbeef") && !reply.contains("ffeeddaa"));
+                assert_eq!(row.outcome, "pending");
+            }
+        }
+        for (repo, pr_number) in [("widgets", 43), ("other", 42)] {
+            let foreign = FindingPr {
+                provider: "forgejo".into(),
+                owner: "alice".into(),
+                repo: repo.into(),
+                pr_number,
+            };
+            let [row]: [_; 1] = store
+                .findings_for_pr(&foreign)
+                .await?
+                .try_into()
+                .map_err(|_rows| "foreign row")?;
+            assert_eq!(row.outcome, "pending");
+        }
+        Ok(())
+    }
+
     fn ctx() -> ChatContext<'static> {
         ChatContext {
+            pr_author_login: None,
+            source_comment_id: None,
             owner: "alice",
             repo: "widgets",
             issue_number: 42,
@@ -1949,6 +2356,7 @@ mod tests {
         let learnings = InMemoryLearningsStore::new();
         let llm = Router::new();
         let handler = ChatHandler {
+            findings: None,
             host: &host,
             llm: &llm,
             learnings: &learnings,
@@ -1983,6 +2391,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2015,6 +2424,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2055,6 +2465,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2112,6 +2523,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2149,6 +2561,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2169,6 +2582,7 @@ mod tests {
         let (_server, forgejo, learnings, llm) = setup().await;
         // No mock mounted: any POST would fail. Verifies we don't try.
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2204,6 +2618,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2259,6 +2674,7 @@ mod tests {
             seen: Arc::clone(&seen),
         });
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2309,6 +2725,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2318,6 +2735,50 @@ mod tests {
             .handle(ctx(), ChatCommand::ReReview)
             .await
             .expect("ok");
+    }
+
+    #[test]
+    fn host_neutral_chat_prompts() {
+        for prompt in [
+            AUTOFIX_SYSTEM_PROMPT,
+            TESTS_SYSTEM_PROMPT,
+            FREEFORM_SYSTEM_PROMPT,
+        ] {
+            assert!(prompt.contains("pull request"));
+            assert!(!prompt.contains("Forgejo"));
+            assert!(!prompt.contains("GitHub"));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn host_neutral_missing_diff_replies() {
+        let host = RecordingReviewHost {
+            diff: Some(""),
+            ..Default::default()
+        };
+        let router = Router::new().with(ModelTier::Cheap, Arc::new(ConstantEmbedder));
+        let learnings = InMemoryLearningsStore::new();
+        let handler = ChatHandler {
+            findings: None,
+            host: &host,
+            llm: &router,
+            learnings: &learnings,
+            dispatcher: None,
+        };
+
+        for command in [ChatCommand::Autofix, ChatCommand::TestScaffolds] {
+            handler.handle(ctx(), command).await.expect("chat assist");
+        }
+        let comments = host.comments.lock().expect("recorded replies");
+        let replies: Vec<_> = comments.iter().map(|comment| comment.3.as_str()).collect();
+        assert_eq!(
+            replies,
+            [
+                "Autofix can't run without a diff (none returned by the repository host).",
+                "Test scaffolding can't run without a diff (none returned by the repository host).",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2339,6 +2800,7 @@ mod tests {
         let router = Router::new().with(ModelTier::Cheap, cheap);
         let learnings = InMemoryLearningsStore::new();
         let handler = ChatHandler {
+            findings: None,
             host: &host,
             llm: &router,
             learnings: &learnings,
@@ -2407,6 +2869,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2460,6 +2923,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2504,6 +2968,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2586,6 +3051,7 @@ mod tests {
             seen: Arc::clone(&seen),
         });
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2643,6 +3109,7 @@ mod tests {
             seen: Arc::clone(&seen),
         });
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2678,6 +3145,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -2730,6 +3198,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2783,6 +3252,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2853,6 +3323,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2938,6 +3409,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -2996,6 +3468,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -3054,6 +3527,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -3091,6 +3565,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -3174,6 +3649,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -3203,6 +3679,7 @@ mod tests {
             .mount(&server)
             .await;
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &llm,
             learnings: &learnings,
@@ -3261,6 +3738,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,
@@ -3415,41 +3893,21 @@ mod tests {
         assert!(body.trim_end().ends_with("````"));
     }
 
-    #[test]
-    fn pick_fence_default_is_three_backticks() {
-        // Plain replacement with no internal backticks → standard
-        // 3-backtick fence (preserves prior behaviour for the
-        // common case).
-        assert_eq!(pick_fence("plain code"), "```");
-        assert_eq!(pick_fence("code with `single` backticks"), "```");
-    }
-
-    #[test]
-    fn pick_fence_grows_one_longer_than_internal_run() {
-        assert_eq!(pick_fence("a ``` b"), "````");
-        assert_eq!(pick_fence("a ```` b"), "`````");
-    }
-
-    #[test]
-    fn longest_backtick_run_counts_consecutive_only() {
-        assert_eq!(longest_backtick_run("no backticks"), 0);
-        assert_eq!(longest_backtick_run("`a`"), 1);
-        assert_eq!(longest_backtick_run("``code``"), 2);
-        assert_eq!(longest_backtick_run("```hi``` and ``"), 3);
-        // Non-consecutive runs don't merge.
-        assert_eq!(longest_backtick_run("`` x ``"), 2);
-    }
-
     /// Contract: every user-facing `ChatCommand` variant must appear as a
     /// backticked literal in `HELP_TEXT`. The exhaustive match in
     /// `keyword_for` means adding a new variant fails to compile until
     /// you decide whether it's user-facing and, if so, what string the
     /// help block should advertise.
     #[test]
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "Only the feedback variant or selected field matters here"
+    )]
     fn help_text_documents_every_user_facing_command() {
         fn keyword_for(cmd: &ChatCommand) -> Option<&'static str> {
             match *cmd {
                 ChatCommand::Help => Some("help"),
+                ChatCommand::Feedback { verb, .. } => Some(verb.as_str()),
                 ChatCommand::Remember(_) => Some("remember"),
                 ChatCommand::Forget(_) => Some("forget"),
                 ChatCommand::ReReview => Some("re-review"),
@@ -3463,6 +3921,9 @@ mod tests {
         }
 
         let all = [
+            crate::parse_chat_command("@auto-review addressed", "auto-review"),
+            crate::parse_chat_command("@auto-review wontfix", "auto-review"),
+            crate::parse_chat_command("@auto-review incorrect", "auto-review"),
             ChatCommand::Help,
             ChatCommand::Remember(String::new()),
             ChatCommand::Forget(0),
@@ -3495,7 +3956,9 @@ mod tests {
             // missing). Catches drift like "rename keyword in HELP_TEXT
             // but forget to teach the parser".
             let invocation = match *cmd {
-                ChatCommand::Remember(_) => format!("@auto_review {kw} sample text"),
+                ChatCommand::Feedback { .. } | ChatCommand::Remember(_) => {
+                    format!("@auto_review {kw} sample text")
+                }
                 ChatCommand::Forget(_) => format!("@auto_review {kw} 1"),
                 ChatCommand::Autofix
                 | ChatCommand::DocstringRetired
@@ -3510,6 +3973,7 @@ mod tests {
             let same_family = matches!(
                 (cmd, &parsed),
                 (ChatCommand::Help, ChatCommand::Help)
+                    | (ChatCommand::Feedback { .. }, ChatCommand::Feedback { .. })
                     | (ChatCommand::Remember(_), ChatCommand::Remember(_))
                     | (ChatCommand::Forget(_), ChatCommand::Forget(_))
                     | (ChatCommand::ReReview, ChatCommand::ReReview)
@@ -3652,6 +4116,7 @@ mod tests {
             .await;
 
         let handler = ChatHandler {
+            findings: None,
             host: &forgejo,
             llm: &router,
             learnings: &learnings,

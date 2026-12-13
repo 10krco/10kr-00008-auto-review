@@ -214,3 +214,82 @@ async fn failed_user_lookup_is_an_error() {
 
     assert!(error.message().contains("401"), "{error}");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public wire contract with mock server"
+)]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "JSON values are untyped fixture numbers"
+)]
+async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
+    let suggestion = "check\n\n````suggestion\nfix ```\n````";
+    let literal = "check\n\n````text\nfix ```\n````";
+    let quoted = "check\n\n<!-- auto-review:finding v1 id=0123456789abcdef0123456789abcdef a=0123456789ab t=0123456789ab -->\n\n<details><summary>\u{1f916} Prompt for AI agents</summary>\n\n````text\nMessage: Example\n```suggestion\nquoted\n```\n````\n\n</details>";
+    for (version, end, ranged, original, body) in [
+        ("15.0.1", 52, false, quoted, quoted),
+        ("15.0.1", 52, false, suggestion, literal),
+        ("16.0.0", 52, true, suggestion, suggestion),
+        ("18.0.0", 52, true, suggestion, suggestion),
+        ("unknown", 52, false, suggestion, literal),
+        ("", 52, false, suggestion, literal),
+        ("18.0.0", 53, false, suggestion, literal),
+        ("unknown", 2, false, suggestion, suggestion),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/version"))
+            .respond_with(if version.is_empty() {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"version":version}))
+            })
+            .mount(&server)
+            .await;
+        let comment = if ranged {
+            json!({"path":"x","body":body,"new_position":2,"extra_lines_count":50})
+        } else {
+            json!({"path":"x","body":body,"new_position":2})
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"id":99,"state":"COMMENT"})),
+            )
+            .mount(&server)
+            .await;
+        let client = Client::new(&server.uri(), "tok").expect("client");
+        let request = ar_forge::CreateReviewRequest {
+            body: "review".into(),
+            event: ar_forge::ReviewEvent::Comment,
+            commit_id: "head".into(),
+            comments: vec![ar_forge::ReviewComment {
+                path: "x".into(),
+                body: original.into(),
+                new_position: Some(2),
+                new_line_end: Some(end),
+                old_position: None,
+            }],
+        };
+        client
+            .create_review("o", "r", 7, &request)
+            .await
+            .expect("review submitted");
+        let requests = server.received_requests().await.expect("wire requests");
+        let posted = requests
+            .last()
+            .expect("POST")
+            .body_json::<serde_json::Value>()
+            .expect("review JSON");
+        assert_eq!(
+            posted,
+            json!({
+                "body":"review","event":"COMMENT","commit_id":"head","comments":[comment]
+            }),
+            "Forgejo version {version:?}, end {end}"
+        );
+    }
+}
