@@ -699,6 +699,69 @@ mod policy {
     };
     use core::slice::from_ref;
 
+    #[derive(Clone, Copy)]
+    enum Change {
+        ApprovalWithoutDismissalRights,
+        DuringApproval,
+        DuringPrRead,
+        DuringThreadScan,
+    }
+
+    async fn mount_review_inventory(
+        server: &MockServer,
+        reviews: &'static str,
+        inventory: &[serde_json::Value],
+        initial: Option<(&[serde_json::Value], Change)>,
+        refused: bool,
+    ) {
+        if refused {
+            Mock::given(method("POST"))
+                .and(path(format!("{reviews}/{}/dismissals", u64::MAX)))
+                .respond_with(ResponseTemplate::new(403))
+                .mount(server)
+                .await;
+        }
+        if let Some((first, change)) = initial {
+            let reads: u64 = match change {
+                Change::DuringThreadScan => 1,
+                Change::DuringPrRead => 2,
+                Change::DuringApproval | Change::ApprovalWithoutDismissalRights => 3,
+            };
+            Mock::given(method("GET"))
+                .and(path(reviews))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", first.len().to_string())
+                        .set_body_json(first),
+                )
+                .up_to_n_times(reads)
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(reviews))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", inventory.len().to_string())
+                    .set_body_json(inventory),
+            )
+            .mount(server)
+            .await;
+        for review in inventory {
+            Mock::given(method("GET"))
+                .and(path(format!("{reviews}/{}/comments", review["id"])))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":u64::MAX})),
+            )
+            .mount(server)
+            .await;
+    }
+
     // Digest of the standard fixture title and body, with the title byte length prefixed.
     fn policy_review(id: u64, recommendation: &str) -> serde_json::Value {
         serde_json::json!({
@@ -722,7 +785,7 @@ mod policy {
         commenter: &'static str,
         config: &'static str,
         inventory: &[serde_json::Value],
-        initial: Option<&[serde_json::Value]>,
+        initial: Option<(&[serde_json::Value], Change)>,
         update: Option<(&str, &str, &str)>,
     ) -> (String, serde_json::Value) {
         let server = MockServer::start().await;
@@ -757,41 +820,9 @@ mod policy {
         mount_base_config(&server, config).await;
         mount_thread_inventory_identity(&server).await;
         let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
-        if let Some(first) = initial {
-            Mock::given(method("GET"))
-                .and(path(reviews))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .insert_header("x-total-count", first.len().to_string())
-                        .set_body_json(first),
-                )
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("GET"))
-            .and(path(reviews))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("x-total-count", inventory.len().to_string())
-                    .set_body_json(inventory),
-            )
-            .mount(&server)
-            .await;
-        for review in inventory {
-            Mock::given(method("GET"))
-                .and(path(format!("{reviews}/{}/comments", review["id"])))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":u64::MAX})),
-            )
-            .mount(&server)
-            .await;
-        ChatHandler {
+        let refused = matches!(initial, Some((_, Change::ApprovalWithoutDismissalRights)));
+        mount_review_inventory(&server, reviews, inventory, initial, refused).await;
+        let handled = ChatHandler {
             findings: None,
             host: &forgejo,
             llm: &llm,
@@ -802,12 +833,32 @@ mod policy {
             ctx_with(commenter),
             parse_chat_command("@auto-review please approve", "auto-review"),
         )
-        .await
-        .expect("handle approval");
+        .await;
+        assert_eq!(handled.is_err(), refused, "{handled:?}");
         let received = server.received_requests().await.expect("requests");
         let mut writes = received.iter().filter(|req| req.method.as_str() == "POST");
         let response = writes.next().expect("chat must respond");
-        assert!(writes.next().is_none(), "expected exactly one response");
+        if matches!(
+            initial,
+            Some((
+                _,
+                Change::DuringApproval | Change::ApprovalWithoutDismissalRights
+            ))
+        ) {
+            assert_eq!(response.url.path(), reviews);
+            let dismissal = writes.next().expect("withdraw the exact new approval");
+            assert_eq!(
+                dismissal.url.path(),
+                format!("{reviews}/{}/dismissals", u64::MAX)
+            );
+        }
+        if refused {
+            let warning = writes.next().expect("warn the maintainer");
+            assert!(warning.url.path().ends_with("/comments"));
+            assert!(String::from_utf8_lossy(&warning.body)
+                .contains(&format!("withdraw approval {}", u64::MAX)));
+        }
+        assert!(writes.next().is_none(), "unexpected extra response");
         (
             response.url.path().to_owned(),
             response.body_json().expect("response"),
@@ -872,7 +923,7 @@ mod policy {
             "carol",
             "approval: {mode: on}",
             &[policy_review(1, "Ready"), policy_review(2, reason)],
-            Some(&[policy_review(1, "Ready")]),
+            Some((&[policy_review(1, "Ready")], Change::DuringThreadScan)),
             None,
         )
         .await;
@@ -1073,5 +1124,43 @@ mod policy {
         let (endpoint, response) =
             chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
         assert!(endpoint.ends_with("/comments"), "{response}");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON review fixture")]
+    async fn chat_policy_rechecks_a_dismissal_during_final_pr_read() {
+        let mut withdrawn = policy_review(1, "Ready");
+        withdrawn["dismissed"] = true.into();
+        let (endpoint, response) = policy_with_first_read(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            from_ref(&withdrawn),
+            Some((&[policy_review(1, "Ready")], Change::DuringPrRead)),
+            None,
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON review fixture")]
+    async fn chat_policy_dismisses_only_its_new_receipt_if_source_withdrawn_during_write() {
+        let mut withdrawn = policy_review(1, "Ready");
+        withdrawn["dismissed"] = true.into();
+        for change in [
+            Change::DuringApproval,
+            Change::ApprovalWithoutDismissalRights,
+        ] {
+            let _result = policy_with_first_read(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                from_ref(&withdrawn),
+                Some((&[policy_review(1, "Ready")], change)),
+                None,
+            )
+            .await;
+        }
     }
 }

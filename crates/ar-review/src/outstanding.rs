@@ -56,8 +56,8 @@ pub(super) enum DismissFailure {
 pub enum RecordedRecommendation {
     /// A negative recommendation, including the recorded reasons.
     Declined(String),
-    /// Exact positive recommendation from a submitted review.
-    Ready,
+    /// ID of the submitted review that recorded Ready.
+    Ready(u64),
 }
 
 /// Lookup and dismissal errors are separate from review submission.
@@ -236,7 +236,7 @@ pub fn latest_bot_recommendation(
                 && verdict
                     == ready_verdict(&pr.base.ref_name, &pr.base.sha, &pr.title, &pr.body) =>
         {
-            Some(RecordedRecommendation::Ready)
+            Some(RecordedRecommendation::Ready(review.id))
         }
         value
             if value.starts_with("Changes requested \u{2014} ")

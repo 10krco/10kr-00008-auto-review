@@ -277,6 +277,10 @@ review records a SHA-256 digest of the title and description. Request a new
 review if any of these fields change or an older review lacks this information.
 For a negative recommendation the bot replies with the recorded reasons.
 
+If the recommendation changes during approval, the bot tries to withdraw
+the approval it just submitted. If withdrawal fails, a maintainer should
+check that approval before merging.
+
 To override the recommendation, approve through chat in `shadow` or `off`
 mode, or request approval of your own PR, your Forgejo or GitHub login must
 be listed under `override_approvers` in the base branch's `.auto_review.yaml`.

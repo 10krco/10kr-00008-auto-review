@@ -292,48 +292,52 @@ impl ChatHandler<'_> {
         ctx: &ChatContext<'_>,
         head_sha: &str,
         body: &str,
-    ) -> Result<(), ChatError> {
+    ) -> Result<u64, ChatError> {
         let request = CreateReviewRequest {
             body: body.to_owned(),
             commit_id: head_sha.to_owned(),
             event: ReviewEvent::Approved,
             comments: Vec::new(),
         };
-        self.host
+        let review = self
+            .host
             .create_review(ctx.owner, ctx.repo, ctx.issue_number, &request)
             .await?;
-        Ok(())
+        Ok(review.id)
     }
 
-    /// The PR may have changed during the thread and recommendation reads.
+    /// Forge APIs cannot atomically condition an approval on a prior review.
+    /// Reconcile once, and only withdraw the exact receipt this call created.
     async fn approve_under_policy(
         &self,
         ctx: ChatContext<'_>,
         pr: &PullRequestSummary,
+        source: u64,
     ) -> Result<(), ChatError> {
-        let current = self
-            .host
-            .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
-            .await?;
-        if current.draft
-            || current.state != "open"
-            || current.merged
-            || current.title != pr.title
-            || current.body != pr.body
-            || current.author_login != pr.author_login
-            || current.head.sha != pr.head.sha
-            || current.base.ref_name != pr.base.ref_name
-            || current.base.sha != pr.base.sha
-        {
-            return self
-                .post(
-                    ctx,
-                    "The PR changed while I was checking it. Please request a new review.",
-                )
-                .await;
+        if !self.policy_still_current(ctx, pr, source).await {
+            return self.post(ctx, "The PR or recommendation changed or could not be verified. Please request a new review.").await;
         }
-        self.approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
+        let receipt = self
+            .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
+            .await?;
+        let clear = self
+            .host
+            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
             .await
+            .is_ok_and(|threads| threads.is_empty());
+        if clear && self.policy_still_current(ctx, pr, source).await {
+            return Ok(());
+        }
+        let reason = "I could no longer verify the Ready recommendation after submission. Please request a new review.";
+        if let Err(error) = self
+            .host
+            .dismiss_review(ctx.owner, ctx.repo, ctx.issue_number, receipt, reason)
+            .await
+        {
+            self.post(ctx,&format!("I couldn't withdraw approval {receipt} after its authorization became uncertain. A maintainer should check it before merging.")).await?;
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Cheap-tier intent classification for a directed comment. Defaults to
@@ -646,22 +650,15 @@ impl ChatHandler<'_> {
             .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
             .await
             .ok();
-        if policy_request {
-            let recommendation = self
-                .host
-                .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
-                .await
-                .ok()
-                .and_then(|reviews| latest_bot_recommendation(&reviews, ctx.bot_login, &pr));
-            let reply = match recommendation {
-                Some(RecordedRecommendation::Ready) => None,
-                Some(RecordedRecommendation::Declined(reason)) => Some(format!("I can't approve. Merge recommendation: {reason}")),
-                _ => Some("I can't verify a Ready recommendation for the current PR. Please request a new review.".to_owned()),
-            };
-            if let Some(reason) = reply {
-                return self.post(ctx, &reason).await;
+        let source = if policy_request {
+            match self.policy_recommendation(ctx, &pr).await {
+                Some(RecordedRecommendation::Ready(id)) => Some(id),
+                Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
+                _ => return self.post(ctx, "I can't verify a Ready recommendation for the current PR. Please request a new review.").await,
             }
-        }
+        } else {
+            None
+        };
 
         let Some(threads) = thread_inventory else {
             self.post(
@@ -677,8 +674,8 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        if policy_request {
-            return self.approve_under_policy(ctx, &pr).await;
+        if let Some(id) = source {
+            return self.approve_under_policy(ctx, &pr, id).await;
         }
         self.handle_override(ctx, correction, &pr).await
     }
@@ -1192,6 +1189,47 @@ impl ChatHandler<'_> {
         .ok()
         .flatten()
         .filter(|review| review.event.eq_ignore_ascii_case("REQUEST_CHANGES"))
+    }
+
+    /// Only a complete inventory establishes the current decision.
+    async fn policy_recommendation(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+    ) -> Option<RecordedRecommendation> {
+        let reviews = self
+            .host
+            .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok()?;
+        latest_bot_recommendation(&reviews, ctx.bot_login, pr)
+    }
+
+    /// Check the source last so a withdrawal during the PR read takes effect.
+    async fn policy_still_current(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+        source: u64,
+    ) -> bool {
+        let Ok(current) = self
+            .host
+            .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+        else {
+            return false;
+        };
+        !current.draft
+            && current.state == "open"
+            && !current.merged
+            && current.title == pr.title
+            && current.body == pr.body
+            && current.author_login == pr.author_login
+            && current.head.sha == pr.head.sha
+            && current.base.ref_name == pr.base.ref_name
+            && current.base.sha == pr.base.sha
+            && self.policy_recommendation(ctx, pr).await
+                == Some(RecordedRecommendation::Ready(source))
     }
 
     /// Post `body` as a comment on the PR conversation.
