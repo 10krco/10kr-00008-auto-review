@@ -1,11 +1,11 @@
 //! Bot-owned blocking review threads through both GitHub review hosts.
 
-use ar_forge::{OwnedReviewThread, ReviewHost, ReviewThreadAnchor, ReviewThreadRevision};
+use ar_forge::{DiffSide, OwnedReviewThread, ReviewHost, ReviewThreadAnchor, ReviewThreadRevision};
 use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "Bearer installation-token";
@@ -86,10 +86,19 @@ fn at_current_line(mut thread: Value, side: &str) -> Value {
         row.extend([
             ("diffSide".to_owned(), json!(side)),
             ("isOutdated".to_owned(), json!(false)),
-            ("line".to_owned(), json!(LINE)),
+            ("line".to_owned(), json!(LINE + 1)),
+            ("startLine".to_owned(), json!(LINE)),
         ]);
     }
     thread
+}
+
+fn historical_range(id: &str, comments: &Value, start: u32) -> Value {
+    let mut node = at_current_line(thread(id, false, comments), "RIGHT");
+    if let Some(row) = node.as_object_mut() {
+        row.insert("originalStartLine".to_owned(), json!(start));
+    }
+    node
 }
 
 fn threads(nodes: Vec<Value>, count: usize, next: Option<&str>) -> Value {
@@ -279,11 +288,11 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
     let historical_comment = |id: &str, parent: Option<&str>, line: Option<u32>, file: &str| {
         json!({"id": id, "body": BLOCKER, "author": {"__typename": "Bot", "databaseId": BOT_ID},
             "replyTo": parent.map(|parent_id| json!({"id": parent_id})),
-            "originalCommit": {"oid": ORIGINAL}, "originalLine": line, "path": file})
+            "originalCommit": {"oid": ORIGINAL}, "originalLine": line.map(|n| n.saturating_add(1)), "path": file})
     };
     let root = historical_comment("root", None, Some(ORIGINAL_LINE), "src/lib.rs");
     let comments = connection(vec![root], 1, None);
-    let mut outdated = at_current_line(thread("outdated", false, &comments), "RIGHT");
+    let mut outdated = historical_range("outdated", &comments, ORIGINAL_LINE);
     outdated
         .as_object_mut()
         .ok_or("outdated thread fixture")?
@@ -322,7 +331,7 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         threads(
             vec![
                 outdated,
-                at_current_line(thread("current", false, &comments), "RIGHT"),
+                historical_range("current", &comments, ORIGINAL_LINE),
                 at_current_line(thread("left", false, &comments), "LEFT"),
                 at_current_line(thread("missing", false, &missing), "RIGHT"),
                 at_current_line(thread("mismatched", false, &mismatched), "RIGHT"),
@@ -368,6 +377,7 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         .and_then(Value::as_str)
         .ok_or("inventory query text")?;
     assert!(query.contains("originalCommit { oid } originalLine path"));
+    assert!(query.contains("path line diffSide startLine originalStartLine"));
     Ok(())
 }
 
@@ -527,6 +537,145 @@ async fn resolve_refuses_unowned_roots_and_requires_positive_confirmation() -> T
             .await
             .is_err());
         server.verify().await;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use JSON wire numbers and Result for setup"
+)]
+#[tokio::test]
+async fn both_hosts_list_inline_review_comments_across_pages() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        let host = review_host(&server, per_repository).await?;
+        let first: Vec<_> = (1..=100)
+            .map(|id| {
+                json!({"id": id, "body": "finding", "path": "lib.rs", "line": 12,
+                    "side":"RIGHT", "start_line": 9, "user": {"login": "bot"}, "pull_request_review_id": 7})
+            })
+            .collect();
+        let second = vec![
+            json!({"id": 101, "body": "reply", "path": "lib.rs", "line": 9, "side":"LEFT",
+                "start_line": null, "user": {"login": "human"}, "in_reply_to_id": 1,
+                "pull_request_review_id": 8}),
+            json!({"id": 102, "body": "outdated", "path": "old.rs", "line": null,
+                "start_line": null, "original_line": 2, "user": null}),
+        ];
+        for (page, rows) in [("1", first), ("2", second)] {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/5/comments"))
+                .and(header("authorization", TOKEN))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let rows = host.list_inline_review_comments("o", "r", 5).await?;
+        assert_eq!(rows.len(), 102);
+        let root = rows.first().ok_or("missing root")?;
+        assert_eq!(root.id, 1);
+        assert_eq!(root.body, "finding");
+        assert_eq!(root.author, "bot");
+        assert_eq!(root.path, "lib.rs");
+        assert_eq!((root.line, root.line_end), (Some(9), Some(12)));
+        assert_eq!(root.review_id, Some(7));
+        assert_eq!(root.in_reply_to, None);
+        assert_eq!(root.resolved, None);
+        let reply = rows.get(100).ok_or("missing reply")?;
+        assert_eq!((reply.line, reply.line_end), (root.line, None));
+        assert_eq!(root.side, Some(DiffSide::New));
+        assert_eq!(reply.side, Some(DiffSide::Old));
+        assert_eq!(reply.in_reply_to, Some(1));
+        assert_eq!(reply.author, "human");
+        let outdated = rows.last().ok_or("missing outdated")?;
+        assert_eq!((outdated.line, outdated.line_end), (None, None));
+        assert_eq!(outdated.author, "");
+        assert_eq!(outdated.side, None);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use Result for setup"
+)]
+#[tokio::test]
+async fn inline_review_comments_distinguish_full_and_capped_last_page() -> TestResult {
+    const PAGES: u32 = 30;
+    const ROWS: u32 = 100;
+    for capped in [true, false] {
+        let server = MockServer::start().await;
+        let host = installation_host(&server)?;
+        for page in 1..=PAGES {
+            let rows: Vec<_> = (0..ROWS)
+                .map(|id| json!({"id": (page - 1) * ROWS + id + 1, "body":"ok", "path":"a"}))
+                .collect();
+            let link = if page < PAGES || capped {
+                format!(
+                    r#"<https://api.github.com/comments?page={}>; rel="next""#,
+                    page + 1
+                )
+            } else {
+                r#"<https://api.github.com/comments?page=29>; rel="prev""#.to_owned()
+            };
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/5/comments"))
+                .and(query_param("page", page.to_string()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("link", link)
+                        .set_body_json(rows),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let result = host.list_inline_review_comments("o", "r", 5).await;
+        if capped {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?.len(), 3000);
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use Result for setup"
+)]
+#[tokio::test]
+async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        let host = review_host(&server, per_repository).await?;
+        let first = vec![json!({"content":"heart","user":{"login":"alice"}}); 100];
+        let second = vec![json!({"content":"-1","user":{"login":"bob"}})];
+        for (page, rows) in [("1", first), ("2", second)] {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/comments/123/reactions"))
+                .and(header("authorization", TOKEN))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let reactions = host.list_comment_reactions("o", "r", 123).await?;
+        assert_eq!(reactions.len(), 101);
+        let last = reactions.last().ok_or("missing reaction")?;
+        assert_eq!(last.user_login, "bob");
+        assert_eq!(last.content, "-1");
     }
     Ok(())
 }

@@ -15,10 +15,11 @@ maintenance.
 | `webhook` | Forgejo webhook registration, auditing, deletion, and smoke tests. |
 | `config` | Repository `.auto_review.yaml` validation. |
 | `review` | One-off review execution. |
+| `outcomes` | Evaluate findings on a closed or merged pull request. |
 | `bench` | Fixture benchmark commands. |
 | `ops` | Operational diagnostics and status. |
 | `history` | Review-history maintenance. |
-| `learnings` | Learning-store audit and deletion. |
+| `learnings` | Audit, assign and delete learnings. |
 
 ## Bootstrap commands
 
@@ -51,26 +52,97 @@ auto-review ops status --gateway-url https://reviewer.example.com
 |---|---|
 | `config validate` | Parses `.auto_review.yaml`; add `--strict` to reject unknown top-level keys. |
 | `learnings list` | Lists every persistent learning with its repository and origin PR, optionally as JSON. |
+| `learnings assign` | Assigns one learning or every unscoped learning to a repository. |
 | `learnings forget` | Deletes one learning by id, in any repository. |
 | `history reset-pr` | Clears the last-reviewed SHA for one PR so the next review is fresh. |
-| `history purge` | Deletes review-history rows older than N days. |
+| `history purge` | Deletes history and review runs older than N days, including their findings and feedback. Set `--history-db` or `AR_HISTORY_DB`. Use `--findings-db` or `AR_FINDINGS_DB` to override `findings.db` beside history. Use `:memory:` to skip the findings file. Flags take literal paths and override the corresponding environment settings, which trim surrounding whitespace. |
+
+### Review statistics
+
+```sh
+auto-review stats --repo owner/repo --provider github --since 30d
+auto-review stats --findings-db /srv/auto-review/findings.db --json
+```
+
+By default, `stats` reads all retained reviews from the gateway's SQLite
+findings file. Use `--provider forgejo` or `--provider github`, a case-insensitive
+`--repo owner/repo`, and a positive number of days such as `--since 30d`.
+Filters combine. The time window includes reviews posted at or after the
+cutoff, with their current outcomes, feedback and reactions.
+
+`--json` emits one object with the same values as the text report.
+
+| Field | Meaning |
+|---|---|
+| `reviews`, `findings_posted` | Number of review runs and total posted findings. |
+| `findings_per_review` | Mean and median across all runs, including those with zero findings. |
+| `addressed_rate` | Fraction addressed on merged PRs, excluding pending and unknown outcomes. Includes `overall`, `by_severity` and `by_category`. |
+| `outcomes`, `feedback`, `reactions` | Counts by outcome, feedback verb and reaction polarity across the entire selection. |
+| `cost_usd` | Total, mean and nearest-rank p95 review cost. `per_addressed_finding` divides total cost by addressed findings in the merged group. |
+
+Outcome counts reflect the stored verdicts. After a PR reopens and merges
+at a different commit, the addressed rates and cost per addressed finding
+exclude older automated verdicts until reevaluation. Human feedback remains
+applicable across commits.
+
+Empty groups produce empty maps. Numeric totals, averages and rates with
+no data are zero. See [storage and retention](./OPERATIONS.md#review-statistics).
+DynamoDB reporting is deferred.
 
 ### Learnings
 
 Learnings are scoped to one repository, written as lowercased `owner/repo`.
 `learnings list` prints each learning's repository and the PR it was taught
-on; the text table shows `-` for either when it is unknown, and `--json` emits
-`repo` and `origin_pr` as `null`. Two flags narrow the list, and they cannot be
-combined:
+on. The table shows `repo=unscoped` for a missing or malformed scope and
+`pr=-` for an unknown PR. With `--json`, each line is an object with `repo`
+and `origin_pr` set to `null` when unknown. Choose at most one filter.
 
 | Flag | Lists |
 |---|---|
 | `--repo OWNER/REPO` | Only learnings of that repository. The value is matched case-insensitively. |
 | `--unscoped` | Only legacy learnings with no repository. Reviews never retrieve these, and the gateway logs their count once at startup. |
 
-`learnings forget --id N` is the operator path and removes any learning,
+For `list` and `assign`, select one store with `--learnings-db PATH` (or
+`AR_LEARNINGS_DB`) or `--learnings-dynamodb-table TABLE`. Unset
+`AR_LEARNINGS_DB` before selecting DynamoDB.
+
+```bash
+auto-review learnings assign --id 12 --repo owner/repo
+auto-review learnings assign --all-unscoped --repo owner/repo
+```
+
+Assignment changes only the repository. Use `--force` with `--id` to reassign
+a scoped learning. Bulk assignment skips scoped learnings and rejects
+`--force`. [Audit the store before migration](./OPERATIONS.md#assign-legacy-learnings).
+
+`learnings forget --id N` is the SQLite operator path and removes any learning,
 including unscoped ones. The chat `forget` command only removes learnings of
 the repository it is posted in.
+
+## Backfill finding outcomes
+
+Run the command where the gateway's persistent findings database is accessible.
+Use the base repository's owner and name with the same capitalization as
+the recorded reviews.
+
+```sh
+auto-review outcomes evaluate --provider forgejo --repo o/r --pr 42
+auto-review outcomes evaluate --provider github --repo o/r --pr 42
+```
+
+Set `FORGEJO_BASE_URL` and `AR_FORGEJO_TOKEN` for Forgejo. For GitHub, set
+`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`, plus `GITHUB_API_URL` for a
+custom endpoint. Set `AR_FINDINGS_DB` or use the gateway default of
+`findings.db` beside the history database (`AR_HISTORY_DB` or the default
+state directory). An in-memory store cannot be backfilled.
+
+The command reads the closed PR's final head, updates findings and prints
+one count per outcome, including human dismissals. It uses the gateway's
+optional `LLM_CHEAP_MODEL` settings and `AR_OUTCOME_MAX_JUDGED` budget
+(default 50 per PR, 0 skips model calls). With no Cheap model, touched findings
+remain unknown and eligible for backfill after a model is configured.
+Set `AR_OUTCOME_EVALUATION=0`
+to disable automatic evaluation on close. Manual backfills remain available.
 
 ## Debugging and benchmarks
 

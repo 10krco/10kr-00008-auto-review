@@ -8,18 +8,21 @@ use crate::types::{
     ChangedFile, CommitStatus, CreateReviewRequest, CreateWebhookRequest, CreatedWebhook,
     PrReviewComment, PullRequestSummary, PullReviewSummary, WebhookSummary,
 };
-use crate::{cap_for_error, host_error, probe};
+use crate::{cap_error_prefix, cap_for_error, host_error, probe, ERROR_BODY_LIMIT};
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::time::Duration;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 use url::{form_urlencoded, Url};
 
 #[expect(
@@ -46,6 +49,38 @@ const PAGINATION_MAX_PAGES: u32 = 100;
 /// behaviour is deterministic regardless of server-side defaults
 /// (which can be tuned per-instance via `app.ini`).
 const PAGINATION_PAGE_SIZE: usize = 50;
+
+/// Forgejo accepts a count of additional lines, never an absolute end.
+#[derive(Serialize)]
+struct ForgejoComment<'request> {
+    /// Rendered finding.
+    body: Cow<'request, str>,
+    /// Only present on hosts supporting native ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_lines_count: Option<u32>,
+    /// Start of the range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_position: Option<u32>,
+    /// Deleted line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_position: Option<u32>,
+    /// Repository-relative file.
+    path: &'request str,
+}
+
+/// Forgejo review submission.
+#[derive(Serialize)]
+struct ForgejoReview<'request> {
+    /// Summary.
+    body: &'request str,
+    /// File comments.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<ForgejoComment<'request>>,
+    /// Revision being reviewed.
+    commit_id: &'request str,
+    /// Review verdict.
+    event: ar_forge::ReviewEvent,
+}
 
 /// Forgejo REST client.
 ///
@@ -86,8 +121,12 @@ pub enum Error {
     Api { status: u16, body: String },
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("API error {status}: {body} [incomplete response]")]
+    IncompleteResponse { status: u16, body: String },
     #[error("invalid base URL: {0}")]
     InvalidBaseUrl(String),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -143,6 +182,47 @@ impl Client {
             .await
     }
 
+    /// One recursive page per revision. An exact match is positive
+    /// evidence even on a truncated page. Missing entries prove nothing.
+    async fn blob_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Option<BTreeMap<String, (String, String)>> {
+        #[derive(Deserialize)]
+        struct Tree {
+            tree: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(rename = "type")]
+            kind: String,
+            mode: String,
+            path: String,
+            sha: String,
+        }
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/git/trees/{sha}?recursive=true"
+            ))
+            .ok()?;
+        let page: Tree = json_get(&self.http, url).await.ok()?;
+        let mut files = BTreeMap::new();
+        for entry in page.tree {
+            if entry.kind == "blob"
+                && matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
+                && matches!(entry.sha.len(), 40 | 64)
+                && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && entry.sha.bytes().any(|byte| byte != b'0')
+                && files.insert(entry.path, (entry.sha, entry.mode)).is_some()
+            {
+                return None;
+            }
+        }
+        Some(files)
+    }
+
     /// Probe the server version once, retrying on transport, HTTP, or timeout errors.
     async fn cached_server_version(&self) -> Result<&str, Error> {
         let version = self
@@ -173,6 +253,27 @@ impl Client {
             .map_err(|()| Error::InvalidBaseUrl("failed to set clone password".into()))?;
         Ok(url.to_string())
     }
+    /// The web route takes two dots for direct tree comparisons.
+    async fn compare_range(&self, owner: &str, repo: &str, range: &str) -> Result<String, Error> {
+        let url = self
+            .base
+            .join(&format!("{owner}/{repo}/compare/{range}.diff"))?;
+        let resp = self
+            .http
+            .get(url)
+            .header(ACCEPT, "text/plain")
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: cap_for_error(&body),
+            });
+        }
+        Ok(body)
+    }
 
     /// Create a review on a pull request, optionally with inline line comments.
     ///
@@ -188,8 +289,24 @@ impl Client {
         n: u64,
         req: &CreateReviewRequest,
     ) -> Result<CreatedReview, Error> {
+        use ar_forge::ReviewHost as _;
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/{n}/reviews"))?;
-        json_post(&self.http, url, req).await
+        let ranges = req
+            .comments
+            .iter()
+            .any(|comment| extra_lines(comment).is_some())
+            && self.capabilities().await.multi_line_comments;
+        let review = ForgejoReview {
+            body: &req.body,
+            commit_id: &req.commit_id,
+            event: req.event,
+            comments: req
+                .comments
+                .iter()
+                .map(|comment| forgejo_comment(comment, ranges))
+                .collect(),
+        };
+        json_post(&self.http, url, &review).await
     }
 
     /// Register a webhook on a repository so it POSTs PR events to
@@ -260,7 +377,7 @@ impl Client {
         let url = self.url(&format!(
             "repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))?;
-        let status = json_patch(&self.http, url, &Req { body }).await?;
+        let status = json_status(self.http.patch(url), &Req { body }).await?;
         if status == reqwest::StatusCode::NO_CONTENT {
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -310,24 +427,8 @@ impl Client {
         base: &str,
         head: &str,
     ) -> Result<String, Error> {
-        let url = self
-            .base
-            .join(&format!("{owner}/{repo}/compare/{base}...{head}.diff"))?;
-        let resp = self
-            .http
-            .get(url)
-            .header(ACCEPT, "text/plain")
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&body),
-            });
-        }
-        Ok(body)
+        self.compare_range(owner, repo, &format!("{base}...{head}"))
+            .await
     }
 
     /// Fetch a file's raw contents from the repo at `ref_` (a branch, tag, or
@@ -1031,6 +1132,45 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        #[derive(serde::Serialize)]
+        struct Dismiss<'text> {
+            message: &'text str,
+        }
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
+            ))
+            .map_err(|error| host_error(&error))?;
+        json_status(self.http.post(url), &Dismiss { message })
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                #[derive(serde::Deserialize)]
+                struct Denial {
+                    message: String,
+                }
+                if let Error::Api { status: 403, body } = error {
+                    let denied = serde_json::from_str::<Denial>(&body)
+                        .is_ok_and(|reason| reason.message == "Must be repo admin");
+                    let detail = format!("API error 403: {body}");
+                    if denied {
+                        return ar_forge::HostError::refused_dismissal(detail);
+                    }
+                    return ar_forge::HostError::new(detail);
+                }
+                host_error(&error)
+            })
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -1056,6 +1196,19 @@ impl ar_forge::ReviewHost for Client {
         self.edit_issue_comment(owner, repo, comment_id, body)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        // A short first page can still be full on a server with a lower limit.
+        if count > 0 && count < PAGINATION_PAGE_SIZE {
+            return match timeout(crate::PROBE_TIMEOUT, self.review_inventory_page_limit()).await {
+                Ok(Ok(limit)) => count >= limit,
+                Ok(Err(_)) | Err(_) => true,
+            };
+        }
+        usize::try_from(PAGINATION_MAX_PAGES)
+            .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
     }
 
     #[inline]
@@ -1097,6 +1250,44 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        let diff = self
+            .compare_range(owner, repo, &format!("{base}..{head}"))
+            .await;
+        let mut path_evidence = HashMap::new();
+        if let (Some(before), Some(after)) = (
+            self.blob_page(owner, repo, base).await,
+            self.blob_page(owner, repo, head).await,
+        ) {
+            for (path, blob) in before {
+                if let Some(current) = after.get(&path) {
+                    let evidence = if current == &blob {
+                        ar_forge::PathEvidence::Unchanged
+                    } else if (current.1 == "120000") != (blob.1 == "120000") {
+                        ar_forge::PathEvidence::WholeFile
+                    } else {
+                        ar_forge::PathEvidence::Changed
+                    };
+                    path_evidence.insert(path, evidence);
+                }
+            }
+        }
+        // Tree evidence is independent of rendering. Without an inventory
+        // an unavailable patch cannot prove the absence of other changes.
+        Ok(ar_forge::OutcomeDiff {
+            diff: diff.unwrap_or_default(),
+            inventory: None,
+            path_evidence,
+        })
+    }
+
+    #[inline]
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -1130,6 +1321,93 @@ impl ar_forge::ReviewHost for Client {
         self.list_changed_files(owner, repo, pr_number)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        // Forgejo returns the complete reaction list for a comment.
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/issues/comments/{comment_id}/reactions"
+            ))
+            .map_err(|error| host_error(&error))?;
+        json_get(&self.http, url)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Row {
+            body: String,
+            extra_lines_count: Option<u64>,
+            id: u64,
+            #[serde(alias = "old_position")]
+            original_position: Option<u64>,
+            path: String,
+            position: Option<u64>,
+            resolver: Option<IgnoredAny>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let reviews = self
+            .review_submission_inventory(owner, repo, pr_number)
+            .await?;
+        let mut comments = Vec::new();
+        for review in reviews {
+            if review.comments_count == Some(0) {
+                continue;
+            }
+            // Only the review list is paginated. Each review returns all its comments.
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{}/comments",
+                    review.id
+                ))
+                .map_err(|error| host_error(&error))?;
+            let rows: Vec<Row> = json_get(&self.http, url)
+                .await
+                .map_err(|error| host_error(&error))?;
+            for row in rows {
+                let (line, side) = match (row.position, row.original_position) {
+                    (Some(line), _) if line > 0 => (Some(line), Some(ar_forge::DiffSide::New)),
+                    (_, Some(line)) if line > 0 => (Some(line), Some(ar_forge::DiffSide::Old)),
+                    _ => (None, None),
+                };
+                let line_end = match (line, row.extra_lines_count) {
+                    (Some(start), Some(extra)) if extra > 0 => {
+                        Some(start.checked_add(extra).ok_or_else(|| {
+                            ar_forge::HostError::new("invalid Forgejo comment range")
+                        })?)
+                    }
+                    _ => None,
+                };
+                comments.push(ar_forge::InlineReviewComment {
+                    author: row.user.map_or_else(String::new, |user| user.login),
+                    body: row.body,
+                    id: row.id,
+                    in_reply_to: None,
+                    line,
+                    line_end,
+                    path: row.path,
+                    resolved: Some(row.resolver.is_some()),
+                    review_id: Some(review.id),
+                    side,
+                });
+            }
+        }
+        Ok(comments)
     }
 
     #[inline]
@@ -1170,6 +1448,17 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
+        self.review_submission_inventory(owner, repo, pr_number)
+            .await
+    }
+
+    #[inline]
     async fn post_commit_status(
         &self,
         owner: &str,
@@ -1193,6 +1482,25 @@ impl ar_forge::ReviewHost for Client {
         self.post_issue_comment(owner, repo, issue_number, body)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    fn quoted_comment_id(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        link: &str,
+    ) -> Option<u64> {
+        let prefix = format!(
+            "{}{owner}/{repo}/pulls/{pr_number}#issuecomment-",
+            self.base
+        );
+        let id = link.strip_prefix(&prefix)?;
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        id.parse().ok()
     }
 
     #[inline]
@@ -1248,6 +1556,39 @@ impl From<WebhookListItem> for WebhookSummary {
 struct ReviewPageLinks {
     /// Final page advertised by Forgejo, if present.
     last: Option<u32>,
+}
+
+/// Never offer a multi-line replacement on a single-line anchor.
+fn forgejo_comment(comment: &ar_forge::ReviewComment, ranges: bool) -> ForgejoComment<'_> {
+    let extra_lines_count = if ranges { extra_lines(comment) } else { None };
+    let multiline = matches!((comment.new_position, comment.new_line_end), (Some(start), Some(end)) if end > start);
+    // A trailing agent prompt can quote suggestion examples verbatim.
+    let review = comment
+        .body
+        .rsplit_once("\n\n<!-- auto-review:finding v1 id=")
+        .map_or(comment.body.as_str(), |(content, _)| content);
+    let body = if multiline && extra_lines_count.is_none() && review.contains("```suggestion\n") {
+        // Model prose is fence-escaped. Match the suffix of any generated
+        // fence length and preserve the code and trailing review metadata.
+        Cow::Owned(comment.body.replacen("```suggestion\n", "```text\n", 1))
+    } else {
+        Cow::Borrowed(comment.body.as_str())
+    };
+    ForgejoComment {
+        body,
+        path: &comment.path,
+        old_position: comment.old_position,
+        new_position: comment.new_position,
+        extra_lines_count,
+    }
+}
+
+/// Respect the default Forgejo limit of fifty additional lines.
+fn extra_lines(comment: &ar_forge::ReviewComment) -> Option<u32> {
+    comment
+        .new_line_end?
+        .checked_sub(comment.new_position?)
+        .filter(|count| (1..=50).contains(count))
 }
 
 /// Chronological order used by Forgejo for native inline review threads.
@@ -1326,24 +1667,52 @@ where
     })
 }
 
-/// PATCH a JSON body and return the 2xx status without decoding the
+/// Send a JSON body and return the 2xx status without decoding the
 /// response, which callers may not need.
-async fn json_patch<I>(
-    http: &reqwest::Client,
-    url: Url,
+async fn json_status<I>(
+    request: reqwest::RequestBuilder,
     input: &I,
 ) -> Result<reqwest::StatusCode, Error>
 where
     I: Serialize,
 {
-    let resp = http.patch(url).json(input).send().await?;
+    let mut resp = request.json(input).send().await?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await?;
-        return Err(Error::Api {
-            status: status.as_u16(),
-            body: cap_for_error(&body),
-        });
+        let total = resp.content_length().and_then(|n| usize::try_from(n).ok());
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (resp.headers().contains_key("retry-after")
+                || resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
+        // Keep the status for diagnostics, but a partial JSON prefix
+        // cannot establish why a dismissal was denied.
+        let mut prefix = Vec::new();
+        let complete = loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
+            let remaining = ERROR_BODY_LIMIT
+                .saturating_add(1)
+                .saturating_sub(prefix.len());
+            prefix.extend(chunk.iter().take(remaining));
+            if prefix.len() > ERROR_BODY_LIMIT {
+                break false;
+            }
+        };
+        let body = cap_error_prefix(&String::from_utf8_lossy(&prefix), total);
+        let code = status.as_u16();
+        if code == 403 && !complete {
+            return Err(Error::IncompleteResponse { status: code, body });
+        }
+        return Err(Error::Api { status: code, body });
     }
     Ok(status)
 }
@@ -1468,6 +1837,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_file_page_check_defers_to_human() {
+        use ar_forge::ReviewHost as _;
+        use core::time::Duration;
+        use tokio::time::{pause, timeout};
+
+        let (server, client) = mock_client().await;
+        let limit: usize = 50;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(60))
+                    .set_body_json(serde_json::json!({"max_response_items": limit})),
+            )
+            .mount(&server)
+            .await;
+        pause();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(11), client.file_list_may_be_capped(24)).await,
+                Ok(true)
+            ),
+            "a stalled settings probe must not block publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_file_page_can_reach_server_limit() {
+        use ar_forge::ReviewHost as _;
+        let (server, client) = mock_client().await;
+        let limit: usize = 25;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "max_response_items": limit
+            })))
+            .mount(&server)
+            .await;
+        assert!(!client.file_list_may_be_capped(24).await);
+        assert!(client.file_list_may_be_capped(25).await);
+        assert!(client.file_list_may_be_capped(5000).await);
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::default_numeric_fallback,
         reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
@@ -1500,7 +1913,7 @@ mod tests {
         let files = client.list_changed_files("o", "r", 7).await.expect("files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "src/x.rs");
-        assert_eq!(files[0].additions, 3);
+        assert_eq!(files[0].additions, Some(3));
     }
 
     #[tokio::test]
@@ -1635,6 +2048,7 @@ mod tests {
                 path: "src/x.rs".into(),
                 body: "off-by-one?".into(),
                 old_position: None,
+                new_line_end: None,
                 new_position: Some(42),
             }],
         };
@@ -1650,6 +2064,88 @@ mod tests {
 
         let created = client.create_review("o", "r", 7, &req).await.expect("ok");
         assert_eq!(created.id, 99);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "assert the success and refusal at their respective requests"
+    )]
+    async fn dismiss_review_posts_message_and_caps_errors() {
+        let (server, client) = mock_client().await;
+        let responses: [(u64, u16); 2] = [(42, 204), (43, 403)];
+        for (id, status) in responses {
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/o/r/pulls/7/reviews/{id}/dismissals"
+                )))
+                .and(body_json(serde_json::json!({"message": "fixed"})))
+                .respond_with(ResponseTemplate::new(status).set_body_string("e".repeat(5000)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let host: &dyn ar_forge::ReviewHost = &client;
+        host.dismiss_review("o", "r", 7, 42, "fixed")
+            .await
+            .expect("dismissal");
+        let err = host
+            .dismiss_review("o", "r", 7, 43, "fixed")
+            .await
+            .expect_err("expected 403");
+        assert!(!err.dismissal_refused());
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/pulls/7/reviews/44/dismissals"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"message": "Must be repo admin"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let denial = host
+            .dismiss_review("o", "r", 7, 44, "fixed")
+            .await
+            .expect_err("permission denial");
+        assert!(denial.dismissal_refused());
+        assert!(err.message().contains("403"));
+        assert!(err.message().contains("[+3976 bytes]"));
+        assert!(err.message().len() < 1200);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "local HTTP fixture and expected refusal"
+    )]
+    async fn dismiss_review_does_not_infer_refusal_from_interrupted_body() {
+        use ar_forge::ReviewHost as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let client = Client::new(
+            &format!("http://{}", server.local_addr().expect("address")),
+            "test",
+        )
+        .expect("client");
+        let serve = async {
+            let (mut stream, _) = server.accept().await?;
+            let mut request = Vec::new();
+            BufReader::new(&mut stream)
+                .read_until(b'}', &mut request)
+                .await?;
+            // A recognized denial can parse before the full HTTP body arrives.
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n{\"message\":\"Must be repo admin\"}")
+                .await
+        };
+        let (written, result) =
+            tokio::join!(serve, client.dismiss_review("o", "r", 7, 42, "fixed"));
+        written.expect("write");
+        let refusal = result.expect_err("refusal");
+        assert!(!refusal.dismissal_refused());
+        assert!(refusal.message().contains("403"));
+        assert!(refusal.message().contains("Must be repo admin"));
     }
 
     #[tokio::test]
@@ -1819,6 +2315,7 @@ mod tests {
         let pr = client.get_pull_request("o", "r", 7).await.expect("ok");
         assert_eq!(pr.number, 7);
         assert_eq!(pr.title, "fix: thing");
+        assert_eq!(pr.author_login, "alice");
         assert_eq!(pr.body, "details here");
         assert!(!pr.draft);
         assert_eq!(pr.head.sha, "deadbeef");

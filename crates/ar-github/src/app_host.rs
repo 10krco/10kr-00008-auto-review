@@ -8,8 +8,8 @@
 //! reuse it until shortly before expiry.
 
 use crate::{
-    host_error, resolve_bot_login, with_clone_credentials, Client, Error, InstallationTokenRequest,
-    Permission, IDENTITY_TIMEOUT,
+    complete_review_inventory, dismissal_error, host_error, resolve_bot_login,
+    with_clone_credentials, Client, Error, InstallationTokenRequest, Permission, IDENTITY_TIMEOUT,
 };
 use ar_forge::{CommitStatus, CommitStatusState};
 use async_trait::async_trait;
@@ -351,6 +351,22 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .dismiss_review(owner, repo, pr_number, review_id, message, &token)
+            .await
+            .map_err(dismissal_error)
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -378,6 +394,11 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .edit_review_comment(owner, repo, comment_id, body, &token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        usize::try_from(crate::MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }
 
     #[inline]
@@ -425,6 +446,21 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .get_outcome_diff(owner, repo, base, head, &token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -464,6 +500,32 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .list_changed_files(owner, repo, pr_number, &token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .list_comment_reactions(owner, repo, comment_id, &token)
+            .await
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .list_inline_review_comments(owner, repo, pr_number, &token)
+            .await
     }
 
     #[inline]
@@ -510,6 +572,16 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        complete_review_inventory(self.list_pull_reviews(owner, repo, pr_number).await?)
+    }
+
+    #[inline]
     async fn post_commit_status(
         &self,
         owner: &str,
@@ -538,6 +610,12 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .post_issue_comment(owner, repo, issue_number, body, &token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "github"
     }
 
     #[inline]

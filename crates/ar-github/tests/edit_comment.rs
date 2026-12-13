@@ -1,4 +1,4 @@
-//! Comment editing through both GitHub `ReviewHost` implementations.
+//! Comment editing and review dismissal through both GitHub `ReviewHost` implementations.
 //!
 //! GitHub edits top-level issue/PR comments through
 //! `issues/comments/{id}` and inline review comments through
@@ -222,5 +222,133 @@ async fn app_host_edit_review_comment_caps_error_body() -> TestResult {
         .err()
         .ok_or("403")?;
     assert_capped(&err, 403);
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
+)]
+#[tokio::test]
+async fn dismiss_review_uses_installation_tokens_and_caps_errors() -> TestResult {
+    let github = MockServer::start().await;
+    let responses: [(&str, u16); 2] = [("installation-token", 200), ("ghs_installation", 403)];
+    for (token, status) in responses {
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/pulls/7/reviews/42/dismissals"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .and(body_json(json!({"message": "fixed"})))
+            .respond_with(ResponseTemplate::new(status).set_body_string("e".repeat(5000)))
+            .expect(1)
+            .mount(&github)
+            .await;
+    }
+    installation_host(&github)?
+        .dismiss_review("o", "r", 7, 42, "fixed")
+        .await?;
+    let err = app_host(&github)
+        .await?
+        .dismiss_review("o", "r", 7, 42, "fixed")
+        .await
+        .err()
+        .ok_or("403")?;
+    if err.dismissal_refused() {
+        return Err("truncated response cannot confirm refusal".into());
+    }
+    assert_capped(&err, 403);
+    Ok(())
+}
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test")]
+#[tokio::test]
+async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    let statuses: [u16; 2] = [200, 403];
+    for status in statuses {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::new(&format!("http://{}", server.local_addr()?), "app-jwt")?;
+        let host = InstallationReviewHost::new(client, "installation-token");
+        let serve = async {
+            let (mut stream, _) = server.accept().await?;
+            let mut request = Vec::new();
+            BufReader::new(&mut stream)
+                .read_until(b'}', &mut request)
+                .await?;
+            // A recognized denial can parse before the full HTTP body arrives.
+            let denial = r#"{"message":"Resource not accessible by integration"}"#;
+            let response =
+                format!("HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\n{denial}");
+            stream.write_all(response.as_bytes()).await
+        };
+        let (written, result) = tokio::join!(serve, host.dismiss_review("o", "r", 7, 42, "fixed"));
+        written?;
+        if status == 200 {
+            result?;
+        } else {
+            let refusal = result.err().ok_or("403")?;
+            if refusal.dismissal_refused() {
+                return Err("partial response cannot confirm refusal".into());
+            }
+            if !refusal.message().contains("403")
+                || !refusal
+                    .message()
+                    .contains("Resource not accessible by integration")
+            {
+                return Err("interrupted response lost its status or prefix".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test")]
+#[tokio::test]
+async fn dismissal_requires_a_confirmed_permission_refusal() -> TestResult {
+    let github = MockServer::start().await;
+    let host = installation_host(&github)?;
+    for response in [
+        ResponseTemplate::new(403),
+        ResponseTemplate::new(403).set_body_json(json!({"message":"Forbidden"})),
+        ResponseTemplate::new(403)
+            .insert_header("retry-after", "10")
+            .set_body_json(json!({"message":"Resource not accessible by integration"})),
+        ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"),
+        ResponseTemplate::new(403).set_body_string("secondary rate limit exceeded"),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(503),
+    ] {
+        let _mock = Mock::given(method("PUT"))
+            .and(path("/repos/o/r/pulls/7/reviews/42/dismissals"))
+            .respond_with(response)
+            .expect(1)
+            .mount_as_scoped(&github)
+            .await;
+        let error = host
+            .dismiss_review("o", "r", 7, 42, "fixed")
+            .await
+            .err()
+            .ok_or("expected a failure")?;
+        if error.dismissal_refused() {
+            return Err("unexpected refusal".into());
+        }
+    }
+    Mock::given(method("PUT"))
+        .and(path("/repos/o/r/pulls/7/reviews/42/dismissals"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"message":"Resource not accessible by integration"})),
+        )
+        .expect(1)
+        .mount(&github)
+        .await;
+    let error = host
+        .dismiss_review("o", "r", 7, 42, "fixed")
+        .await
+        .err()
+        .ok_or("expected refusal")?;
+    if !error.dismissal_refused() {
+        return Err("permission denial was not recognized".into());
+    }
     Ok(())
 }

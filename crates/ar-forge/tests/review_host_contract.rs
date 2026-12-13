@@ -44,6 +44,8 @@ impl ar_forge::ReviewHost for FakeHost {
         pr_number: u64,
     ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
         Ok(ar_forge::PullRequestSummary {
+            merged: false,
+            author_login: "alice".to_owned(),
             number: pr_number,
             title: "title".to_owned(),
             body: "body".to_owned(),
@@ -174,4 +176,39 @@ async fn default_bot_login_is_an_error() {
     let error = host.bot_login().await.expect_err("no default login");
 
     assert!(error.message().contains("bot login"), "{error}");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "this integration test expects the public trait default to fail"
+)]
+async fn default_inline_review_comments_is_an_error() {
+    let host: &dyn ar_forge::ReviewHost = &FakeHost;
+
+    host.list_inline_review_comments("owner", "repo", 7)
+        .await
+        .expect_err("unsupported hosts cannot report an empty inventory");
+    host.list_comment_reactions("owner", "repo", 7)
+        .await
+        .expect_err("unsupported reactions must be distinguishable from an empty list");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise the public trait default from an integration test"
+)]
+async fn generic_compare_support_does_not_imply_direct_comparisons() {
+    let host: &dyn ar_forge::ReviewHost = &FakeHost;
+
+    host.get_compare_diff("owner", "repo", "posted", "final")
+        .await
+        .expect("the generic route is supported");
+    assert!(host
+        .get_outcome_diff("owner", "repo", "posted", "final")
+        .await
+        .is_err());
 }

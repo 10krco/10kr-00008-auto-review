@@ -144,6 +144,24 @@ enum FileEntry {
     },
 }
 
+/// Why an optional text read from the pinned head could not be completed.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) enum HeadTextError {
+    /// The blob contained invalid UTF-8.
+    #[error("File is not valid UTF-8.")]
+    InvalidUtf8,
+    /// The blob exceeded the requested read limit.
+    #[error("File exceeds the {0}-byte validation limit.")]
+    TooLarge(usize),
+    /// Git could not read the path as a regular file.
+    #[error("Could not read a regular file at the PR head.")]
+    Unavailable,
+}
+
 /// Exact line bytes represented in a textual Git diff.
 #[derive(PartialEq, Eq)]
 struct EditLine<'diff> {
@@ -267,6 +285,34 @@ impl PreparedWorkspace {
             mode: mode.to_owned(),
             oid: oid.to_owned(),
         })
+    }
+
+    /// Read the pinned head's regular Git blob without following worktree symlinks.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "only the blob ID is needed to read a regular file"
+    )]
+    pub(crate) async fn head_text(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>, HeadTextError> {
+        let Some(entry) = self.file_entry(&self.head_sha, path).await else {
+            return Err(HeadTextError::Unavailable);
+        };
+        let FileEntry::Regular { oid, .. } = entry else {
+            return Ok(None);
+        };
+        let (bytes, truncated) =
+            git_stdout_bounded_in(self.path(), max_bytes, &["cat-file", "blob", &oid])
+                .await
+                .map_err(|_error| HeadTextError::Unavailable)?;
+        if truncated {
+            return Err(HeadTextError::TooLarge(max_bytes));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_error| HeadTextError::InvalidUtf8)
     }
 
     /// Unified diff of the commits pushed since an earlier review: from the
@@ -435,11 +481,11 @@ impl PreparedWorkspace {
         Ok(parse_name_status_z(&name_status)
             .into_iter()
             .map(|(status, filename, previous_filename)| {
-                let (additions, deletions) = counts.get(&filename).copied().unwrap_or((0, 0));
+                let stats = counts.get(&filename).copied();
                 ChangedFile {
-                    additions,
-                    changes: additions.saturating_add(deletions),
-                    deletions,
+                    additions: stats.map(|(added, _)| added),
+                    changes: stats.map_or(0, |(added, deleted)| added.saturating_add(deleted)),
+                    deletions: stats.map(|(_, deleted)| deleted),
                     filename,
                     patch: None,
                     previous_filename,
@@ -1100,6 +1146,49 @@ where
         ))));
     }
     Ok((out, false))
+}
+
+/// Resolve one literal path for the synchronous comment mapper. Require the
+/// supplied repository itself, never an enclosing repository. Check the size
+/// before reading the immutable blob, independently of edits in the checkout.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn evidence_text(root: &Path, head: &str, path: &str, max_bytes: u64) -> Option<String> {
+    if !is_valid_git_sha(head) {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let output = hermetic_git_command()
+            .as_std_mut()
+            .current_dir(root)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args([
+                "--git-dir=.git",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+            ])
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let listing = git(&["ls-tree", "-lz", "--full-tree", head, "--", path])?;
+    let (entry, name) = str::from_utf8(&listing)
+        .ok()?
+        .strip_suffix('\0')?
+        .split_once('\t')?;
+    let mut fields = entry.split_ascii_whitespace();
+    if name != path || !matches!(fields.next()?, "100644" | "100755") || fields.next()? != "blob" {
+        return None;
+    }
+    let oid = fields.next()?;
+    if !is_valid_git_sha(oid) || fields.next()?.parse::<u64>().ok()? > max_bytes {
+        return None;
+    }
+    String::from_utf8(git(&["cat-file", "blob", oid])?).ok()
 }
 
 /// A `git` command isolated from system, global and environment config and
@@ -2028,6 +2117,9 @@ line three of the renamed file\nline four of the renamed file\n";
         );
 
         let finding = |path: &str, line_start: u32| ar_prompts::ReviewFinding {
+            original_message: None,
+            evidence: Vec::new(),
+            suggestion: None,
             path: path.to_owned(),
             line_start,
             side: FindingSide::New,
@@ -2051,7 +2143,10 @@ line three of the renamed file\nline four of the renamed file\n";
             .map(|file| file.filename)
             .collect();
         crate::pipeline::drop_findings_outside_changed_paths(&mut output, &changed);
-        let review = crate::mapping::output_to_review_request(&output, &workspace.head_sha);
+        let review = crate::mapping::output_to_review_request(
+            &output,
+            &crate::Posting::new("github", "org/repo", 1, &workspace.head_sha, &diff),
+        );
 
         let anchors: Vec<_> = review
             .comments
@@ -2106,9 +2201,9 @@ line three of the renamed file\nline four of the renamed file\n";
     )]
     fn changed(filename: &str, status: &str, additions: u32, deletions: u32) -> ChangedFile {
         ChangedFile {
-            additions,
+            additions: Some(additions),
             changes: additions + deletions,
-            deletions,
+            deletions: Some(deletions),
             filename: filename.to_owned(),
             patch: None,
             previous_filename: None,

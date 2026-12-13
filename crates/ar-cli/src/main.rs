@@ -4,17 +4,22 @@ extern crate alloc;
 
 /// `bench run`: fixture-replay benchmark harness.
 mod bench;
+mod bench_judge;
+/// On-demand Martian benchmark importer.
+mod bench_martian;
 /// Clap definitions for every subcommand, flag and env binding.
 mod cli;
 /// Implementations of the non-bench subcommands.
 mod commands;
+mod stats;
 
 use anyhow::Result;
 use clap::Parser as _;
+use std::io::stderr;
 
 use cli::{
     AgentcoreCommand, AuthCommand, BenchCommand, Cli, Command, ConfigCommand, HistoryCommand,
-    LearningsCommand, OpsCommand, ReviewCommand, WebhookCommand,
+    LearningsCommand, OpsCommand, OutcomesCommand, ReviewCommand, WebhookCommand,
 };
 
 #[tokio::main]
@@ -25,12 +30,18 @@ async fn main() -> Result<()> {
         return ar_gateway::run_from_env(ar_gateway::StartupOptions { bare: args.bare }).await;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let logging = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    if matches!(
+        cli.command,
+        Command::Stats(_) | Command::Learnings(_) | Command::Outcomes(_) | Command::Bench(_)
+    ) {
+        logging.with_writer(stderr).init();
+    } else {
+        logging.init();
+    }
 
     match cli.command {
         #[expect(
@@ -49,11 +60,22 @@ async fn main() -> Result<()> {
         Command::Webhook(WebhookCommand::Test(args)) => commands::test_webhook(args).await,
         Command::Config(ConfigCommand::Validate(args)) => commands::validate_config(&args),
         Command::Review(ReviewCommand::Once(args)) => commands::review_once(args).await,
-        Command::Bench(BenchCommand::Run(args)) => bench::run(args).await,
+        Command::Outcomes(OutcomesCommand::Evaluate { provider, repo, pr }) => {
+            commands::evaluate_outcomes(provider, &repo, pr).await
+        }
+        Command::Bench(BenchCommand::ImportMartian {
+            cache_dir,
+            github_token_env,
+        }) => bench_martian::run(cache_dir, &github_token_env).await,
+        Command::Bench(BenchCommand::Run(args)) => bench::run(*args).await,
         Command::Ops(OpsCommand::Doctor(args)) => commands::doctor(args).await,
         Command::Ops(OpsCommand::Status(args)) => commands::status(args).await,
+        Command::Stats(args) => stats::run(args).await,
         Command::History(HistoryCommand::ResetPr(args)) => commands::reset_pr(args).await,
         Command::History(HistoryCommand::Purge(args)) => commands::purge_history(args).await,
+        Command::Learnings(LearningsCommand::Assign(args)) => {
+            commands::assign_learnings(args).await
+        }
         Command::Learnings(LearningsCommand::List(args)) => commands::list_learnings(args).await,
         Command::Learnings(LearningsCommand::Forget(args)) => commands::forget_learning(args).await,
     }

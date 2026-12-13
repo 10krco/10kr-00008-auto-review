@@ -5,6 +5,52 @@ use ar_index::{LearningsFilter, RepoScope};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// Host for manual outcome evaluation.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum OutcomeProvider {
+    /// Forgejo API.
+    Forgejo,
+    /// GitHub App.
+    Github,
+}
+
+/// Limit the report to matching review runs.
+#[derive(Debug, clap::Args)]
+pub struct StatsArgs {
+    /// SQLite findings file. Defaults to `AR_FINDINGS_DB` or findings.db beside history.
+    #[arg(long)]
+    pub findings_db: Option<PathBuf>,
+    /// Emit a single JSON object.
+    #[arg(long)]
+    pub json: bool,
+    /// Repository host.
+    #[arg(long)]
+    pub provider: Option<OutcomeProvider>,
+    /// Repository owner/name.
+    #[arg(long, value_parser = parse_repo_scope)]
+    pub repo: Option<RepoScope>,
+    /// Include reviews posted in the last N days (for example 30d).
+    #[arg(long, value_parser = parse_days)]
+    pub since: Option<i64>,
+}
+
+/// Manual outcome evaluation.
+#[derive(Debug, Subcommand)]
+pub enum OutcomesCommand {
+    /// Evaluate one closed or merged pull request at its final head.
+    Evaluate {
+        /// Repository host.
+        #[arg(long)]
+        provider: OutcomeProvider,
+        /// Base repository (owner/name).
+        #[arg(long)]
+        repo: String,
+        /// Pull request number.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        pr: u64,
+    },
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -63,6 +109,10 @@ pub enum Command {
     #[command(subcommand)]
     Review(ReviewCommand),
 
+    /// Evaluate retained findings.
+    #[command(subcommand)]
+    Outcomes(OutcomesCommand),
+
     /// Benchmark commands.
     #[command(subcommand)]
     Bench(BenchCommand),
@@ -70,6 +120,9 @@ pub enum Command {
     /// Operational diagnostics commands.
     #[command(subcommand)]
     Ops(OpsCommand),
+
+    /// Report review volume, outcomes, reactions and cost from SQLite.
+    Stats(StatsArgs),
 
     /// Review-history maintenance commands.
     #[command(subcommand)]
@@ -195,6 +248,13 @@ pub struct AgentcoreServeArgs {
     )]
     pub idempotency_ttl_secs: u64,
 
+    /// DynamoDB table for durable AgentCore runs, findings and feedback.
+    #[arg(
+        long = "findings-dynamodb-table",
+        env = "AGENTCORE_FINDINGS_DYNAMODB_TABLE"
+    )]
+    pub findings_dynamodb_table: Option<String>,
+
     /// DynamoDB table for durable AgentCore review history.
     #[arg(
         long = "history-dynamodb-table",
@@ -311,12 +371,21 @@ pub enum ReviewCommand {
 )]
 #[derive(Subcommand, Debug)]
 pub enum BenchCommand {
+    /// Cache Martian offline benchmark fixtures from GitHub.
+    ImportMartian {
+        /// Destination for fixtures and verified golden data.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Name of the optional environment variable containing a GitHub token.
+        #[arg(long, default_value = "GITHUB_TOKEN")]
+        github_token_env: String,
+    },
     /// Replay one or more PR fixtures through the LLM-review step
     /// without touching Forgejo. Reports per-fixture latency, finding
     /// counts, and self-heal attempts; aggregates over the batch.
     /// Useful for picking models, tuning prompts, and tracking
     /// regression in review behaviour over time.
-    Run(BenchArgs),
+    Run(Box<BenchArgs>),
 }
 
 #[cfg_attr(
@@ -390,6 +459,9 @@ pub enum HistoryCommand {
 )]
 #[derive(Subcommand, Debug)]
 pub enum LearningsCommand {
+    /// Assign a repository to one learning or all unscoped learnings.
+    Assign(AssignLearningsArgs),
+
     /// List every learning stored in the persistent
     /// `LearningsStore`. Operators currently can only audit
     /// learnings by inspecting Forgejo PR threads (where
@@ -520,10 +592,8 @@ pub struct ReviewOnceArgs {
 )]
 #[derive(clap::Args, Debug)]
 pub struct ListLearningsArgs {
-    /// Path to the gateway's SQLite learnings database. Reads
-    /// `AR_LEARNINGS_DB` by default.
-    #[arg(long, env = "AR_LEARNINGS_DB")]
-    pub learnings_db: PathBuf,
+    #[command(flatten)]
+    pub store: LearningStoreArgs,
 
     /// Emit the result as one JSON object per line for piping
     /// into `jq`. Otherwise renders a human-readable table.
@@ -539,6 +609,43 @@ pub struct ListLearningsArgs {
     /// excluded from review retrieval.
     #[arg(long, conflicts_with = "repo")]
     pub unscoped: bool,
+}
+
+/// Choose exactly one persistent learnings backend.
+#[derive(clap::Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct LearningStoreArgs {
+    /// Path to the gateway's SQLite learnings database.
+    #[arg(long, env = "AR_LEARNINGS_DB")]
+    pub learnings_db: Option<PathBuf>,
+
+    /// `AgentCore` `DynamoDB` learnings table.
+    #[arg(long)]
+    pub learnings_dynamodb_table: Option<String>,
+}
+
+/// Operator migration of legacy learnings.
+#[derive(clap::Args, Debug)]
+pub struct AssignLearningsArgs {
+    /// Assign all unscoped learnings without touching scoped ones.
+    #[arg(long, conflicts_with = "id", required_unless_present = "id")]
+    pub all_unscoped: bool,
+
+    /// Allow changing an existing repository for a single id.
+    #[arg(long, requires = "id", conflicts_with = "all_unscoped")]
+    pub force: bool,
+
+    /// Assign only this learning.
+    #[arg(long)]
+    pub id: Option<u64>,
+
+    /// Repository that should retrieve the learning.
+    #[arg(long, value_name = "OWNER/REPO", value_parser = parse_repo_scope)]
+    pub repo: RepoScope,
+
+    /// Database to migrate.
+    #[command(flatten)]
+    pub store: LearningStoreArgs,
 }
 
 impl ListLearningsArgs {
@@ -589,17 +696,19 @@ pub struct ForgetLearningArgs {
 )]
 #[derive(clap::Args, Debug)]
 pub struct PurgeHistoryArgs {
-    /// Path to the gateway's SQLite review-history database.
-    /// Reads `AR_HISTORY_DB` by default — same env var the
-    /// gateway uses, so an operator on the gateway host runs
-    /// with just `--older-than-days N`.
-    #[arg(long, env = "AR_HISTORY_DB")]
-    pub history_db: PathBuf,
+    /// Findings file. Defaults to `AR_FINDINGS_DB` or findings.db next to
+    /// the history database. Use :memory: to skip findings.
+    #[arg(long)]
+    pub findings_db: Option<PathBuf>,
 
-    /// Drop rows whose `updated_at` is older than this many
-    /// days. 90 is a reasonable default for repos where
-    /// most PRs close within a quarter; raise for repos with
-    /// long-lived feature branches.
+    /// Path to the gateway's SQLite review-history database.
+    /// Required unless `AR_HISTORY_DB` is set.
+    #[arg(long)]
+    pub history_db: Option<PathBuf>,
+
+    /// Drop history rows last updated and runs posted more than this
+    /// many days ago. Deleting a run removes its findings and feedback.
+    /// Allow more time for long-lived feature branches.
     #[arg(long)]
     pub older_than_days: u64,
 
@@ -794,6 +903,17 @@ pub struct ValidateConfigArgs {
     pub strict: bool,
 }
 
+/// Verifier requested for benchmark fixtures.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchVerifier {
+    /// Let the verifier inspect the fixture's workspace.
+    Agentic,
+    /// Verify against the diff alone.
+    #[default]
+    Simple,
+}
+
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "clap lists subcommands and flags in --help in declaration order; sorting them alphabetically would reorder the CLI's help output"
@@ -806,10 +926,22 @@ pub struct ValidateConfigArgs {
     )
 )]
 #[derive(clap::Args, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent command-line switches."
+)]
 pub struct BenchArgs {
+    /// Read Martian adjudications keyed by the text fingerprint.
+    #[arg(long, value_name = "FILE")]
+    pub adjudications: Option<PathBuf>,
+
+    /// Write all unmatched Martian findings as a JSON array.
+    #[arg(long, value_name = "FILE")]
+    pub dump_unmatched: Option<PathBuf>,
+
     /// One or more fixture file paths or directories. Each fixture is
     /// a JSON file with the shape documented in `docs/BENCHMARKS.md`.
-    /// When a directory is given, every `*.json` file in it is loaded.
+    /// When a directory is given, JSON files outside snapshots are loaded.
     #[arg(required = true)]
     pub fixtures: Vec<PathBuf>,
 
@@ -822,9 +954,8 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_REASONING_MODEL", default_value = "qwen2.5-coder:32b")]
     pub llm_model: String,
 
-    /// Omit `temperature` from every chat request. Set to true for `OpenAI`
-    /// reasoning models (gpt-5.x, gpt-6.x, o-series), which reject a
-    /// non-default temperature; leave unset for Ollama and gpt-4.x.
+    /// Omit `temperature` when generating and verifying findings.
+    /// The judge always sends temperature zero. Choose a compatible judge model.
     #[arg(
         long,
         env = "LLM_OMIT_TEMPERATURE",
@@ -843,6 +974,30 @@ pub struct BenchArgs {
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
 
+    /// Judge API root. A different URL receives no review API key.
+    #[arg(long)]
+    pub judge_base_url: Option<String>,
+
+    /// Judge for semantic issue labels. Defaults to the Cheap model.
+    #[arg(long)]
+    pub judge_model: Option<String>,
+
+    /// Save pre-verifier findings for every fixture to a new JSON file.
+    #[arg(long, conflicts_with = "replay_findings")]
+    pub record_findings: Option<PathBuf>,
+
+    /// Skip generation and verify a recording with the cheap model.
+    #[arg(long, requires = "llm_cheap_model")]
+    pub replay_findings: Option<PathBuf>,
+
+    /// Cheap-tier verifier. Agentic falls back to simple without a workspace.
+    #[arg(long, value_enum, default_value = "simple")]
+    pub verify_mode: BenchVerifier,
+
+    /// Allowed p99 increase over the baseline in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    pub latency_budget_ms: u64,
+
     /// Print the final aggregate as one line of JSON instead of the
     /// human-readable table. Lets you pipe runs into a regression
     /// tracker.
@@ -858,11 +1013,15 @@ pub struct BenchArgs {
     pub baseline: Option<PathBuf>,
 
     /// When set with `--baseline`, exit non-zero on a regression:
-    /// precision or recall drops by > 5 percentage points, or p99
-    /// latency increases by > 50%. Useful in CI to gate prompt /
+    /// success rate, precision or recall drops by > 5 percentage points, or p99
+    /// latency increases by more than --latency-budget-ms. Useful in CI to gate prompt /
     /// model changes.
     #[arg(long, requires = "baseline")]
     pub fail_on_regression: bool,
+
+    /// Fail when Martian Core F1 drops by more than five percentage points.
+    #[arg(long, requires = "baseline")]
+    pub martian_gate: bool,
 }
 
 #[expect(
@@ -993,6 +1152,16 @@ fn parse_llm_omit_temperature(raw: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         _ => Err("LLM_OMIT_TEMPERATURE takes true/false, yes/no, on/off, or 1/0".to_owned()),
     }
+}
+
+/// Parse a positive number of days as seconds for SQLite Unix timestamps.
+fn parse_days(value: &str) -> Result<i64, String> {
+    value
+        .strip_suffix('d')
+        .and_then(|days| days.parse::<u32>().ok())
+        .filter(|days| *days > 0)
+        .map(|days| i64::from(days).saturating_mul(86_400))
+        .ok_or_else(|| "expected a positive number of days such as 30d".into())
 }
 
 /// Parse `--repo` as an `owner/repo` learning scope.
@@ -1455,7 +1624,7 @@ mod tests {
         match cli.command {
             Command::Learnings(LearningsCommand::List(parsed)) => {
                 assert_eq!(
-                    parsed.learnings_db.to_string_lossy(),
+                    parsed.store.learnings_db.expect("db").to_string_lossy(),
                     "/var/lib/auto_review/learnings.db"
                 );
                 assert!(!parsed.json);

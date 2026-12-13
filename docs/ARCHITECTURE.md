@@ -232,6 +232,25 @@ configured, and uses DynamoDB review history when
 AgentCore uses DynamoDB learnings when `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` or
 `--learnings-dynamodb-table` is configured.
 
+The gateway uses the `ar-index` findings store for per-review costs, posted
+inline findings and their outcomes. Both providers share a separate SQLite
+file. The provider scopes each run and the review ID disambiguates repeated
+markers on the same head. [ADR-0031](./ADR-0031-finding-identity-and-state.md)
+records the feedback rules and future AgentCore storage model.
+
+After signature verification and delivery deduplication, a Forgejo or
+GitHub `pull_request` close returns 202 and schedules background evaluation
+of that provider's retained findings. The judge compares posted heads with
+`pull_request.head.sha`, including on squash merges. It records `merged` when
+the payload's merged flag is true and `closed` otherwise. The task shares
+the gateway's host, findings store and model router. One worker handles
+both providers with up to 128 pending evaluations. A full or unavailable
+queue logs a warning for manual backfill and still returns 202. The worker
+cancels an evaluation after five minutes and continues with the next. Pending
+work does not survive a gateway restart. The worker never dispatches
+a review. See [ADR-0032](./ADR-0032-webhook-follow-ups.md) and
+[CLI backfill](./CLI.md#backfill-finding-outcomes).
+
 Learnings are scoped by repository (ADR-0025). Each learning stores a
 `repo` scope, the lowercased `owner/repo` with no provider component, and the
 `origin_pr` it came from. Context building retrieves only learnings in the
@@ -315,6 +334,15 @@ Existing implementation in this area may be staged; new work should move toward
 the binary-first, fail-closed embedded-OCI posture rather than expanding
 bare-process gateway operation or reintroducing project-published image release
 obligations.
+
+## Automatic approval
+
+The shared dispatcher supplies the base-branch approval policy to
+`ar-review` for gateway, CLI and AgentCore jobs. Mapping derives blockers
+and the merge recommendation. The pipeline applies the mode before review
+submission, including dismissal of stale change requests via `ReviewHost`.
+[ADR-0030](./ADR-0030-opt-in-automatic-approval.md) explains the shadow
+default and the exception for clearing a refused dismissal.
 
 ## ADR event stream
 

@@ -167,41 +167,42 @@ waiting-for-CI/action-triggered lifecycle.
 
 ## 0.4 Project release automation credentials
 
-This section is for maintainers of `jwilger/auto_review`, not for normal gateway
-operators. Keep release credentials out of the gateway systemd environment and
-out of deployment env files.
+Maintainers of `10krco/auto_review` configure release credentials in GitHub
+Actions and 1Password, separately from gateway deployment credentials.
 
-Configure the release automation credential as `GH_RELEASE_AUTOMATION_TOKEN` in
-the dedicated 1Password `Github Secrets` vault. GitHub Actions loads it through
-`1password/load-secrets-action` and the repository-level
-`OP_SERVICE_ACCOUNT_TOKEN` bootstrap secret. Its blast radius should be limited
-to preparing release PR branches, opening release PRs, creating release tags,
-and creating GitHub Releases in `jwilger/auto_review`.
+1. Register a private GitHub App owned by `10krco` with webhooks disabled and
+   repository **Contents** and **Pull requests** permissions set to **Read and write**.
+   Install it on `auto_review` only and leave the repository rulesets in force.
+2. Set the repository Actions variable `RELEASE_GITHUB_APP_CLIENT_ID` to the
+   GitHub App's client ID. Generate an App private key and store the PEM in the
+   `10krco` organization Actions secret `RELEASE_GITHUB_APP_PRIVATE_KEY`. Set
+   the secret to **Selected repositories** and select only `auto_review`.
+3. After the workflow change lands, confirm that release prepare opens or
+   updates a metadata-only PR from current `main` with a verified App commit
+   and that normal PR CI starts. Confirm publication on the next
+   maintainer-approved release. After both checks pass, retire the previous
+   release PAT once you confirm it has no other consumers.
 
-Release prepare does not commit or push with git. The repository rulesets
-require verified signatures and forbid force-pushes on every branch, so the
-workflow creates the `chore: release vX.Y.Z` commit through the GraphQL
-`createCommitOnBranch` mutation, which GitHub signs as verified for the token's
-account. When `release/vX.Y.Z` already exists but is not a single release
-commit on top of the current `main`, the workflow deletes the branch and creates
-it again from `main`. Deleting the branch closes any open release PR, and the
-workflow then opens a new one. Re-running against an up-to-date branch leaves it
-and its PR alone.
+After generating changed metadata, release prepare mints a short-lived
+installation token scoped to the current repository with Contents and Pull
+requests write access. The repository rulesets require verified signatures
+and forbid force-pushes on every branch, so the workflow creates the
+`chore: release vX.Y.Z` commit through GraphQL `createCommitOnBranch`.
+GitHub signs the commit for the App. The workflow deletes and recreates stale
+`release/vX.Y.Z` branches from `main` and opens a new PR. A branch that already
+contains the expected release commit is reused.
 
 Use the dedicated SSH signing key stored as `RELEASE_SIGNING_KEY` in the
 `Github Secrets` 1Password vault only for release artifacts. Release publish
-uses it to sign `SHA256SUMS`, and repository variables `RELEASE_BOT_NAME` and
-`RELEASE_BOT_EMAIL` identify that signing identity.
+uses it to sign `SHA256SUMS` and uses the repository variable
+`RELEASE_BOT_EMAIL` as the signing identity.
 
-Release publishing uses the same `GH_RELEASE_AUTOMATION_TOKEN` only after
-artifacts exist. It creates GitHub Releases with Linux binary artifacts,
-checksums, signatures, SBOM/provenance metadata, and release notes for
-`jwilger/auto_review`.
-
-The PR publishing credential model keeps `GH_RELEASE_AUTOMATION_TOKEN` out of
-checkout/build steps and exposes it only after artifacts exist. CI verifies PR
-release artifacts, uploads release-binary links to release PR descriptions, and
-keeps token-bearing publish steps scoped to GitHub release operations.
+CI builds the release PR artifact without an installation token. After
+building and verifying the final artifacts, the publish job mints a separate
+installation token with Contents write access for the current repository.
+It uses the token to create the tag and GitHub Release with the Linux binary
+archive, checksums, signatures, SBOM, provenance, and release notes. GitHub's
+token action revokes each installation token at the end of its job.
 
 Final release publication verifies the reviewed Linux x86_64 binary archive,
 attaches the final binary assets, and includes verification commands in the
@@ -217,15 +218,47 @@ ssh-keygen -Y verify -f allowed-signers -I <release-bot-email> -n file -s SHA256
 If you run Prometheus, drop in [`deploy/prometheus/auto_review.rules.yaml`](../deploy/prometheus/auto_review.rules.yaml)
 for pre-baked recording + alerting rules covering signature
 failures, payload-decode failures, success rate, poller stall,
-review latency p95, and per-class failure spikes. Installation and tuning notes
+review latency p95, daily review cost and volume, and per-class failure spikes. Installation and tuning notes
 are in [Deployment](./DEPLOYMENT.md#prometheus-and-grafana).
 
 If you run Grafana, import
 [`deploy/grafana/auto_review.dashboard.json`](../deploy/grafana/auto_review.dashboard.json)
-for a five-row dashboard covering the funnel, review outcomes,
-skip paths, webhook intake, and chat surface.
+for a dashboard covering the funnel, review outcomes, skip paths,
+webhook intake, chat, quality and capacity, and cost and volume.
 
+The **Cost & volume** row aggregates successful reviews across gateways over
+the last 24 hours. Compare the mean number of posted findings
+(`auto_review:findings_per_review:1d`) with the estimated mean and p95 cost
+(`auto_review:review_cost_usd_mean:1d` and `auto_review:review_cost_usd_p95:1d`).
+Empty windows have no value. Windows with reviews and no recorded spend
+show a p95 of zero. Otherwise, Prometheus estimates p95 within the buckets,
+up to the highest finite boundary of $5.
+For estimated total spend on successful reviews over the same window, query
+`sum(increase(auto_review_review_cost_usd_sum[1d]))`.
 
+The **Review quality** row shows the seven-day addressed rate
+(`auto_review:finding_addressed_ratio:7d`) alongside outcome and feedback
+counts. Divide addressed findings on merged PRs by the sum of addressed,
+not addressed and dismissed findings on those PRs. Both incorrect and
+won’t-fix dismissals count against the rate. Unknown and pending verdicts
+and PRs closed without merging are excluded. With no decisions the rate
+has no value. Treat it as a lower bound because fixes outside the reviewed
+region can go undetected.
+
+Each successful gateway evaluation adds one observation per finding to
+`auto_review_finding_outcomes_total`, using `closed_unmerged` for an
+unmerged close. Reopening and closing a PR counts again. Feedback after
+close does not revise earlier samples, and offline backfills do not update
+gateway counters. The Prometheus estimate is approximate. Use the findings
+store for authoritative results. `auto_review_finding_feedback_total` counts
+new records by verb, and `auto_review_outcome_judge_calls_total` counts
+attempted batches, including attempts that time out.
+
+`AutoReviewOutcomeEvaluationFailures` warns when more than 10% of a
+gateway’s `auto_review_outcome_evaluations_total` attempts over the last
+hour fail for ten minutes straight. Check the gateway logs for storage
+errors, head conflicts and timeouts. An unknown finding verdict alone
+does not mean the evaluation failed.
 
 **Scrape metrics** at `GET /metrics` from your Prometheus and dashboard:
 
@@ -260,6 +293,15 @@ skip paths, webhook intake, and chat surface.
   (`rate(...sum[5m]) / rate(...count[5m])`).
 - `auto_review_review_findings_sum` — total findings posted across
   successful reviews. Useful for charting bot output volume.
+- `auto_review_findings_posted_total{severity}` and
+  `auto_review_findings_posted_by_category_total{category}` count posted
+  findings by severity (`error`, `warning`, `note`) and by the 11 fixed
+  categories. All series start at zero.
+- `auto_review_review_findings_per_review` and `auto_review_review_cost_usd`
+  are histograms of posted finding counts and estimated USD per successful
+  review. Both include reviews with zero findings, even when the cost footer
+  is hidden. The cost sum rounds each estimate to the nearest micro-dollar
+  and exports the total in dollars.
 - `auto_review_verifier_findings_dropped_total` — findings the
   cheap-tier verifier corrected away. Sustained drop ratio
   (`rate(...dropped[5m]) / (rate(...sum[5m]) + rate(...dropped[5m]))`)
@@ -514,6 +556,31 @@ Pick a value matching your worker
 capacity (CPU cores × something; rule of thumb: start at the
 number of CPU cores, raise if LLM I/O dominates).
 
+`AR_OUTCOME_MAX_JUDGED` sets the Cheap-tier finding allowance for the
+outcome evaluator (default 50 per PR, zero disables judgment). Remaining
+touched findings get an unknown outcome. A reservation counts against the
+PR until its finding expires, even when feedback supersedes the result
+or the process exits before the provider responds. No slots are reserved
+when the Cheap model is disabled.
+
+Automatic evaluation runs by default on signed PR close events from both
+hosts. Set `AR_OUTCOME_EVALUATION=0` to disable it. The gateway logs a
+warning if its shared queue fills or an evaluation exceeds five minutes.
+Use [manual backfill](./CLI.md#backfill-finding-outcomes) for missed work.
+A timeout leaves earlier writes and reserved judgment slots intact.
+
+After saving verdicts, the evaluator samples reactions on finding comments
+and, on Forgejo, records whether each thread was resolved. It ignores the
+reviewer's own reactions. The gateway adds `+1`, `heart`, `hooray` and
+`rocket` to `auto_review_finding_reactions_total{polarity="positive"}`
+and `-1` and `confused` to the `negative` series. Repeated close events
+can count the same reactions again. Sampling gets at most 15 seconds per
+PR and stops 10 seconds before the gateway deadline. Each failed read leaves
+the previous value intact, initially zero for counts and unknown for
+resolution. A successful empty reaction list resets counts to zero.
+Timeouts or storage errors can leave samples missing or stale.
+These signals never change a verdict.
+
 `AR_LLM_MAX_INFLIGHT` caps simultaneous LLM provider calls
 (`complete` and `embed`, across all tiers) for the whole process.
 `AR_REVIEW_CONCURRENCY` caps whole reviews, but one review can fan
@@ -630,11 +697,11 @@ Review behaviour comes from two sources:
   review proceeds.
 - **Operator environment variables** such as `AR_SEVERITY_FLOOR`.
 
-Base-branch repository config overrides operator defaults. Operator variables
-are defaults only: they apply when the repository config has no key for the
-same behaviour. Once a repository key exists for a behaviour (for example a
-future repository severity-floor key alongside `AR_SEVERITY_FLOOR`), the
-repository value wins. No operator variable caps or overrides a repository key.
+Base-branch repository config overrides operator defaults. An explicit
+`review.severity_floor` wins over both the profile and the environment.
+Otherwise `quiet` sets `warning` and `thorough` sets `note`. Only
+`standard` (the default) inherits the operator's floor. See
+[Review profiles](./USER-GUIDE.md#review-profiles) for category and inline limits.
 This is a maintainer decision recorded in
 [ADR-0024](./ADR-0024-base-branch-trusted-repository-instruction-files.md).
 
@@ -669,6 +736,22 @@ Validate locally:
 auto-review config validate .auto_review.yaml
 ```
 
+### Review statistics
+
+Run `auto-review stats --since 30d --repo owner/repo --provider forgejo --json`
+on a host with read access to the gateway's SQLite findings database.
+`--findings-db PATH` overrides `AR_FINDINGS_DB`. The default is `findings.db`
+beside the history file selected by `AR_HISTORY_DB` or the gateway default.
+The command opens an existing database read-only and needs no forge token.
+In-memory stores are process-local. DynamoDB reporting is deferred.
+
+A purge removes older reviews from future reports. Export a snapshot before
+cleanup if you need a longer reporting window. Run [outcome backfill](./CLI.md#backfill-finding-outcomes)
+for missed close events before interpreting [addressed rates](./CLI.md#review-statistics).
+Also backfill historical merged PRs where every finding received feedback
+before merge. Earlier versions could skip recording the merge for those PRs
+even when the close event arrived.
+
 ### 7.1.4 Purge old review-history rows
 
 Long-running deployments accumulate one row per PR ever
@@ -680,12 +763,20 @@ reviewed; closed PRs from months ago don't need their
 auto-review history purge --older-than-days 90
 ```
 
-`--history-db` reads `AR_HISTORY_DB` by default. Use
-`--dry-run` to see the row count before deleting (the
-deletion semantics are: rows whose `updated_at` is strictly
-older than the cutoff are dropped; the indexed query is
-fast enough that scheduling weekly is fine for any sane
-table size).
+`--history-db` reads `AR_HISTORY_DB`. The gateway stores successful runs and
+inline comments in `findings.db` beside history by default. `AR_FINDINGS_DB`
+overrides that path for both the gateway and purge. Set it to `:memory:` for
+process-local storage. In-memory history implies in-memory findings unless
+you explicitly choose a findings file. If startup or purge reports invalid
+Unicode in `AR_FINDINGS_DB`, set a valid UTF-8 path and retry. Neither
+command falls back to the sibling file for that error.
+
+Use the gateway's environment or pass both `--history-db` and `--findings-db`.
+Purge removes runs whose `posted_at` precedes the cutoff, including their
+findings and feedback, even for active PRs. History uses `updated_at` with
+the same strict cutoff. The files commit separately. Retry on failure.
+`--dry-run` reports the cutoff, total history rows and number of expired
+runs in the findings file.
 
 Safe to run while the gateway is up — SQLite handles
 concurrent access. A row dropped here just means the next
@@ -737,9 +828,18 @@ reviews when token usage is available and the price table has matching entries
 for the models used. Set `AR_REVIEW_COST_FOOTER=false` to keep recording
 `per_review_cost_usd` without posting that footer.
 
+The gateway shows a short finding ID and reply instructions on each inline
+comment by default. Set `AR_FINDING_FEEDBACK_HINT=false` to hide this line.
+The hidden finding marker remains available on both GitHub and Forgejo.
+This version identifies findings but does not record the disposition of replies.
+
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
-Default is `warning`: every Note-severity finding is dropped
+| Environment variable | Values | Default | Applies when |
+| --- | --- | --- | --- |
+| `AR_SEVERITY_FLOOR` | `note`, `warning`, `error` | `warning` | The profile is `standard` and the repository omits `review.severity_floor` |
+
+With the default settings, every Note-severity finding is dropped
 before posting. Notes function as the LLM's reasoning
 scratchpad — externalising observations about the diff makes
 the review pass more thorough — but they're pure noise on the
@@ -780,63 +880,60 @@ auto-review learnings list --unscoped          # legacy rows with no repository
 auto-review learnings list --json | jq    # machine-readable
 ```
 
-Each learning is scoped to one repository (lowercased `owner/repo`) and records
-the PR it was taught on; `list` prints both, with `-` (or `null` in `--json`)
-when unknown. See the [CLI reference](./CLI.md#learnings) for the flags.
+### Assign legacy learnings
 
-(For a custom inspection query, `sqlite3` against the file
-works too — the schema is documented in
-`crates/ar-index/src/sqlite_learnings.rs`.)
+Back up the store and inspect `auto-review learnings list` before assignment.
+Opening an older SQLite store adds `repo` and `origin_pr`. It backfills the
+repository for old review corrections starting with “Repository owner/repo
+only.” DynamoDB infers that scope on read when the attribute is absent.
+Check those assignments too, since a chat user could have typed the same
+prefix. The table shows the original PR when known.
 
-**Upgrading an older SQLite store (gateway):** opening a store created before
-repository scoping adds the `repo` and `origin_pr` columns and assigns a
-repository to rows whose text starts with "Repository `<owner>/<repo>` only."
-(old review corrections). Other older rows stay unscoped and are excluded from
-review retrieval; the gateway logs one startup `warn` with an
-`unscoped_learnings` count while any remain. A row whose stored `repo` value is
-not a valid `owner/repo` counts as unscoped too and is logged with a `warn`
-when read. Review unscoped rows with `learnings list --unscoped`, then re-teach
-them with `@<bot> remember` on a PR in the right repository or remove them with
-`learnings forget`. Because that prefix could also have been typed by a
-commenter through chat `remember`, audit the backfilled rows with
-`learnings list` after upgrading and remove any that do not belong to their
-repository.
-
-**Upgrading a DynamoDB store (AgentCore):** the AgentCore runtime logs no
-`unscoped_learnings` count at startup, and `auto-review learnings list` and
-`learnings forget` only open the SQLite store, so neither works against a
-DynamoDB table. Nothing in the table is rewritten. When an item with no `repo`
-attribute is read, it is scoped from the same "Repository `<owner>/<repo>`
-only." text prefix; every other such item is unscoped and excluded from review
-retrieval. An item whose `repo` attribute is not a valid `owner/repo` counts as
-unscoped and is logged with a `warn` when read. Audit the legacy items with the
-AWS CLI. The result holds both the unscoped items and the prefix-scoped ones
-that need checking:
+Reviews skip rows marked `repo=unscoped`, including malformed repository
+names. The gateway logs their count at startup. AgentCore does not.
+Assign only guidance that belongs in the destination repository.
 
 ```bash
-aws dynamodb scan \
-  --table-name "$AGENTCORE_LEARNINGS_DYNAMODB_TABLE" \
-  --filter-expression 'begins_with(pk, :p) AND attribute_not_exists(repo)' \
-  --expression-attribute-values '{":p":{"S":"learning#"}}' \
-  --projection-expression 'pk, #t' \
-  --expression-attribute-names '{"#t":"text"}'
+auto-review learnings list --unscoped
+auto-review learnings assign --id 12 --repo acme/web
+auto-review learnings list --repo acme/web
 ```
 
-Re-teach the ones to keep with `@<bot> remember` on a PR in the right
-repository, which writes a new item with a `repo` attribute, then delete the
-old item by its `pk`:
+Before using `--force` on DynamoDB, upgrade all AgentCore instances sharing
+the table and let chat requests on older versions finish. An older instance
+can complete a pending `forget` after reassignment and delete the moved row.
+
+To correct an existing assignment, add `--force` to the single-ID command.
+The text, embedding and origin PR stay unchanged. If every remaining unscoped
+row belongs to one repository, migrate them together.
 
 ```bash
-aws dynamodb delete-item \
-  --table-name "$AGENTCORE_LEARNINGS_DYNAMODB_TABLE" \
-  --key '{"pk":{"S":"learning#<ID>"}}'
+auto-review learnings assign --all-unscoped --repo acme/web
+auto-review learnings list --unscoped
 ```
 
-`@<bot> forget <ID>` on a PR also removes a prefix-scoped legacy item of that
-PR's repository, but it cannot remove an unscoped item; use `delete-item` for
-those.
+Bulk assignment skips scoped rows. Each update checks the current scope.
+If an update fails, earlier assignments remain. Inspect the remaining rows
+before retrying.
 
-**Forget a single learning:**
+For AgentCore, use the same [CLI commands](./CLI.md#learnings) with the
+DynamoDB table and your configured AWS region. Listing needs `Scan`, single
+assignment needs `GetItem` and `UpdateItem`, and bulk needs all three.
+Listing uses strongly consistent reads to show completed assignments.
+Budget for the extra read capacity. A scan can still overlap a migration.
+The current `agentcore serve` command configures only a reasoning model.
+It skips learning retrieval because that requires an embedding model.
+Assignment changes ownership in storage and does not enable retrieval.
+
+```bash
+unset AR_LEARNINGS_DB
+table="$AGENTCORE_LEARNINGS_DYNAMODB_TABLE"
+auto-review learnings list --learnings-dynamodb-table "$table" --unscoped
+auto-review learnings assign --learnings-dynamodb-table "$table" --id 12 --repo acme/web
+```
+
+### Forget a single SQLite learning
+
 ```bash
 auto-review learnings forget --id <ID>
 ```
@@ -901,6 +998,32 @@ After upgrading **Forgejo** (not auto_review), restart auto_review too: it
 keeps the Forgejo version it probed at first use for the life of the process,
 so new review-thread capabilities (for example suggestion blocks on v18) are
 picked up only after a restart.
+
+### Migrating automatic approvals
+
+The default is now `shadow`. **Deployments whose branch protection relies
+on the bot's approval must set `approval.mode: on`** in the base branch's
+`.auto_review.yaml`. Use nested keys as shown below.
+
+```yaml
+approval:
+  mode: on
+```
+
+On both hosts, `on` approves only Ready reviews for merge readiness.
+`shadow` reports eligibility and `off` disables automatic approvals.
+Configure `critical_paths`, `allowed_authors`, `exclude_authors`,
+`max_finding_severity`, `max_changed_files` and `max_changed_lines` as
+described in the [user guide](./USER-GUIDE.md#merge-recommendation).
+There is no operator ceiling or `AR_APPROVAL_MAX_MODE` environment variable.
+
+Check dismissal permissions before rollout. If the host explicitly denies
+dismissal of the bot's previous change request, `on` and `shadow` allow a
+logged clearing approval. The host can count it as an approval despite its explanatory
+text. Timeouts, rate limits and server errors leave the review as a comment.
+The bot requires a complete HTTP 403 response with a recognized permission
+message. An unfamiliar, missing or truncated response leaves the old block
+for manual verification, as does a denied dismissal in `off`.
 
 ## 9.1 Forgejo review-comment resolution gap
 

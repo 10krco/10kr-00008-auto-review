@@ -1,6 +1,6 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
-use crate::mapping::UNCERTAINTY_FOOTER;
+use crate::mapping::{strip_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
 use crate::pipeline::ReviewArgs;
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
@@ -52,8 +52,15 @@ impl ThreadStatus {
                 })
                 && thread.findings().any(|posted| {
                     let (finding, _) = split_comparison(posted);
-                    finding == comment.body
-                        || finding.strip_suffix(UNCERTAINTY_FOOTER) == Some(comment.body.as_str())
+                    // A different or omitted fix still describes the same concern.
+                    let prose = finding.strip_suffix(UNCERTAINTY_FOOTER).unwrap_or(finding);
+                    let concern = prose
+                        .split_once(EVIDENCE_MARKER)
+                        .map_or(prose, |(prefix, _)| prefix);
+                    concern
+                        .split_once(REPLACEMENT_MARKER)
+                        .map_or(concern, |(prefix, _)| prefix)
+                        == comment.body
                 })
         })
     }
@@ -199,7 +206,8 @@ pub(super) async fn reconcile(
 }
 
 /// Read provenance only from the final footer of a verified bot comment.
-fn split_comparison(body: &str) -> (&str, Option<&str>) {
+fn split_comparison(comment: &str) -> (&str, Option<&str>) {
+    let body = strip_marker(comment);
     let parsed = body
         .rsplit_once(COMPARISON_FOOTER)
         .and_then(|(finding, suffix)| {

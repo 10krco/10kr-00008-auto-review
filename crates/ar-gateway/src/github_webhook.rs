@@ -1,13 +1,13 @@
 //! Signed GitHub App webhook intake.
 
 use crate::dedup::CheckResult;
-use crate::github_review::{schedule, schedule_comment, PullRequestEvent};
-use crate::webhook::candidate_response;
+use crate::github_review::{schedule, schedule_comment};
+use crate::webhook::{accept_close, candidate_response, ReviewEdits};
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_github::{
-    verify_webhook_signature, AppReviewHost, InstallationRef, IssueCommentEvent,
+    verify_webhook_signature, AppReviewHost, InstallationRef, IssueCommentEvent, PullRequestEvent,
     PullRequestReviewCommentEvent, WebhookRepository, WebhookSignatureError, WebhookUser,
 };
 use axum::body::Bytes;
@@ -15,7 +15,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use core::time::Duration;
-use serde::Deserialize;
 use tokio::time::timeout;
 
 /// Header carrying the HMAC signature.
@@ -35,6 +34,8 @@ struct CommentEvent<'event> {
     action: &'event str,
     /// Comment text.
     body: &'event str,
+    /// Id of the triggering comment, distinct from any reply parent.
+    comment_id: u64,
     /// Whether this comment is on the automatic follow-up surface.
     follow_up: bool,
     /// GitHub App installation supplied with the event.
@@ -47,20 +48,6 @@ struct CommentEvent<'event> {
     repository: &'event WebhookRepository,
     /// Account that sent the event.
     sender: &'event WebhookUser,
-}
-
-/// GitHub adds a parent ID only on replies, not on new inline threads.
-#[derive(Deserialize)]
-struct ReviewCommentReply {
-    /// Comment containing the optional parent ID.
-    comment: ReplyParent,
-}
-
-/// Parent link on an inline reply.
-#[derive(Deserialize)]
-struct ReplyParent {
-    /// GitHub comment ID of the thread parent.
-    in_reply_to_id: Option<u64>,
 }
 
 /// Chat admitted by a mention or awaiting verification of the thread parent.
@@ -208,6 +195,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 CommentEvent {
                     action: &evt.action,
                     body: evt.comment.body(),
+                    comment_id: evt.comment.id,
                     sender: &evt.sender,
                     repository: &evt.repository,
                     installation: evt.installation,
@@ -246,15 +234,14 @@ async fn handle_review_comment(
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
-    let reply_parent = serde_json::from_slice::<ReviewCommentReply>(body)
-        .ok()
-        .and_then(|reply| reply.comment.in_reply_to_id);
+    let reply_parent = evt.comment.in_reply_to_id;
     handle_comment(
         state,
         github,
         CommentEvent {
             action: &evt.action,
             body: evt.comment.body(),
+            comment_id: evt.comment.id,
             sender: &evt.sender,
             repository: &evt.repository,
             installation: evt.installation,
@@ -336,10 +323,8 @@ async fn handle_pull_request(
     }
     // The signed delivery is bounded above. The DTO has a fixed shape and
     // ignores additional GitHub fields without allocating a JSON value tree.
-    let parsed = serde_json::from_slice::<PullRequestEvent>(body);
-    let retry_on_full = parsed
-        .as_ref()
-        .is_ok_and(super::github_review::PullRequestEvent::is_edit);
+    let parsed = serde_json::from_slice::<PullRequestEvent<ReviewEdits>>(body);
+    let retry_on_full = parsed.as_ref().is_ok_and(|event| event.action == "edited");
     if !retry_on_full && duplicate().await {
         return (StatusCode::OK, "duplicate").into_response();
     }
@@ -347,6 +332,17 @@ async fn handle_pull_request(
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
+    if evt.action == "closed" {
+        return accept_close(
+            state,
+            "github",
+            evt.repository.owner.login,
+            evt.repository.name,
+            evt.number,
+            evt.pull_request.head.sha,
+            evt.pull_request.merged,
+        );
+    }
     let result = schedule(state, github, evt, async {
         retry_on_full && duplicate().await
     })
@@ -483,36 +479,35 @@ async fn handle_comment(
         if let Some(schedule) = follow_up {
             schedule();
         }
-        state.metrics.record_chat_command();
-        state.metrics.record_chat_unconfigured();
-        tracing::warn!(
-            repo = %evt.repository.full_name,
-            pr = evt.pr_number,
-            "github chat command received but chat is not configured; ignoring"
-        );
+        log_unconfigured_chat(state, &evt);
         return accepted();
     };
 
     let ordinary_follow_up = evt.follow_up;
     let issue_number = evt.pr_number;
+    let comment_id = evt.comment_id;
+    let findings = state.findings.clone();
     let commenter_login = evt.sender.login.clone();
     let dispatcher = Arc::clone(&github.dispatcher);
     let bot_login = Arc::clone(&github.bot_login);
     let metrics = Arc::clone(&state.metrics);
     tokio::spawn(async move {
         let handler = ChatHandler {
+            findings: findings.as_deref(),
             host: host.as_ref(),
             llm: &chat.llm,
             learnings: chat.learnings.as_ref(),
             dispatcher: Some(dispatcher),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(comment_id),
+            pr_author_login: None,
             owner: &owner,
             repo: &repo,
             issue_number,
             commenter_login: &commenter_login,
             bot_login: &bot_login,
-            reply_to_comment_id: None,
+            reply_to_comment_id: evt.reply_parent,
         };
         metrics.record_chat_command();
         let route = handler.resolve_route(&ctx, &command).await;
@@ -521,7 +516,10 @@ async fn handle_comment(
         }) {
             schedule();
         }
-        if let Err(error) = handler.handle_resolved(ctx, command, &route).await {
+        if let Err(error) = handler
+            .handle_resolved_observed(ctx, command, &route, |verb| metrics.record_feedback(verb))
+            .await
+        {
             tracing::error!(
                 %owner, %repo, pr = issue_number, %error,
                 "github chat handler failed"
@@ -529,6 +527,17 @@ async fn handle_comment(
         }
     });
     accepted()
+}
+
+/// Report a recognized command when chat is disabled.
+fn log_unconfigured_chat(state: &AppState, evt: &CommentEvent<'_>) {
+    state.metrics.record_chat_command();
+    state.metrics.record_chat_unconfigured();
+    tracing::warn!(
+        repo = %evt.repository.full_name,
+        pr = evt.pr_number,
+        "github chat command received but chat is not configured; ignoring"
+    );
 }
 
 /// Records a payload decode failure and returns its HTTP response.
@@ -552,6 +561,7 @@ fn reject(status: StatusCode, msg: &str) -> Response {
 mod tests {
     use super::DELIVERY_HEADER;
     use crate::dedup::RecentDeliveries;
+    use crate::feedback_fixture;
     use crate::{build_router, AppState, GitHubDeps};
     use alloc::sync::Arc;
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
@@ -565,7 +575,7 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::time::Duration;
     use std::sync::Mutex;
-    use tokio::sync::Notify;
+    use tokio::sync::{mpsc, Notify};
     use tokio::time::{advance, pause, resume, sleep, timeout};
     use tower::ServiceExt as _;
     use wiremock::matchers::{header, method, path, query_param};
@@ -576,7 +586,6 @@ mod tests {
     const INSTALLATION_ID: u64 = 42;
     const PR_NUMBER: u64 = 42;
     const REVIEW_PARENT_ID: u64 = 123;
-
     struct RecordingDispatcher {
         seen: Mutex<Vec<ReviewJob>>,
     }
@@ -1176,6 +1185,9 @@ mod tests {
             serde_json::from_slice(&issue_comment_payload("Please check this", "alice", "User"))
                 .unwrap();
         match kind {
+            "feedback-reply" => {
+                payload["comment"]["body"] = "@auto-review incorrect".into();
+            }
             "mention" | "mention-reply" => {
                 payload["comment"]["body"] = "@auto-review help".into();
             }
@@ -1208,6 +1220,7 @@ mod tests {
             | "reply-in-other-repository"
             | "reply-to-deleted-comment"
             | "bot-reply"
+            | "feedback-reply"
             | "mention-reply"
             | "re-review-reply"
             | "classified-reply"
@@ -1238,6 +1251,82 @@ mod tests {
             .headers_mut()
             .insert(DELIVERY_HEADER, delivery.parse().unwrap());
         request
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Signed fixture and recorded evaluation must be available"
+    )]
+    async fn signed_close_evaluates_only_the_final_head_on_each_host() {
+        let server = MockServer::start().await;
+        for provider in ["forgejo", "github"] {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).unwrap();
+            let secret = hex::encode(bytes);
+            for (action, merged, setting) in [
+                ("closed", true, None),
+                ("closed", true, Some(0)),
+                ("closed", false, Some(1)),
+                ("opened", false, None),
+                ("synchronize", false, None),
+                ("synchronized", false, None),
+            ] {
+                let dispatcher = RecordingDispatcher::new();
+                let mut state = AppState::new(
+                    secret.as_str(),
+                    Arc::<RecordingDispatcher>::clone(&dispatcher),
+                )
+                .with_github(GitHubDeps::new(
+                    secret.as_str(),
+                    app_host(&server.uri()),
+                    Arc::<RecordingDispatcher>::clone(&dispatcher),
+                ));
+                let (tx, mut rx) = mpsc::channel(2);
+                assert!(
+                    rx.capacity() > 1,
+                    "duplicate submissions must remain observable"
+                );
+                state.configure_outcomes(setting, tx);
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "action": action, "number": PR_NUMBER, "installation": {"id": INSTALLATION_ID},
+                    "pull_request": {"number": PR_NUMBER, "title":"test", "draft": false,
+                        "merged": merged, "merge_commit_sha":"cafebabe", "user":{"login":"u","id":PR_NUMBER},
+                        "head":{"ref":"topic","sha":"deadbeef"}, "base":{"ref":"main","sha":"abcdef12"}},
+                    "repository":{"name":"r","full_name":"o/r","default_branch":"main","owner":{"login":"o","id":PR_NUMBER}},
+                    "sender":{"login":"u","id":INSTALLATION_ID}
+                })).unwrap();
+                let signature = sign(&secret, &payload);
+                let request = if provider == "github" {
+                    github_request("pull_request", &payload, Some(&signature))
+                } else {
+                    Request::post("/webhooks/forgejo")
+                        .header("x-forgejo-event", "pull_request")
+                        .header(
+                            "x-forgejo-signature",
+                            signature.trim_start_matches("sha256="),
+                        )
+                        .body(Body::from(payload))
+                        .unwrap()
+                };
+                let response = build_router(state).oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                if action == "closed" {
+                    assert!(dispatcher.jobs().is_empty());
+                }
+                if setting != Some(0) && action == "closed" {
+                    let (key, head, status) = rx.try_recv().unwrap();
+                    assert_eq!(key.provider, provider);
+                    assert_eq!(
+                        (key.owner.as_str(), key.repo.as_str(), key.pr_number),
+                        ("o", "r", PR_NUMBER)
+                    );
+                    assert_eq!(head, "deadbeef");
+                    assert_eq!(status, if merged { "merged" } else { "closed" });
+                }
+                rx.try_recv().unwrap_err();
+            }
+        }
     }
 
     #[tokio::test]
@@ -2257,6 +2346,16 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn github_feedback_uses_signed_review_parent() {
+        assert_chat_comment_jobs(
+            "feedback-reply",
+            &[],
+            "Recorded: incorrect for `ar:abcdef01`",
+        )
+        .await;
+    }
+
     async fn assert_chat_comment_jobs(kind: &str, script: &[&str], reply: &str) {
         assert_chat_comment_jobs_with_draft(kind, script, reply, None).await;
     }
@@ -2339,9 +2438,14 @@ mod tests {
             )),
             learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
         });
-        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
+        let mut state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
             .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
             .with_github(deps.clone());
+        if kind == "feedback-reply" {
+            let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+            feedback_fixture::posted_finding(&store, "github", PR_NUMBER, 123).await;
+            state.findings = Some(Arc::new(store));
+        }
         let metrics = Arc::clone(&state.metrics);
         let app = build_router(state);
         for status in [StatusCode::ACCEPTED, StatusCode::OK] {

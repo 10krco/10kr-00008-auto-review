@@ -3,15 +3,25 @@
 use async_trait::async_trait;
 use core::iter::once;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("repository host error: {message}")]
 pub struct HostError {
     /// Human-readable failure description, rendered by `Display`.
     message: String,
+    /// Only a confirmed permission refusal can authorize a clearing approval.
+    refused: bool,
 }
 
 impl HostError {
+    /// Whether the host explicitly refused to dismiss the request.
+    #[must_use = "an unknown outcome cannot authorize a clearing approval"]
+    #[inline]
+    pub fn dismissal_refused(&self) -> bool {
+        self.refused
+    }
+
     #[must_use = "reading the message has no side effect"]
     #[inline]
     pub fn message(&self) -> &str {
@@ -22,6 +32,16 @@ impl HostError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            refused: false,
+        }
+    }
+
+    /// Use only for a complete response explicitly denying permission to dismiss.
+    #[inline]
+    pub fn refused_dismissal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: true,
         }
     }
 }
@@ -184,6 +204,15 @@ impl OwnedReviewThread {
     }
 }
 
+/// A comment reaction. Deleted accounts have an empty login.
+#[derive(Debug, Deserialize)]
+#[non_exhaustive]
+pub struct Reaction {
+    pub content: String,
+    #[serde(rename = "user", deserialize_with = "author_login")]
+    pub user_login: String,
+}
+
 #[async_trait]
 pub trait ReviewHost: Send + Sync {
     /// Login of the account this host acts as, used to find the bot's own
@@ -214,6 +243,22 @@ pub trait ReviewHost: Send + Sync {
         pr_number: u64,
         request: &CreateReviewRequest,
     ) -> Result<CreatedReview, HostError>;
+
+    /// Dismiss a review the caller verified belongs to the bot.
+    #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), HostError> {
+        let _: &str = message;
+        Err(HostError::new(format!(
+            "review dismissal not available for {owner}/{repo}#{pr_number} review {review_id}"
+        )))
+    }
 
     /// Replace the body of an existing top-level issue/PR comment.
     ///
@@ -253,6 +298,12 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Whether pagination may have omitted files at this result length.
+    #[inline]
+    async fn file_list_may_be_capped(&self, _count: usize) -> bool {
+        false
+    }
+
     async fn get_compare_diff(
         &self,
         owner: &str,
@@ -289,6 +340,21 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Compare from the posted tree, never from a different merge base.
+    /// Hosts must opt in because generic comparisons may use a merge base.
+    #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<OutcomeDiff, HostError> {
+        Err(HostError::new(format!(
+            "direct comparison not available for {owner}/{repo}:{base}..{head}"
+        )))
+    }
+
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -309,6 +375,31 @@ pub trait ReviewHost: Send + Sync {
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<ChangedFile>, HostError>;
+
+    /// Read reactions on an inline review comment.
+    #[inline]
+    async fn list_comment_reactions(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _comment_id: u64,
+    ) -> Result<Vec<Reaction>, HostError> {
+        Err(HostError::new("comment reactions unsupported"))
+    }
+
+    /// List inline review comments by all authors, including replies.
+    /// Callers can match the author against [`Self::bot_login`].
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<InlineReviewComment>, HostError> {
+        Err(HostError::new(format!(
+            "inline review comments not available for {owner}/{repo}#{pr_number}"
+        )))
+    }
 
     async fn list_pr_review_comments(
         &self,
@@ -332,6 +423,18 @@ pub trait ReviewHost: Send + Sync {
         pr_number: u64,
     ) -> Result<Vec<PullReviewSummary>, HostError>;
 
+    /// List all reviews before choosing a dismissal target. Hosts with
+    /// best-effort pagination must override this to reject incomplete reads.
+    #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, HostError> {
+        self.list_pull_reviews(owner, repo, pr_number).await
+    }
+
     async fn post_commit_status(
         &self,
         owner: &str,
@@ -352,6 +455,24 @@ pub trait ReviewHost: Send + Sync {
         Err(HostError::new(format!(
             "issue comments not available for {owner}/{repo}#{issue_number}"
         )))
+    }
+
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "forgejo"
+    }
+
+    /// Resolve a quote only when its link belongs to this host and pull request.
+    #[inline]
+    fn quoted_comment_id(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _link: &str,
+    ) -> Option<u64> {
+        None
     }
 
     /// Resolve a previously inventoried bot-owned thread. Return an error
@@ -401,6 +522,8 @@ pub trait ReviewHost: Send + Sync {
 pub struct ReviewComment {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_position: Option<u32>,
@@ -449,12 +572,14 @@ pub struct CreatedReview {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct ChangedFile {
-    #[serde(default)]
-    pub additions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
     #[serde(default)]
     pub changes: u32,
-    #[serde(default)]
-    pub deletions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
     pub filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
@@ -462,6 +587,28 @@ pub struct ChangedFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_filename: Option<String>,
     pub status: String,
+}
+
+/// Evidence from comparing the same path in two Git trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathEvidence {
+    Changed,
+    Unchanged,
+    WholeFile,
+}
+
+/// Direct tree comparison and optional independent evidence of coverage.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "workspace host adapters construct comparisons by struct literal"
+)]
+pub struct OutcomeDiff {
+    /// Unified Git diff on the posted coordinates.
+    pub diff: String,
+    /// First-page comparison inventory when the provider offers one.
+    pub inventory: Option<Vec<ChangedFile>>,
+    /// Paths independently compared by blob ID and file mode.
+    pub path_evidence: HashMap<String, PathEvidence>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -494,12 +641,22 @@ pub struct CommitStatus {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct PullRequestSummary {
+    /// Empty when the host omits the user or the account was deleted.
+    #[serde(
+        default,
+        rename = "user",
+        deserialize_with = "author_login",
+        serialize_with = "serialize_author"
+    )]
+    pub author_login: String,
     pub base: PullRequestRefSummary,
     #[serde(default, deserialize_with = "empty_string_when_null")]
     pub body: String,
     #[serde(default)]
     pub draft: bool,
     pub head: PullRequestRefSummary,
+    #[serde(default)]
+    pub merged: bool,
     pub number: u64,
     #[serde(default = "default_pr_state")]
     pub state: String,
@@ -525,15 +682,55 @@ pub struct PullRequestRefSummary {
               every consumer is in this publish = false workspace, so new fields are coordinated edits"
 )]
 pub struct PullReviewSummary {
+    /// Review summary, including the bot's pre-merge checks.
+    #[serde(default, deserialize_with = "empty_string_when_null")]
+    pub body: String,
     /// Number of inline (code) comments the review holds, when the host
     /// reports it. `None` means unknown, not zero.
     #[serde(default)]
     pub comments_count: Option<u64>,
+    /// Forgejo may preserve the original state on dismissed reviews.
+    #[serde(default)]
+    pub dismissed: bool,
     pub id: u64,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub user: PrReviewCommentUser,
+}
+
+/// Side of an inline comment in the reviewed diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiffSide {
+    /// Added or context line on the head side.
+    New,
+    /// Deleted line on the base side.
+    Old,
+}
+
+/// A posted review comment with its file anchor and thread metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "both workspace forge adapters construct this record by struct literal"
+)]
+pub struct InlineReviewComment {
+    /// Login, or empty when the account has been deleted.
+    pub author: String,
+    pub body: String,
+    pub id: u64,
+    pub in_reply_to: Option<u64>,
+    /// One-based start, absent when the host has no current line.
+    pub line: Option<u64>,
+    /// Inclusive end, only present for ranges.
+    pub line_end: Option<u64>,
+    pub path: String,
+    /// GitHub REST does not expose thread resolution.
+    pub resolved: Option<bool>,
+    pub review_id: Option<u64>,
+    /// Absent for unanchored comments or when the host omits the side.
+    pub side: Option<DiffSide>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -601,8 +798,28 @@ pub struct IssueSummary {
     pub title: String,
 }
 
-/// Serde default for [`PullRequestSummary::state`]: hosts that omit the
-/// state only list open pull requests.
+/// Read the nested user, including a null user for deleted accounts.
+fn author_login<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PrReviewCommentUser>::deserialize(deserializer)?
+        .map_or_else(String::new, |user| user.login))
+}
+
+/// Preserve the host's nested wire format on a round trip.
+fn serialize_author<S>(login: &str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    PrReviewCommentUser {
+        login: login.to_owned(),
+        is_bot: false,
+    }
+    .serialize(serializer)
+}
+
+/// Hosts that omit state only list open pull requests.
 fn default_pr_state() -> String {
     "open".to_owned()
 }
