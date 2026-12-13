@@ -65,7 +65,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             outcome_at: 11,
             outcome_reason: None,
             outcome_source: EvaluationSource::LlmJudge,
-            pr_state_at_eval: "merged".into(),
+            pr_state_at_eval: "open".into(),
         };
         store.set_outcome(&key, &evaluation).await?;
         evaluation.outcome = Verdict::Unknown;
@@ -77,7 +77,9 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             .map_err(|_rows| "expected one posted finding")?;
         assert_eq!(row.outcome, "not_addressed");
         assert_eq!(row.outcome_source.as_deref(), Some("llm_judge"));
+        fake.reads.lock().await.clear();
         store.set_comment_id(&key, 9).await?;
+        let binding_reads = fake.reads.lock().await.clone();
         for (author, verb, created) in [
             (false, FeedbackVerb::Addressed, 12),
             (true, FeedbackVerb::Wontfix, 13),
@@ -95,6 +97,8 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         }
         store.set_outcome(&key, &evaluation).await?;
         store.record_findings(&run, &findings).await?;
+        store.begin_evaluation(&run.pr, "last", "closed").await?;
+        store.begin_evaluation(&run.pr, "reopened", "open").await?;
         run.review_id = 3;
         run.posted_at = 11;
         store.record_findings(&run, &findings).await?;
@@ -106,6 +110,11 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         assert_eq!(old.outcome, "dismissed_wont_fix");
         assert_eq!(old.outcome_source.as_deref(), Some("feedback"));
         assert_eq!(old.comment_id, Some(9));
+        assert_eq!(old.pr_state_at_eval.as_deref(), Some("closed"));
+        assert!(
+            binding_reads.iter().all(|read| read.1 != "PR#0000000001#"),
+            "binding one inline comment should not query the complete PR"
+        );
         assert_eq!(new.outcome, "pending");
         run.pr.provider = "forgejo".into();
         assert!(store.findings_for_pr(&run.pr).await?.is_empty());
@@ -218,21 +227,12 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
     let marker = "PR#0000000001#FINDING#id";
     let pk = "REPO#github#o/r";
     let item_key = (pk.to_owned(), marker.to_owned());
-    let run_item = attribute(
-        "PR#0000000001#RUN#2",
-        fake.items
-            .lock()
-            .await
-            .get(&(pk.to_owned(), "PR#0000000001#RUN#2".into()))
-            .ok_or("run")?,
-    );
-    let pending = fake
-        .items
-        .lock()
-        .await
-        .get(&item_key)
-        .cloned()
-        .ok_or("missing pending")?;
+    let seeded = fake.items.lock().await;
+    let run_key = "PR#0000000001#RUN#2";
+    let run_payload = seeded.get(&(pk.to_owned(), run_key.into())).ok_or("run")?;
+    let run_item = attribute(run_key, run_payload);
+    let pending = seeded.get(&item_key).cloned().ok_or("missing pending")?;
+    drop(seeded);
     seed.record_feedback(
         &key,
         &Feedback {
@@ -257,19 +257,22 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
     Mock::given(query()).and(body_partial_json(json!({"ExpressionAttributeValues":{":pk":{"S":"REVIEW#2"}}})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute("REPO#github#o/r#PR#0000000001#",&serde_json::to_string(&run.pr)?)]})))
         .expect(1).mount(&server).await;
-    Mock::given(query())
-        .and(body_partial_json(
-            json!({"ExpressionAttributeValues":{":prefix":{"S":marker}}}),
-        ))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute(marker,&pending)]})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    for payload in [&pending, &decided] {
-        Mock::given(query()).and(body_partial_json(json!({"ConsistentRead":true,"KeyConditionExpression":"pk = :pk AND begins_with(sk, :prefix)","ExpressionAttributeValues":{":pk":{"S":pk},":prefix":{"S":"PR#0000000001#"}}})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute(marker,payload),run_item]})))
+    for (prefix, items) in [
+        ("PR#0000000001#RUN#2", vec![run_item]),
+        ("PR#0000000001#STATE", Vec::new()),
+    ] {
+        Mock::given(query())
+            .and(body_partial_json(
+                json!({"ExpressionAttributeValues":{":prefix":{"S":prefix}}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":items})))
+            .expect(2)
+            .mount(&server)
+            .await;
+    }
+    for payload in [&pending, &pending, &decided] {
+        Mock::given(query()).and(body_partial_json(json!({"ConsistentRead":true,"KeyConditionExpression":"pk = :pk AND begins_with(sk, :prefix)","ExpressionAttributeValues":{":pk":{"S":pk},":prefix":{"S":marker}}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute(marker,payload)]})))
             .up_to_n_times(1).expect(1).mount(&server).await;
     }
     Mock::given(header("x-amz-target","DynamoDB_20120810.UpdateItem"))
@@ -367,5 +370,34 @@ async fn evaluation_head_is_atomic_on_failure() -> Result<(), Box<dyn Error>> {
         assert_eq!(store.reserve_judgment(&key, "b", 10).await?, registered);
         assert_ne!(store.reserve_judgment(&key, "a", 10).await?, registered);
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (mut run, [finding]) = fixture();
+    run.findings_posted = 17;
+    let findings: Vec<_> = (0..run.findings_posted)
+        .map(|number| Finding {
+            finding_id: format!("marker-{number}"),
+            ..finding.clone()
+        })
+        .collect();
+    *fake.pause_after.lock().await = Some(2);
+    let replacement = async {
+        fake.paused.notified().await;
+        assert_eq!(store.purge_older_than(11).await?, 1);
+        *fake.interrupt.lock().await = Some(1);
+        assert!(store.record_findings(&run, &findings).await.is_err());
+        fake.resume.notify_one();
+        Ok::<_, sqlx::Error>(())
+    };
+    tokio::try_join!(store.record_findings(&run, &findings), replacement)?;
+    store.record_findings(&run, &findings).await?;
+    assert_eq!(store.findings_for_pr(&run.pr).await?.len(), 17);
     Ok(())
 }

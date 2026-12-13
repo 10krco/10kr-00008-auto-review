@@ -2,7 +2,7 @@
 use alloc::collections::BTreeMap;
 use ar_index::dynamodb_findings::{Change, DynamoDbFindingStoreClient};
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// Items and observed reads, shared by independent store instances.
 #[derive(Default)]
@@ -11,8 +11,14 @@ pub struct Fake {
     pub interrupt: Mutex<Option<usize>>,
     /// Partition and sort key to serialized payload.
     pub items: Mutex<BTreeMap<(String, String), String>>,
+    /// Pause a writer once the requested number of transactions commits.
+    pub pause_after: Mutex<Option<usize>>,
+    /// Let a concurrent client run while the first writer is waiting.
+    pub paused: Notify,
     /// Key conditions sent to the fake.
     pub reads: Mutex<Vec<(String, String)>>,
+    /// Release the waiting client.
+    pub resume: Notify,
 }
 
 #[async_trait]
@@ -62,6 +68,17 @@ impl DynamoDbFindingStoreClient for Fake {
                 items.insert(key, value);
             } else {
                 items.remove(&key);
+            }
+        }
+        drop(items);
+        let mut pause = self.pause_after.lock().await;
+        if let Some(left) = *pause {
+            *pause = left.checked_sub(1);
+            if *pause == Some(0) {
+                *pause = None;
+                drop(pause);
+                self.paused.notify_one();
+                self.resume.notified().await;
             }
         }
         Ok(true)

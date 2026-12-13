@@ -82,6 +82,8 @@ enum Item {
 struct Observation {
     /// Evaluated head.
     head: String,
+    /// Previous observations still referenced by an evaluated posting.
+    prior: BTreeMap<String, (String, u64)>,
     /// Corresponding PR state.
     state: String,
     /// Last eligible publication.
@@ -96,7 +98,7 @@ enum Phase {
     /// Fully published.
     Published(u64),
     /// Retryable upload in progress.
-    Staging([u8; 32]),
+    Staging([u8; 32], usize),
 }
 
 /// Scoped rows keyed by the complete sort key.
@@ -108,21 +110,21 @@ impl DynamoDbFindingStore {
     async fn edit<T>(
         &self,
         pr: &FindingPr,
-        serial: bool,
+        target: Option<&FindingKey>,
         apply: impl Fn(&mut Rows) -> Result<T, Error> + Send + Sync,
     ) -> Result<T, Error> {
         const ATTEMPTS: usize = 8;
         let cursor = format!("{}STATE", prefix(pr));
         for _ in 0..ATTEMPTS {
-            let old = if serial {
-                self.snapshot(pr).await?
+            let old = if let Some(key) = target {
+                self.read_posting(pr, key).await?
             } else {
-                self.read(pr).await?
+                self.snapshot(pr).await?
             };
             let mut rows = decode(&old)?;
             let result = apply(&mut rows)?;
             let (version, head) = revision(&rows, pr);
-            if serial || head.is_some() {
+            if target.is_none() || head.is_some() {
                 rows.insert(
                     cursor.clone(),
                     Item::Revision(version.saturating_add(1), head.cloned()),
@@ -184,6 +186,27 @@ impl DynamoDbFindingStore {
             .query(&self.table, &partition(pr), &prefix(pr))
             .await
     }
+    /// Binding comments and writing verdicts must not reread every other
+    /// marker in the PR for each inline comment.
+    async fn read_posting(
+        &self,
+        pr: &FindingPr,
+        key: &FindingKey,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let mut items = BTreeMap::new();
+        let pk = partition(pr);
+        let base = prefix(pr);
+        for sk in [
+            format!("{base}RUN#{}", key.review_id),
+            format!("{base}FINDING#{}", key.finding_id),
+            format!("{base}STATE"),
+        ] {
+            if let Some(value) = self.client.query(&self.table, &pk, &sk).await?.remove(&sk) {
+                items.insert(sk, value);
+            }
+        }
+        Ok(items)
+    }
     /// The STATE sort key comes after all markers and runs. Reject a
     /// paginated read that spans publication or retention of any batch.
     async fn snapshot(&self, pr: &FindingPr) -> Result<BTreeMap<String, String>, Error> {
@@ -214,7 +237,7 @@ impl FindingStore for DynamoDbFindingStore {
         head: &str,
         state: &str,
     ) -> Result<Vec<StoredFinding>, Error> {
-        self.edit(pr, true, |rows| {
+        self.edit(pr, None, |rows| {
             observe(rows, pr, head, state);
             Ok(ordered(rows))
         })
@@ -235,7 +258,7 @@ impl FindingStore for DynamoDbFindingStore {
                 .ok_or_else(|| invalid(()))?;
             loop {
                 if let Some(deleted) = self
-                    .edit(&pr, true, |rows| purge_batch(rows, sk, cutoff))
+                    .edit(&pr, None, |rows| purge_batch(rows, sk, cutoff))
                     .await?
                 {
                     total = total.saturating_add(u64::from(deleted));
@@ -257,7 +280,7 @@ impl FindingStore for DynamoDbFindingStore {
             feedback.actor_login,
             feedback.verb.as_str()
         );
-        self.edit(&pr, true, |rows| {
+        self.edit(&pr, None, |rows| {
             if posting(rows, &pr, key).is_none() {
                 return Ok(false);
             }
@@ -295,27 +318,32 @@ impl FindingStore for DynamoDbFindingStore {
         let run_key = format!("{base}RUN#{}", run.review_id);
         let digest: [u8; 32] =
             Sha256::digest(serde_json::to_vec(&(run, findings)).map_err(invalid)?).into();
-        let mut batches = findings.iter().enumerate().collect::<Vec<_>>();
-        let mut remaining = batches.as_mut_slice();
+        let mut started = false;
         loop {
-            let remaining_len = remaining.len();
-            let (batch, tail) = remaining.split_at_mut(remaining.len().min(BATCH));
             let done = self
-                .edit(&run.pr, true, |rows| {
-                    match rows.get(&run_key) {
+                .edit(&run.pr, None, |rows| {
+                    // A retention pass can remove a staging run between
+                    // batches. Only the current run knows its saved position.
+                    let start = match rows.get(&run_key) {
                         Some(Item::Run(_, Phase::Published(_))) => return Ok(true),
-                        Some(Item::Run(_, Phase::Staging(previous))) if *previous != digest => {
-                            return Err(Error::Protocol("mismatched DynamoDB review retry".into()))
+                        Some(Item::Run(_, Phase::Staging(previous, count))) => {
+                            if *previous != digest {
+                                return Err(Error::Protocol(
+                                    "mismatched DynamoDB review retry".into(),
+                                ));
+                            }
+                            *count
                         }
                         Some(Item::Run(_, Phase::Deleting)) => {
                             return Err(Error::Protocol("review retention in progress".into()))
                         }
-                        None if remaining_len != findings.len() => {
-                            return Err(Error::Protocol("run purged during upload".into()))
-                        }
-                        _ => {}
-                    }
-                    for &(position, finding) in batch.iter() {
+                        None if !started => 0,
+                        _ => return Err(Error::Protocol("run purged during upload".into())),
+                    };
+                    let end = start.saturating_add(BATCH).min(findings.len());
+                    let batch = findings.get(start..end).ok_or_else(|| invalid(()))?;
+                    for (offset, finding) in batch.iter().enumerate() {
+                        let position = start.saturating_add(offset);
                         let sk = format!("{base}FINDING#{}", finding.finding_id);
                         let Item::Findings(group) =
                             rows.entry(sk).or_insert_with(|| Item::Findings(Vec::new()))
@@ -329,19 +357,19 @@ impl FindingStore for DynamoDbFindingStore {
                             group.push(pending(run, finding, position));
                         }
                     }
-                    let phase = if tail.is_empty() {
+                    let phase = if end == findings.len() {
                         Phase::Published(revision(rows, &run.pr).0.saturating_add(1))
                     } else {
-                        Phase::Staging(digest)
+                        Phase::Staging(digest, end)
                     };
                     rows.insert(run_key.clone(), Item::Run(run.clone(), phase));
-                    Ok(tail.is_empty())
+                    Ok(end == findings.len())
                 })
                 .await?;
             if done {
                 return Ok(());
             }
-            remaining = tail;
+            started = true;
         }
     }
     #[inline]
@@ -358,7 +386,7 @@ impl FindingStore for DynamoDbFindingStore {
         let Some(pr) = self.locate(key).await? else {
             return Ok(false);
         };
-        self.edit(&pr, true, |rows| {
+        self.edit(&pr, None, |rows| {
             if spent(rows) >= limit {
                 return Ok(false);
             }
@@ -383,7 +411,7 @@ impl FindingStore for DynamoDbFindingStore {
         let Some(pr) = self.locate(key).await? else {
             return Ok(());
         };
-        self.edit(&pr, false, |rows| {
+        self.edit(&pr, Some(key), |rows| {
             if let Some(entry) = posting(rows, &pr, key) {
                 entry.row.comment_id = Some(comment_id);
             }
@@ -402,7 +430,7 @@ impl FindingStore for DynamoDbFindingStore {
             finding_id: row.finding.finding_id.clone(),
             review_id: row.review_id,
         };
-        self.edit(&row.pr, false, |rows| {
+        self.edit(&row.pr, Some(&key), |rows| {
             let current =
                 observation(rows, &row.pr, key.review_id).map(|observed| observed.head.clone());
             let Some(entry) = posting(rows, &row.pr, &key) else {
@@ -435,7 +463,7 @@ impl FindingStore for DynamoDbFindingStore {
         let Some(pr) = self.locate(key).await? else {
             return Ok(());
         };
-        self.edit(&pr, false, |rows| {
+        self.edit(&pr, Some(key), |rows| {
             let current = observation(rows, &pr, key.review_id).cloned();
             if let Some(entry) = posting(rows, &pr, key) {
                 evaluate(entry, evaluation, observed_final_head, current.as_ref());
@@ -494,8 +522,18 @@ fn ordered(rows: &Rows) -> Vec<StoredFinding> {
         .map(|entry| {
             let mut row = entry.row.clone();
             if let Some(current) = observation(rows, &row.pr, row.review_id) {
-                if row.final_head_sha.as_ref() == Some(&current.head) {
-                    row.pr_state_at_eval = Some(current.state.clone());
+                if let Some(head) = &row.final_head_sha {
+                    if head == &current.head {
+                        row.pr_state_at_eval = Some(current.state.clone());
+                        return row;
+                    }
+                    if let Some((state, through)) = current.prior.get(head) {
+                        if matches!(rows.get(&format!("{}RUN#{}", prefix(&row.pr), row.review_id)),
+                            Some(Item::Run(_, Phase::Published(version))) if version <= through)
+                        {
+                            row.pr_state_at_eval = Some(state.clone());
+                        }
+                    }
                 }
             }
             row
@@ -724,25 +762,43 @@ fn observation<'rows>(rows: &'rows Rows, pr: &FindingPr, id: u64) -> Option<&'ro
 /// A delayed close cannot downgrade an already-observed merge.
 fn observe(rows: &mut Rows, pr: &FindingPr, requested_head: &str, requested_state: &str) {
     let (through, previous) = revision(rows, pr);
+    let postings = ordered(rows);
     let merged = previous
         .filter(|value| value.state == "merged")
         .map(|value| value.head.clone())
         .or_else(|| {
-            ordered(rows)
-                .into_iter()
+            postings
+                .iter()
                 .find(|row| row.pr_state_at_eval.as_deref() == Some("merged"))?
                 .final_head_sha
+                .clone()
         });
     let (head, state) = match (requested_state, merged) {
         ("closed", Some(sha)) => (sha, String::from("merged")),
         _ => (requested_head.into(), requested_state.into()),
     };
+    let mut prior = BTreeMap::new();
+    if let Some(last) = previous {
+        for old in postings.into_iter().filter_map(|row| row.final_head_sha) {
+            if old == head {
+                continue;
+            }
+            if old == last.head {
+                prior.insert(old, (last.state.clone(), last.through));
+                continue;
+            }
+            if let Some(saved) = last.prior.get(&old) {
+                prior.insert(old, saved.clone());
+            }
+        }
+    }
     rows.insert(
         format!("{}STATE", prefix(pr)),
         Item::Revision(
             through,
             Some(Observation {
                 head,
+                prior,
                 state,
                 through,
             }),

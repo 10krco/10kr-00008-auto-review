@@ -41,8 +41,14 @@ or `STATE` for concurrency control. Repeated markers keep distinct postings
 and replies by review ID. The same table holds `REVIEW#{review_id}` and
 `RUNS` lookup partitions for feedback and retention. No secondary index or
 table scan is needed. Large uploads publish only after the final batch.
-Retry interrupted uploads with the same review and findings. Each marker
-including all its reruns must fit within DynamoDB’s 400 KiB item limit.
+Each marker including all its reruns must fit within DynamoDB’s 400 KiB
+item limit.
+
+Look for `failed to record review findings` with the provider and review
+ID if a posted review is missing from measurement. An interrupted upload
+stays hidden. Only a caller retaining the exact original run and findings
+can resume it through the store API. Replaying the AgentCore invocation
+cannot restore the original upload. A forced review creates a new run.
 
 Forgejo gateway deployment remains supported separately. This path is for
 semantic review from CI when no dedicated gateway should be kept online.
