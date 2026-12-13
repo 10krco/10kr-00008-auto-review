@@ -121,7 +121,7 @@ fn native_range_requires_one_right_side_hunk() {
         findings: vec![finding(1, 9, "crosses gap"), finding(9, 10, "valid range")],
     };
     let patch =
-        "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\n@@ -8 +9,2 @@\n+added\n context\n";
+        "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\n@@ -7,2 +8,3 @@\n\n+added\n context\n";
     let request = output_to_review_request(
         &output,
         &Posting::new("github", "org/repo", 7, "deadbeef", patch),

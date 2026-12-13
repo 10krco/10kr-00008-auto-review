@@ -76,8 +76,8 @@ fn right_hunk(hunk: &str) -> Option<RangeInclusive<u32>> {
     let declared = count_text.parse::<u32>().ok()?;
     let actual = body
         .lines()
-        .take_while(|line| line.starts_with(['+', '-', ' ', '\\']))
-        .filter(|line| line.starts_with(['+', ' ']))
+        .take_while(|line| line.is_empty() || line.starts_with(['+', '-', ' ', '\\']))
+        .filter(|line| line.is_empty() || line.starts_with(['+', ' ']))
         .count();
     let count = declared.min(u32::try_from(actual).ok()?);
     Some(start..=start.checked_add(count.checked_sub(1)?)?)

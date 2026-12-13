@@ -280,11 +280,17 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
     let historical_comment = |id: &str, parent: Option<&str>, line: Option<u32>, file: &str| {
         json!({"id": id, "body": BLOCKER, "author": {"__typename": "Bot", "databaseId": BOT_ID},
             "replyTo": parent.map(|parent_id| json!({"id": parent_id})),
-            "originalCommit": {"oid": ORIGINAL}, "originalLine": line.map(|n| n.saturating_add(1)), "originalStartLine": line, "path": file})
+            "originalCommit": {"oid": ORIGINAL}, "originalLine": line.map(|n| n.saturating_add(1)), "path": file})
     };
     let root = historical_comment("root", None, Some(ORIGINAL_LINE), "src/lib.rs");
     let comments = connection(vec![root], 1, None);
     let mut outdated = at_current_line(thread("outdated", false, &comments), "RIGHT");
+    let mut current = at_current_line(thread("current", false, &comments), "RIGHT");
+    for item in [&mut current, &mut outdated] {
+        item.as_object_mut()
+            .ok_or("range fixture")?
+            .insert("originalStartLine".to_owned(), json!(ORIGINAL_LINE));
+    }
     outdated
         .as_object_mut()
         .ok_or("outdated thread fixture")?
@@ -323,7 +329,7 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         threads(
             vec![
                 outdated,
-                at_current_line(thread("current", false, &comments), "RIGHT"),
+                current,
                 at_current_line(thread("left", false, &comments), "LEFT"),
                 at_current_line(thread("missing", false, &missing), "RIGHT"),
                 at_current_line(thread("mismatched", false, &mismatched), "RIGHT"),
@@ -368,8 +374,8 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         .get("query")
         .and_then(Value::as_str)
         .ok_or("inventory query text")?;
-    assert!(query.contains("originalCommit { oid } originalLine originalStartLine path"));
-    assert!(query.contains("path line diffSide startLine"));
+    assert!(query.contains("originalCommit { oid } originalLine path"));
+    assert!(query.contains("path line diffSide startLine originalStartLine"));
     Ok(())
 }
 
