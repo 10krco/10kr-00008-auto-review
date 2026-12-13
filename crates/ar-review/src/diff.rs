@@ -72,6 +72,8 @@ impl RightSideRanges<'_> {
             || end.saturating_sub(start) >= 50
             || code.len() > 4096
             || code.lines().count() > 50
+            // A final bare CR becomes CRLF when the fence adds its newline.
+            || code.lines().any(|line| line.contains('\r'))
             || code.contains("<!--")
         {
             return false;
@@ -340,6 +342,12 @@ mod tests {
             title: String::new(),
             category: ar_prompts::FindingCategory::Correctness,
         };
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.suggestion = Some("new\r\ncontext\r\n".into());
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.suggestion = Some("new\r\nchanged\r\n".into());
+        assert!(ranges.suggestion_is_postable(&finding));
+        finding.suggestion = Some("new\rchanged".into());
         assert!(!ranges.suggestion_is_postable(&finding));
         finding.suggestion = Some("new\n context".into());
         assert!(ranges.suggestion_is_postable(&finding));

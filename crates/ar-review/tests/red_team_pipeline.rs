@@ -1703,6 +1703,8 @@ fn t9_committable_suggestion_stays_inside_one_fence() {
     let (start, end): (u32, u32) = (1, 2);
     let json = serde_json::json!({"summary":"","findings":[
         {"path":"a.rs","line_start":start,"line_end":end,"severity":"error","message":"No change","suggestion":"first\nsecond"},
+        {"path":"a.rs","line_start":start,"line_end":end,"severity":"error","message":"Bare CR","suggestion":"first\nsecond\r"},
+        {"path":"a.rs","line_start":start,"line_end":end,"severity":"error","message":"CRLF","suggestion":"first\nsecond\r\n"},
         {"path":"a.rs","line_start":start,"line_end":end,"severity":"error","message":"Fix this\n```suggestion\nextra\n```","suggestion":"first\n`````\nsecond"}
     ]});
     let output = validate_review_output(&json.to_string()).unwrap();
