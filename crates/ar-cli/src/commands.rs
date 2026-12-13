@@ -49,6 +49,8 @@ const WEBHOOK_PATH: &str = "/webhooks/forgejo";
 /// Optional durable stores the `AgentCore` runtime wires in when their
 /// `DynamoDB` tables are configured.
 struct AgentcoreStores {
+    /// Shared review and feedback store for cold invocations.
+    findings: Option<Arc<dyn ar_index::FindingStore>>,
     /// Review history shared across invocations.
     history: Option<Arc<dyn ReviewHistory>>,
     /// Invocation de-duplication store.
@@ -735,19 +737,24 @@ async fn agentcore_chat_actor(
 /// `agentcore serve`: run the `AgentCore`-compatible HTTP runtime.
 pub async fn agentcore_serve(args: AgentcoreServeArgs) -> Result<()> {
     let stores = build_agentcore_stores(&args).await?;
-    let configured = env::var_os("AR_FINDINGS_DB");
-    let value = configured
-        .as_ref()
-        .map(|path| {
-            path.to_str()
-                .context("AR_FINDINGS_DB must contain valid Unicode")
-        })
-        .transpose()?;
-    let findings: Arc<dyn ar_index::FindingStore> =
-        match ar_index::resolve_findings_path(Path::new(":memory:"), value) {
-            Some(path) => Arc::new(ar_index::SqliteFindingStore::open(&path).await?),
-            None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
-        };
+    let findings = if let Some(store) = stores.findings {
+        store
+    } else {
+        let configured = env::var_os("AR_FINDINGS_DB");
+        let value = configured
+            .as_ref()
+            .map(|path| {
+                path.to_str()
+                    .context("AR_FINDINGS_DB must contain valid Unicode")
+            })
+            .transpose()?;
+        let findings: Arc<dyn ar_index::FindingStore> =
+            match ar_index::resolve_findings_path(Path::new(":memory:"), value) {
+                Some(path) => Arc::new(ar_index::SqliteFindingStore::open(&path).await?),
+                None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
+            };
+        findings
+    };
     ar_agentcore::serve(build_agentcore_serve_config(
         findings,
         args,
@@ -761,11 +768,13 @@ pub async fn agentcore_serve(args: AgentcoreServeArgs) -> Result<()> {
 /// Build the `DynamoDB`-backed stores whose tables are configured; skip
 /// loading AWS config entirely when none are.
 async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreStores> {
-    if args.idempotency_dynamodb_table.is_none()
+    if args.findings_dynamodb_table.is_none()
+        && args.idempotency_dynamodb_table.is_none()
         && args.history_dynamodb_table.is_none()
         && args.learnings_dynamodb_table.is_none()
     {
         return Ok(AgentcoreStores {
+            findings: None,
             idempotency: None,
             history: None,
             learnings: None,
@@ -803,6 +812,11 @@ async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreSt
             });
 
     Ok(AgentcoreStores {
+        findings: args.findings_dynamodb_table.as_ref().map(
+            |table| -> Arc<dyn ar_index::FindingStore> {
+                Arc::new(ar_index::DynamoDbFindingStore::new(dynamodb.clone(), table))
+            },
+        ),
         history,
         idempotency,
         learnings,
@@ -2295,6 +2309,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2336,6 +2351,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2389,6 +2405,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2461,6 +2478,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2543,6 +2561,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2657,6 +2676,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: Some("agentcore-idempotency".to_owned()),
                 idempotency_ttl_secs: 900,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2697,6 +2717,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: Some("agentcore-history".to_owned()),
                 learnings_dynamodb_table: None,
             },
@@ -2737,6 +2758,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: Some("agentcore-learnings".to_owned()),
             },

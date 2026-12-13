@@ -237,6 +237,8 @@ dependencies = [
  "async-trait",
  "aws-sdk-dynamodb",
  "serde",
+ "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -248,6 +250,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "walkdir",
+ "wiremock",
 ]
 
 [[package]]

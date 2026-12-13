@@ -1,0 +1,788 @@
+//! Repository-partitioned finding state. Each marker item contains one entry
+//! per posting review, since a forced rerun may publish the same marker.
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "Destructure borrowed enum variants without ref bindings, which clippy::ref_patterns forbids"
+)]
+use crate::findings::{
+    Evaluation, EvaluationSource, Feedback, FeedbackVerb, Finding, FindingKey, FindingPr,
+    FindingStore, ReviewRun, StoredFinding, Verdict,
+};
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use async_trait::async_trait;
+use core::fmt::Debug;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use sqlx::Error;
+
+/// Eight full-size items leave room for control keys under the 4 MiB limit.
+const BATCH: usize = 8;
+
+/// Compare-and-swap for a single table item. Missing payload denotes absence.
+#[non_exhaustive]
+pub struct Change {
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub pk: String,
+    pub sk: String,
+}
+
+/// The store only needs key queries and atomic conditional writes.
+#[async_trait]
+pub trait DynamoDbFindingStoreClient: Send + Sync {
+    /// All pages of a strongly consistent partition query, indexed by sort key.
+    async fn query(
+        &self,
+        table: &str,
+        pk: &str,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, Error>;
+    /// Commit all changes together. Return false for a failed comparison.
+    async fn write(&self, table: &str, changes: Vec<Change>) -> Result<bool, Error>;
+}
+
+/// Durable finding state shared across invocations.
+pub struct DynamoDbFindingStore {
+    /// Transport including pagination and condition checks.
+    client: Arc<dyn DynamoDbFindingStoreClient>,
+    /// Operator-provisioned table.
+    table: String,
+}
+
+/// A posted finding with the state needed to adjudicate concurrent updates.
+#[derive(Serialize, Deserialize)]
+struct Posting {
+    /// Position within the posted review.
+    position: usize,
+    /// Public projection of this posting.
+    row: StoredFinding,
+    /// Reserved heads, optionally with a cached judgment.
+    slots: BTreeMap<String, Option<Evaluation>>,
+    /// Author priority and timestamp of the winning reply.
+    winner: Option<(bool, i64)>,
+}
+
+/// Values within a PR partition.
+#[derive(Serialize, Deserialize)]
+enum Item {
+    /// Marker occurrences in different reviews.
+    Findings(Vec<Posting>),
+    /// Replies deduplicated per review.
+    Replies(BTreeMap<u64, Feedback>),
+    /// Revision serializing run registration, evaluations, reservations and purge.
+    Revision(u64, Option<Observation>),
+    /// Metadata for every posted review, including empty ones.
+    Run(ReviewRun, Phase),
+}
+
+/// A single atomic registration covers every run published by this revision.
+#[derive(Serialize, Deserialize, Clone)]
+struct Observation {
+    /// Evaluated head.
+    head: String,
+    /// Corresponding PR state.
+    state: String,
+    /// Last eligible publication.
+    through: u64,
+}
+
+/// Publish a complete run only after all its markers have been staged.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+enum Phase {
+    /// No longer visible, still indexed until cleanup completes.
+    Deleting,
+    /// Fully published.
+    Published(u64),
+    /// Retryable upload in progress.
+    Staging([u8; 32]),
+}
+
+/// Scoped rows keyed by the complete sort key.
+type Rows = BTreeMap<String, Item>;
+
+impl DynamoDbFindingStore {
+    /// Retry concurrent writes from fresh state. Cross-marker operations use
+    /// a shared revision, read before the query to detect interleaved pages.
+    async fn edit<T>(
+        &self,
+        pr: &FindingPr,
+        serial: bool,
+        apply: impl Fn(&mut Rows) -> Result<T, Error> + Send + Sync,
+    ) -> Result<T, Error> {
+        const ATTEMPTS: usize = 8;
+        let cursor = format!("{}STATE", prefix(pr));
+        for _ in 0..ATTEMPTS {
+            let old = if serial {
+                self.snapshot(pr).await?
+            } else {
+                self.read(pr).await?
+            };
+            let mut rows = decode(&old)?;
+            let result = apply(&mut rows)?;
+            let (version, head) = revision(&rows, pr);
+            if serial || head.is_some() {
+                rows.insert(
+                    cursor.clone(),
+                    Item::Revision(version.saturating_add(1), head.cloned()),
+                );
+            }
+            let changes = diff(pr, old, &rows)?;
+            if changes.is_empty() || self.client.write(&self.table, changes).await? {
+                return Ok(result);
+            }
+        }
+        Err(Error::Protocol(
+            "concurrent DynamoDB findings edits did not settle".into(),
+        ))
+    }
+
+    /// Construct a table store with an injectable client.
+    #[inline]
+    pub fn from_parts(
+        client: Arc<dyn DynamoDbFindingStoreClient>,
+        table: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            table: table.into(),
+        }
+    }
+    /// Review IDs are provider-local. Match the marker too and fail closed
+    /// if more than one repository claims the same posting.
+    async fn locate(&self, key: &FindingKey) -> Result<Option<FindingPr>, Error> {
+        let mut found = None;
+        let candidates = self
+            .client
+            .query(&self.table, &format!("REVIEW#{}", key.review_id), "REPO#")
+            .await?;
+        for value in candidates.into_values() {
+            let pr = serde_json::from_str(&value).map_err(invalid)?;
+            let marker = format!("{}FINDING#{}", prefix(&pr), key.finding_id);
+            let mut rows = decode(
+                &self
+                    .client
+                    .query(&self.table, &partition(&pr), &marker)
+                    .await?,
+            )?;
+            if marker_entry(&mut rows, &pr, key).is_some() && found.replace(pr).is_some() {
+                return Err(Error::Protocol("ambiguous finding identity".into()));
+            }
+        }
+        Ok(found)
+    }
+    /// Use the runtime's configured AWS client.
+    #[inline]
+    pub fn new(client: aws_sdk_dynamodb::Client, table: impl Into<String>) -> Self {
+        Self::from_parts(Arc::new(client), table)
+    }
+
+    /// Query only the requested pull request.
+    async fn read(&self, pr: &FindingPr) -> Result<BTreeMap<String, String>, Error> {
+        self.client
+            .query(&self.table, &partition(pr), &prefix(pr))
+            .await
+    }
+    /// The STATE sort key comes after all markers and runs. Reject a
+    /// paginated read that spans publication or retention of any batch.
+    async fn snapshot(&self, pr: &FindingPr) -> Result<BTreeMap<String, String>, Error> {
+        const RETRIES: usize = 8;
+        let cursor = format!("{}STATE", prefix(pr));
+        for _ in 0..RETRIES {
+            let previous = self
+                .client
+                .query(&self.table, &partition(pr), &cursor)
+                .await?
+                .remove(&cursor);
+            let items = self.read(pr).await?;
+            if previous.as_ref() == items.get(&cursor) {
+                return Ok(items);
+            }
+        }
+        Err(Error::Protocol(
+            "concurrent changes during DynamoDB findings query".into(),
+        ))
+    }
+}
+#[async_trait]
+impl FindingStore for DynamoDbFindingStore {
+    #[inline]
+    async fn begin_evaluation(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<Vec<StoredFinding>, Error> {
+        self.edit(pr, true, |rows| {
+            observe(rows, pr, head, state);
+            Ok(ordered(rows))
+        })
+        .await
+    }
+    #[inline]
+    async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, Error> {
+        Ok(ordered(&decode(&self.snapshot(pr).await?)?))
+    }
+    #[inline]
+    async fn purge_older_than(&self, cutoff: i64) -> Result<u64, Error> {
+        let runs = self.client.query(&self.table, "RUNS", "REPO#").await?;
+        let mut total: u64 = 0;
+        for (sort, value) in runs {
+            let pr = serde_json::from_str(&value).map_err(invalid)?;
+            let sk = sort
+                .strip_prefix(&format!("{}#", partition(&pr)))
+                .ok_or_else(|| invalid(()))?;
+            loop {
+                if let Some(deleted) = self
+                    .edit(&pr, true, |rows| purge_batch(rows, sk, cutoff))
+                    .await?
+                {
+                    total = total.saturating_add(u64::from(deleted));
+                    break;
+                }
+            }
+        }
+        Ok(total)
+    }
+    #[inline]
+    async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
+        let Some(pr) = self.locate(key).await? else {
+            return Ok(false);
+        };
+        let sk = format!(
+            "{}FEEDBACK#{}#{}#{}",
+            prefix(&pr),
+            key.finding_id,
+            feedback.actor_login,
+            feedback.verb.as_str()
+        );
+        self.edit(&pr, true, |rows| {
+            if posting(rows, &pr, key).is_none() {
+                return Ok(false);
+            }
+            let Item::Replies(replies) = rows
+                .entry(sk.clone())
+                .or_insert_with(|| Item::Replies(BTreeMap::new()))
+            else {
+                return Err(invalid(()));
+            };
+            if replies.contains_key(&key.review_id) {
+                return Ok(false);
+            }
+            replies.insert(key.review_id, feedback.clone());
+            let entry = posting(rows, &pr, key).ok_or_else(|| invalid(()))?;
+            let rank = (feedback.actor_is_author, feedback.created_at);
+            if entry.winner.is_none_or(|prior| rank >= prior) {
+                entry.winner = Some(rank);
+                entry.row.outcome_source = Some("feedback".into());
+                entry.row.outcome = match feedback.verb {
+                    FeedbackVerb::Addressed => "addressed",
+                    FeedbackVerb::Incorrect => "dismissed_incorrect",
+                    FeedbackVerb::Wontfix => "dismissed_wont_fix",
+                }
+                .into();
+                entry.row.outcome_at = Some(feedback.created_at);
+                entry.row.outcome_reason.clone_from(&feedback.reason);
+            }
+            Ok(true)
+        })
+        .await
+    }
+    #[inline]
+    async fn record_findings(&self, run: &ReviewRun, findings: &[Finding]) -> Result<(), Error> {
+        let base = prefix(&run.pr);
+        let run_key = format!("{base}RUN#{}", run.review_id);
+        let digest: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&(run, findings)).map_err(invalid)?).into();
+        let mut batches = findings.iter().enumerate().collect::<Vec<_>>();
+        let mut remaining = batches.as_mut_slice();
+        loop {
+            let remaining_len = remaining.len();
+            let (batch, tail) = remaining.split_at_mut(remaining.len().min(BATCH));
+            let done = self
+                .edit(&run.pr, true, |rows| {
+                    match rows.get(&run_key) {
+                        Some(Item::Run(_, Phase::Published(_))) => return Ok(true),
+                        Some(Item::Run(_, Phase::Staging(previous))) if *previous != digest => {
+                            return Err(Error::Protocol("mismatched DynamoDB review retry".into()))
+                        }
+                        Some(Item::Run(_, Phase::Deleting)) => {
+                            return Err(Error::Protocol("review retention in progress".into()))
+                        }
+                        None if remaining_len != findings.len() => {
+                            return Err(Error::Protocol("run purged during upload".into()))
+                        }
+                        _ => {}
+                    }
+                    for &(position, finding) in batch.iter() {
+                        let sk = format!("{base}FINDING#{}", finding.finding_id);
+                        let Item::Findings(group) =
+                            rows.entry(sk).or_insert_with(|| Item::Findings(Vec::new()))
+                        else {
+                            return Err(invalid(()));
+                        };
+                        if !group
+                            .iter()
+                            .any(|entry| entry.row.review_id == run.review_id)
+                        {
+                            group.push(pending(run, finding, position));
+                        }
+                    }
+                    let phase = if tail.is_empty() {
+                        Phase::Published(revision(rows, &run.pr).0.saturating_add(1))
+                    } else {
+                        Phase::Staging(digest)
+                    };
+                    rows.insert(run_key.clone(), Item::Run(run.clone(), phase));
+                    Ok(tail.is_empty())
+                })
+                .await?;
+            if done {
+                return Ok(());
+            }
+            remaining = tail;
+        }
+    }
+    #[inline]
+    async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, Error> {
+        Ok(spent(&decode(&self.snapshot(pr).await?)?))
+    }
+    #[inline]
+    async fn reserve_judgment(
+        &self,
+        key: &FindingKey,
+        final_head_sha: &str,
+        limit: usize,
+    ) -> Result<bool, Error> {
+        let Some(pr) = self.locate(key).await? else {
+            return Ok(false);
+        };
+        self.edit(&pr, true, |rows| {
+            if spent(rows) >= limit {
+                return Ok(false);
+            }
+            let current =
+                observation(rows, &pr, key.review_id).map(|observed| observed.head.clone());
+            let Some(entry) = posting(rows, &pr, key) else {
+                return Ok(false);
+            };
+            if entry.winner.is_some()
+                || current.as_deref() != Some(final_head_sha)
+                || entry.slots.contains_key(final_head_sha)
+            {
+                return Ok(false);
+            }
+            entry.slots.insert(final_head_sha.into(), None);
+            Ok(true)
+        })
+        .await
+    }
+    #[inline]
+    async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), Error> {
+        let Some(pr) = self.locate(key).await? else {
+            return Ok(());
+        };
+        self.edit(&pr, false, |rows| {
+            if let Some(entry) = posting(rows, &pr, key) {
+                entry.row.comment_id = Some(comment_id);
+            }
+            Ok(())
+        })
+        .await
+    }
+    #[inline]
+    async fn set_comment_signals(
+        &self,
+        row: &StoredFinding,
+        reactions: Option<(u32, u32)>,
+        resolved: Option<bool>,
+    ) -> Result<(), Error> {
+        let key = FindingKey {
+            finding_id: row.finding.finding_id.clone(),
+            review_id: row.review_id,
+        };
+        self.edit(&row.pr, false, |rows| {
+            let current =
+                observation(rows, &row.pr, key.review_id).map(|observed| observed.head.clone());
+            let Some(entry) = posting(rows, &row.pr, &key) else {
+                return Ok(());
+            };
+            if row.comment_id.is_none()
+                || entry.row.comment_id != row.comment_id
+                || (entry.winner.is_none() && current != row.final_head_sha)
+            {
+                return Ok(());
+            }
+            if let Some((positive, negative)) = reactions {
+                entry.row.reactions_positive = positive;
+                entry.row.reactions_negative = negative;
+            }
+            if resolved.is_some() {
+                entry.row.thread_resolved = resolved;
+            }
+            Ok(())
+        })
+        .await
+    }
+    #[inline]
+    async fn set_outcome_if_current(
+        &self,
+        key: &FindingKey,
+        evaluation: &Evaluation,
+        observed_final_head: Option<&str>,
+    ) -> Result<(), Error> {
+        let Some(pr) = self.locate(key).await? else {
+            return Ok(());
+        };
+        self.edit(&pr, false, |rows| {
+            let current = observation(rows, &pr, key.review_id).cloned();
+            if let Some(entry) = posting(rows, &pr, key) {
+                evaluate(entry, evaluation, observed_final_head, current.as_ref());
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+/// Partition for one provider repository.
+fn partition(pr: &FindingPr) -> String {
+    format!("REPO#{}#{}/{}", pr.provider, pr.owner, pr.repo)
+}
+/// Include the trailing delimiter even for numbers exceeding ten digits.
+fn prefix(pr: &FindingPr) -> String {
+    format!("PR#{:010}#", pr.pr_number)
+}
+/// Error without serializing review content into logs.
+fn invalid(_: impl Debug) -> Error {
+    Error::Protocol("invalid DynamoDB findings payload".into())
+}
+
+/// Decode a complete query.
+fn decode(items: &BTreeMap<String, String>) -> Result<Rows, Error> {
+    items
+        .iter()
+        .map(|(sort, value)| Ok((sort.clone(), serde_json::from_str(value).map_err(invalid)?)))
+        .collect()
+}
+
+/// Keep incomplete uploads and interrupted purges out of all public reads.
+fn published(rows: &Rows, pr: &FindingPr, id: u64) -> bool {
+    matches!(
+        rows.get(&format!("{}RUN#{id}", prefix(pr))),
+        Some(Item::Run(_, Phase::Published(_)))
+    )
+}
+
+/// Produce public rows in submission order.
+fn ordered(rows: &Rows) -> Vec<StoredFinding> {
+    let mut postings: Vec<_> = rows
+        .values()
+        .filter_map(|value| {
+            if let Item::Findings(entry) = value {
+                Some(entry)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .filter(|entry| published(rows, &entry.row.pr, entry.row.review_id))
+        .collect();
+    postings.sort_by_key(|entry| (entry.row.posted_at, entry.row.review_id, entry.position));
+    postings
+        .into_iter()
+        .map(|entry| {
+            let mut row = entry.row.clone();
+            if let Some(current) = observation(rows, &row.pr, row.review_id) {
+                if row.final_head_sha.as_ref() == Some(&current.head) {
+                    row.pr_state_at_eval = Some(current.state.clone());
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// Locate a single posting by both dimensions of its identity.
+fn posting<'rows>(
+    rows: &'rows mut Rows,
+    pr: &FindingPr,
+    key: &FindingKey,
+) -> Option<&'rows mut Posting> {
+    if !published(rows, pr, key.review_id) {
+        return None;
+    }
+    marker_entry(rows, pr, key)
+}
+
+/// Marker lookup before checking run visibility.
+fn marker_entry<'rows>(
+    rows: &'rows mut Rows,
+    pr: &FindingPr,
+    key: &FindingKey,
+) -> Option<&'rows mut Posting> {
+    let Item::Findings(group) =
+        rows.get_mut(&format!("{}FINDING#{}", prefix(pr), key.finding_id))?
+    else {
+        return None;
+    };
+    group
+        .iter_mut()
+        .find(|entry| entry.row.review_id == key.review_id)
+}
+
+/// Count every reservation, including unfinished or stale judgments.
+fn spent(rows: &Rows) -> usize {
+    rows.values()
+        .filter_map(|item| {
+            if let Item::Findings(entry) = item {
+                Some(entry)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .filter(|entry| published(rows, &entry.row.pr, entry.row.review_id))
+        .map(|entry| entry.slots.len())
+        .sum()
+}
+
+/// Run indexes let the key-only methods and global retention use Query.
+/// They are created and removed in the same transaction as their run.
+fn indexes(run: &ReviewRun) -> Result<[(String, String, String); 2], Error> {
+    let pr = &run.pr;
+    let id = run.review_id;
+    let scope = format!("{}#{}", partition(pr), prefix(pr));
+    let data = serde_json::to_string(pr).map_err(invalid)?;
+    Ok([
+        (format!("REVIEW#{id}"), scope.clone(), data.clone()),
+        ("RUNS".into(), format!("{scope}RUN#{id}"), data),
+    ])
+}
+
+/// Diff individual items. Compare the entire previous value on every write,
+/// so even a feedback insertion racing an automatic evaluation forces a reread.
+fn diff(
+    pr: &FindingPr,
+    mut old: BTreeMap<String, String>,
+    rows: &Rows,
+) -> Result<Vec<Change>, Error> {
+    let pk = partition(pr);
+    let mut changes = Vec::new();
+    for (sk, value) in rows {
+        let before = old.remove(sk);
+
+        let after = serde_json::to_string(value).map_err(invalid)?;
+        if before.as_ref() == Some(&after) {
+            continue;
+        }
+        if let (None, Item::Run(run, _)) = (before.as_ref(), value) {
+            for (index_pk, index_sk, data) in indexes(run)? {
+                changes.push(Change {
+                    pk: index_pk,
+                    sk: index_sk,
+                    before: None,
+                    after: Some(data),
+                });
+            }
+        }
+        changes.push(Change {
+            pk: pk.clone(),
+            sk: sk.clone(),
+            before,
+            after: Some(after),
+        });
+    }
+    for (sk, before) in old {
+        if let Item::Run(run, _) = serde_json::from_str(&before).map_err(invalid)? {
+            for (index_pk, index_sk, data) in indexes(&run)? {
+                changes.push(Change {
+                    pk: index_pk,
+                    sk: index_sk,
+                    before: Some(data),
+                    after: None,
+                });
+            }
+        }
+        changes.push(Change {
+            pk: pk.clone(),
+            sk,
+            before: Some(before),
+            after: None,
+        });
+    }
+    Ok(changes)
+}
+
+/// Start a new posting without inheriting an earlier review's feedback.
+fn pending(run: &ReviewRun, finding: &Finding, position: usize) -> Posting {
+    Posting {
+        position,
+        winner: None,
+        slots: BTreeMap::new(),
+        row: StoredFinding {
+            pr: run.pr.clone(),
+            review_id: run.review_id,
+            posted_at: run.posted_at,
+            head_sha: run.head_sha.clone(),
+            finding: finding.clone(),
+            comment_id: None,
+            coordinate_version: 1,
+            outcome: "pending".into(),
+            final_head_sha: None,
+            outcome_at: None,
+            outcome_reason: None,
+            outcome_source: None,
+            pr_state_at_eval: None,
+            reactions_negative: 0,
+            reactions_positive: 0,
+            thread_resolved: None,
+        },
+    }
+}
+/// Cache paid results by head even when a newer observation has superseded
+/// the call. Feedback always owns the visible outcome.
+fn evaluate(
+    entry: &mut Posting,
+    evaluation: &Evaluation,
+    observed: Option<&str>,
+    current: Option<&Observation>,
+) {
+    let head = evaluation.final_head_sha.as_str();
+    if matches!(evaluation.outcome_source, EvaluationSource::LlmJudge) {
+        if let Some(slot) = entry.slots.get_mut(head) {
+            slot.get_or_insert_with(|| evaluation.clone());
+        }
+    }
+    let row = &mut entry.row;
+    let previous = row.final_head_sha.as_deref();
+    let same = previous == Some(head);
+    if row.outcome_source.as_deref() == Some("feedback")
+        || current.is_some_and(|value| value.head != head)
+        || (!same && previous != observed)
+        || (same
+            && (row.outcome_source.as_deref() == Some("llm_judge")
+                || (matches!(evaluation.outcome_source, EvaluationSource::Deterministic)
+                    && matches!(evaluation.outcome, Verdict::Unknown)
+                    && (row.outcome_source.as_deref() == Some("skipped")
+                        || matches!(row.outcome.as_str(), "pending" | "not_addressed")))))
+    {
+        return;
+    }
+    if let Some(value) = current {
+        row.pr_state_at_eval = Some(value.state.clone());
+    } else if !same || row.pr_state_at_eval.is_none() {
+        row.pr_state_at_eval = Some(evaluation.pr_state_at_eval.clone());
+    } else { /* Retain the latest observed state. */
+    }
+    let result = entry
+        .slots
+        .get(head)
+        .and_then(Option::as_ref)
+        .unwrap_or(evaluation);
+    row.outcome = match result.outcome {
+        Verdict::Addressed => "addressed",
+        Verdict::NotAddressed => "not_addressed",
+        Verdict::Pending => "pending",
+        Verdict::Unknown => "unknown",
+    }
+    .into();
+    row.outcome_source = Some(
+        match result.outcome_source {
+            EvaluationSource::Deterministic => "deterministic",
+            EvaluationSource::LlmJudge => "llm_judge",
+            EvaluationSource::Skipped => "skipped",
+        }
+        .into(),
+    );
+    row.outcome_at = Some(result.outcome_at);
+    row.outcome_reason.clone_from(&result.outcome_reason);
+    row.final_head_sha = Some(head.into());
+}
+
+/// Revision serializing cross-marker changes.
+fn revision<'rows>(rows: &'rows Rows, pr: &FindingPr) -> (u64, Option<&'rows Observation>) {
+    if let Some(Item::Revision(value, current)) = rows.get(&format!("{}STATE", prefix(pr))) {
+        (*value, current.as_ref())
+    } else {
+        (0, None)
+    }
+}
+
+/// Don't apply an older evaluation to newly published findings.
+fn observation<'rows>(rows: &'rows Rows, pr: &FindingPr, id: u64) -> Option<&'rows Observation> {
+    let Some(Item::Run(_, Phase::Published(version))) =
+        rows.get(&format!("{}RUN#{id}", prefix(pr)))
+    else {
+        return None;
+    };
+    revision(rows, pr)
+        .1
+        .filter(|current| current.through >= *version)
+}
+
+/// A delayed close cannot downgrade an already-observed merge.
+fn observe(rows: &mut Rows, pr: &FindingPr, requested_head: &str, requested_state: &str) {
+    let (through, previous) = revision(rows, pr);
+    let merged = previous
+        .filter(|value| value.state == "merged")
+        .map(|value| value.head.clone())
+        .or_else(|| {
+            ordered(rows)
+                .into_iter()
+                .find(|row| row.pr_state_at_eval.as_deref() == Some("merged"))?
+                .final_head_sha
+        });
+    let (head, state) = match (requested_state, merged) {
+        ("closed", Some(sha)) => (sha, String::from("merged")),
+        _ => (requested_head.into(), requested_state.into()),
+    };
+    rows.insert(
+        format!("{}STATE", prefix(pr)),
+        Item::Revision(
+            through,
+            Some(Observation {
+                head,
+                state,
+                through,
+            }),
+        ),
+    );
+}
+
+/// Hide a run in the first transaction. Retain its indexes until the last
+/// batch so a later purge resumes even after an interrupted invocation.
+fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, Error> {
+    let Some(Item::Run(run, phase)) = rows.get_mut(sk) else {
+        return Ok(Some(false));
+    };
+    if run.posted_at >= cutoff && *phase != Phase::Deleting {
+        return Ok(Some(false));
+    }
+    *phase = Phase::Deleting;
+    let id = run.review_id;
+    let mut count: usize = 0;
+    rows.retain(|_, item| {
+        if count >= BATCH {
+            return true;
+        }
+        match item {
+            Item::Findings(group) => {
+                let old = group.len();
+                group.retain(|entry| entry.row.review_id != id);
+                count = count.saturating_add(usize::from(group.len() != old));
+                !group.is_empty()
+            }
+            Item::Replies(replies) => {
+                count = count.saturating_add(usize::from(replies.remove(&id).is_some()));
+                !replies.is_empty()
+            }
+            Item::Run(_, _) | Item::Revision(_, _) => true,
+        }
+    });
+    if count >= BATCH {
+        return Ok(None);
+    }
+    rows.remove(sk).ok_or_else(|| invalid(()))?;
+    Ok(Some(true))
+}
