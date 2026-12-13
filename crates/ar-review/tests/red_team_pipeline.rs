@@ -112,6 +112,7 @@ enum DiffScenario {
 enum Rejection {
     Concurrent,
     Isolated,
+    LostResponse,
 }
 
 /// Repository host fake that records every review and status it is asked
@@ -171,10 +172,19 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         request: &ar_forge::CreateReviewRequest,
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
-        if self.rejection.is_some() {
-            return Err(ar_forge::HostError::new("review rejected"));
+        if matches!(
+            self.rejection,
+            Some(Rejection::Concurrent | Rejection::Isolated)
+        ) {
+            return Err(ar_forge::HostError::review_response_error(
+                422,
+                "review rejected",
+            ));
         }
         self.posted_reviews.lock().unwrap().push(request.clone());
+        if matches!(self.rejection, Some(Rejection::LostResponse)) {
+            return Err(ar_forge::HostError::new("lost response"));
+        }
         Ok(ar_forge::CreatedReview {
             id: 1,
             state: String::new(),
@@ -352,6 +362,12 @@ impl ar_review::ReviewHost for RecordingHost {
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
         if let Some(message) = self.history_failure {
             return Err(ar_forge::HostError::new(message));
+        }
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                .push("read");
+            yield_now().await;
         }
         let mut comments = self.prior.clone();
         if !self.refuse_edit {
@@ -2354,6 +2370,37 @@ async fn summary_omits_entire_over_budget_findings() {
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
+    reason = "inspect accepted review after response loss"
+)]
+async fn persistent_summary_lost_response_preserves_findings() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    let fixture = RecordingHost {
+        rejection:Some(Rejection::LostResponse),
+        prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+        ..RecordingHost::default()
+    };
+    let findings = vec![
+        serde_json::json!({"message":"Keep this finding","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+    ];
+    let (host, outcome, _, _) = try_submit(fixture, "", findings, None).await;
+    outcome.expect_err("lost response");
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert!(reviews
+        .first()
+        .expect("accepted")
+        .body
+        .contains("#issuecomment-8"));
+    let edits = host.edits.lock().expect("edits");
+    let last = edits.last().expect("summary");
+    assert!(last.1.contains("Keep this finding"), "{}", last.1);
+    assert!(last.1.contains("Pending"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
     reason = "recorded host writes"
 )]
 async fn persistent_summary_rejected_submission() {
@@ -2415,7 +2462,10 @@ async fn persistent_summary_serializes_after_ownership_check() {
         tokio::join!(biased;submit_to(fixture(),"",Vec::new()),submit_to(fixture(),"",Vec::new()));
     assert_eq!(
         *log.lock().expect("log"),
-        ["posting", "checked", "finished", "posting", "checked", "finished"]
+        [
+            "read", "read", "read", "posting", "read", "checked", "finished", "read", "posting",
+            "read", "checked", "finished"
+        ]
     );
 }
 

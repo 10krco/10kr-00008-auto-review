@@ -705,6 +705,33 @@ fn publication_lock(args: &ReviewArgs<'_>) -> Arc<AsyncMutex<()>> {
     lock
 }
 
+/// Require both a stable marker and the bot identity.
+fn owns_summary(comment: &PrReviewComment, bot: &str) -> bool {
+    !bot.is_empty()
+        && comment.user.login.eq_ignore_ascii_case(bot)
+        && comment.body.starts_with(SUMMARY_MARKER)
+}
+
+/// Refresh the target under the publication lock after model work.
+async fn summary_target(args: &ReviewArgs<'_>, bot: &str) -> SummaryTarget {
+    let Ok(comments) = args
+        .host
+        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
+        .await
+    else {
+        return SummaryTarget::Review;
+    };
+    if bot.is_empty() || args.host.issue_comments_may_be_capped(comments.len()) {
+        return SummaryTarget::Review;
+    }
+    SummaryTarget::Conversation(
+        comments
+            .into_iter()
+            .filter(|comment| owns_summary(comment, bot))
+            .max_by_key(|comment| comment.id),
+    )
+}
+
 /// Fetch the PR's top-level comments and every review's inline comments.
 async fn load_prior_pr_discussion(
     host: &dyn ReviewHost,
@@ -713,26 +740,9 @@ async fn load_prior_pr_discussion(
     pr_number: u64,
     reviews: &[PullReviewSummary],
     bot: &str,
-    target: &mut SummaryTarget,
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
-    let mut previous: Option<PrReviewComment> = None;
-    let capped = host.issue_comments_may_be_capped(comments.len());
-    comments.retain(|comment| {
-        if !bot.is_empty()
-            && comment.user.login.eq_ignore_ascii_case(bot)
-            && comment.body.starts_with(SUMMARY_MARKER)
-        {
-            if previous.as_ref().is_none_or(|old| old.id < comment.id) {
-                previous = Some(comment.clone());
-            }
-            return false;
-        }
-        true
-    });
-    if !capped && !bot.is_empty() {
-        *target = SummaryTarget::Conversation(previous);
-    }
+    comments.retain(|comment| !owns_summary(comment, bot));
     for review in reviews {
         if review.comments_count == Some(0) {
             continue;
@@ -884,7 +894,7 @@ async fn prior_discussion(
     args: &ReviewArgs<'_>,
     bot: &str,
     store: Option<&dyn ar_index::FindingStore>,
-) -> (String, Option<u64>, History, SummaryTarget) {
+) -> (String, Option<u64>, History) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -901,7 +911,6 @@ async fn prior_discussion(
             (reviews, false)
         }
     };
-    let mut summary_id = SummaryTarget::Review;
     let comments = match load_prior_pr_discussion(
         args.host,
         args.owner,
@@ -909,7 +918,6 @@ async fn prior_discussion(
         args.pr_number,
         &reviews,
         bot,
-        &mut summary_id,
     )
     .await
     {
@@ -926,7 +934,7 @@ async fn prior_discussion(
     let history = history::load(args, bot, store).await;
     let mut discussion = render_prior_pr_discussion(&comments);
     history.add_titles(&mut discussion);
-    (discussion, prior, history, summary_id)
+    (discussion, prior, history)
 }
 
 /// Leave space for the link, failed checks and complete findings even
@@ -1061,6 +1069,10 @@ async fn submit_with_summary(
         .host
         .create_review(args.owner, args.repo, args.pr_number, req)
         .await;
+    if result.as_ref().is_err_and(|error| !error.review_rejected()) {
+        // The forge may have accepted the review before the response was lost.
+        return Ok(result?);
+    }
     let replacement = if result.is_ok() {
         pending.replacen(notice, "", 1)
     } else {
@@ -1348,9 +1360,7 @@ pub async fn review_pull_request_with_history(
     let repo_full = format!("{}/{}", args.owner, args.repo);
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = args.host.bot_login().await.unwrap_or_default();
-    let guard = publication_lock(&args).lock_owned().await;
-    let (prior_discussion, prior, history, summary_id) =
-        prior_discussion(&args, &bot_login, store).await;
+    let (prior_discussion, prior, history) = prior_discussion(&args, &bot_login, store).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
         ReviewCoreArgs {
@@ -1408,6 +1418,8 @@ pub async fn review_pull_request_with_history(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
+    let guard = publication_lock(&args).lock_owned().await;
+    let summary_id = summary_target(&args, &bot_login).await;
     apply_approval(&args, (&bot_login, prior), policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;

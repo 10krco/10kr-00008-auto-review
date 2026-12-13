@@ -264,7 +264,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
         self.client
             .create_review(owner, repo, pr_number, request, &self.installation_token)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(crate::review_submission_error)
     }
 
     #[inline]
@@ -2547,6 +2547,17 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
 /// keeping its `Display` text as the message.
 fn host_error(error: &Error) -> ar_forge::HostError {
     ar_forge::HostError::new(error.to_string())
+}
+
+/// A missing response does not establish rejection by GitHub.
+fn review_submission_error(error: Error) -> ar_forge::HostError {
+    if let Error::Api { status, body } = error {
+        return ar_forge::HostError::review_response_error(
+            status,
+            format!("API error {status}: {body}"),
+        );
+    }
+    host_error(&error)
 }
 
 /// A failed write does not by itself imply refusal.

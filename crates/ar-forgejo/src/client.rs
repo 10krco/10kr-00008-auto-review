@@ -1128,7 +1128,15 @@ impl ar_forge::ReviewHost for Client {
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
         self.create_review(owner, repo, pr_number, request)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(|error| {
+                if let Error::Api { status, body } = error {
+                    return ar_forge::HostError::review_response_error(
+                        status,
+                        format!("API error {status}: {body}"),
+                    );
+                }
+                host_error(&error)
+            })
     }
 
     #[inline]

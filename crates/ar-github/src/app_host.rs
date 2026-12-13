@@ -347,7 +347,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         self.client
             .create_review(owner, repo, pr_number, request, &token)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(crate::review_submission_error)
     }
 
     #[inline]
