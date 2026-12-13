@@ -46,6 +46,7 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
 
 /// Keys in the review policy.
 const KNOWN_REVIEW_KEYS: &[&str] = &[
+    "agent_prompts",
     "allow_categories",
     "max_inline_comments",
     "profile",
@@ -75,6 +76,9 @@ pub(crate) enum Profile {
 #[serde(default)]
 #[non_exhaustive]
 pub struct ReviewSettings {
+    /// Include copyable prompts unless the repository opts out.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    agent_prompts: Option<bool>,
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
     /// Maximum number of new inline conversations per review.
@@ -92,6 +96,11 @@ pub struct ReviewSettings {
 impl ReviewSettings {
     /// Shared with standalone review mapping.
     pub(crate) const DEFAULT_MAX_INLINE_COMMENTS: usize = 6;
+
+    /// Enable prompts by default on both hosts.
+    pub(crate) fn agent_prompts(&self) -> bool {
+        self.agent_prompts.unwrap_or(true)
+    }
 
     /// Repository selection before resolving profile defaults.
     pub(crate) const fn max_inline_comments(&self) -> Option<usize> {
@@ -858,6 +867,7 @@ ignored_paths:
     )]
     fn strict_metadata_allowlists_match_struct_fields() {
         let review = serde_yaml::to_value(ReviewSettings {
+            agent_prompts: Some(true),
             max_inline_comments: Some(6),
             severity_floor: Some(ReviewSeverity::Warning),
             ..ReviewSettings::default()

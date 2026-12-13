@@ -1,5 +1,6 @@
 //! Map validated review output to a repository-host review request.
 
+use crate::agent_prompt;
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::config::ReviewSettings;
 use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSideRanges};
@@ -52,6 +53,8 @@ pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not i
 /// Coordinates shared by all inline comments in a review.
 #[non_exhaustive]
 pub struct Posting<'review> {
+    /// Include inline and combined coding agent prompts.
+    pub agent_prompts: bool,
     /// Local comparison provenance, when available.
     pub comparison: Option<&'review str>,
     /// Reviewed patch, never the incremental walkthrough.
@@ -84,6 +87,7 @@ impl<'review> Posting<'review> {
         diff: &'review str,
     ) -> Self {
         Self {
+            agent_prompts: true,
             provider,
             owner_repo,
             pr,
@@ -132,6 +136,8 @@ pub struct MappedFindings {
     overflow_end: usize,
     /// Inline comments do not share the review body budget.
     posted: Vec<PostedFinding>,
+    /// Complete prompt block before the truncatable sections.
+    prompt: String,
     /// Escaped body sections, with offsets relative to their start.
     sections: String,
     /// Byte position of the first character of each finding's content.
@@ -241,15 +247,18 @@ fn feedback_hint(id: &str) -> String {
     format!("\n\n<sub>ar:{id:.8} \u{b7} reply @auto-review addressed | wontfix | incorrect</sub>")
 }
 
-/// Strip only a complete trailing v1 marker and its matching optional hint.
+/// Strip the v1 marker, matching hint and optional trailing agent prompt.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn strip_marker(body: &str) -> &str {
-    let Some((content, suffix)) = body.rsplit_once("\n\n<!-- auto-review:finding v1 id=") else {
+    let Some((content, trailing)) = body.rsplit_once("\n\n<!-- auto-review:finding v1 id=") else {
         return body;
     };
+    let suffix = trailing
+        .split_once(agent_prompt::INLINE)
+        .map_or(trailing, |(marker, _)| marker);
     let Some((id, rest)) = suffix.split_once(" a=") else {
         return body;
     };
@@ -324,7 +333,7 @@ pub(super) fn map_review_with_evidence(
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
 ) -> (CreateReviewRequest, MergeRecommendation, MappedFindings) {
-    let mut posted = Vec::new();
+    let mut findings = MappedFindings::default();
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
     let mut outside_patch = Vec::new();
@@ -357,7 +366,7 @@ pub(super) fn map_review_with_evidence(
         .len()
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
-    let (comments, overflow) = inline_comments(inline, posting, &ranges, uncertain, &mut posted);
+    let (comments, overflow) = inline_comments(inline, posting, &ranges, uncertain, &mut findings);
     let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
@@ -392,10 +401,6 @@ pub(super) fn map_review_with_evidence(
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
-    let mut findings = MappedFindings {
-        posted,
-        ..MappedFindings::default()
-    };
     append_overflow(&mut findings, &overflow, uncertain);
     for (heading, group) in [
         ("Blockers outside the diff hunks", outside_patch),
@@ -423,27 +428,44 @@ fn inline_comments<'finding>(
     posting: &Posting<'_>,
     ranges: &RightSideRanges<'_>,
     uncertain: &[ReviewFinding],
-    posted: &mut Vec<PostedFinding>,
+    mapped: &mut MappedFindings,
 ) -> (Vec<ReviewComment>, Vec<&'finding ReviewFinding>) {
     let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments, |finding| {
         ranges.suggestion_is_postable(finding)
     });
+    if posting.agent_prompts {
+        let posted = selected
+            .iter()
+            .map(|finding| (*finding, ranges.suggestion_is_postable(finding)));
+        let remaining = overflow.iter().map(|finding| (*finding, false));
+        mapped.prompt = agent_prompt::combined(posted.chain(remaining), posting.head_sha);
+    }
     let mut comments = Vec::new();
     for finding in selected {
         let mut comment = finding_to_comment(finding);
         append_evidence(&mut comment.body, finding, posting, ranges);
-        if let Some(code) = finding
+        let suggestion = finding
             .suggestion
             .as_deref()
-            .filter(|_| ranges.suggestion_is_postable(finding))
-        {
+            .filter(|_| ranges.suggestion_is_postable(finding));
+        if let Some(code) = suggestion {
             comment.body.push_str(REPLACEMENT_MARKER);
             append_suggestion(&mut comment.body, code);
         }
         if uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
         }
-        posted.push(stamp(&mut comment, finding, posting, posted));
+        mapped
+            .posted
+            .push(stamp(&mut comment, finding, posting, &mapped.posted));
+        if posting.agent_prompts {
+            agent_prompt::append_inline(
+                &mut comment.body,
+                finding,
+                posting.head_sha,
+                suggestion.is_some(),
+            );
+        }
         comments.push(comment);
     }
     (comments, overflow)
@@ -614,6 +636,11 @@ pub(super) fn render_body(
 ) -> (String, PublishedFindings) {
     const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
     let mut body = preamble.replace("<!--", r"<\!--");
+    if body.len().saturating_add(mapped.prompt.len())
+        <= REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len())
+    {
+        body.push_str(&mapped.prompt);
+    }
     let start = body.len();
     body.push_str(&mapped.sections);
     if !out.walkthrough.is_empty() {
@@ -815,7 +842,7 @@ mod tests {
         assert!(req.body.contains(&format!(
             r"error | {prefix}a  \|b:7 | check\|this &lt;/details&gt;"
         )));
-        assert_eq!(req.body.matches("</details>").count(), 1);
+        assert_eq!(req.body.matches("</details>").count(), 2);
     }
 
     #[test]
@@ -919,6 +946,7 @@ mod tests {
             ],
         );
         let posting = Posting {
+            agent_prompts: true,
             comparison: None,
             diff: "diff --git a/src/x.rs b/src/x.rs\n@@ -1,0 +2,2 @@\n+x\n+y\n",
             head_sha: "abc",

@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod addressed;
 pub mod agent_loop;
+mod agent_prompt;
 pub mod agentic_verify;
 pub mod approval;
 pub mod config;

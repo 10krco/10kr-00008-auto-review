@@ -94,10 +94,10 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
     let id = finding_id("github", "org/repo", 7, "deadbeef", &anchor, &text);
     assert!(request.comments[0]
         .body
-        .ends_with(&format!("id={id} a={anchor} t={text} -->")));
+        .contains(&format!("id={id} a={anchor} t={text} -->")));
     assert!(request.comments[1]
         .body
-        .ends_with(&format!("a={anchor} t={text} -->")));
+        .contains(&format!("a={anchor} t={text} -->")));
 }
 
 #[test]
