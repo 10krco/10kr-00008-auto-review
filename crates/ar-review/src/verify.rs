@@ -229,6 +229,7 @@ mod tests {
     fn finding(i: u32) -> ReviewFinding {
         ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: format!("f{i}.rs"),
             line_start: i,

@@ -70,6 +70,9 @@ Rules:
   fallback for an unknown line. Unchanged code can be evidence, but is not \
   itself the anchor. Explain how the edit causes the problem. \
   If you have nothing useful to say, return `findings: []`.
+- Include `evidence` only when citing code outside the flagged line. Give up to \
+  three repository-relative paths with one-based head line numbers and a short \
+  plain-text note (at most 120 characters) explaining each citation. Otherwise use [].
 - Set `suggestion` only for a local, concrete fix entirely inside the cited \
   new-file range. Supply the complete replacement for `line_start` through \
   `line_end` inclusive (one line when null), preserving indentation without \

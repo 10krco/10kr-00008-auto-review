@@ -2206,6 +2206,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finding_evidence_does_not_duplicate_same_thread() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let suffix = "\n\n<!-- auto-review:evidence v1 -->\n\n<details><summary>Why this was flagged</summary>\n\n- `b.rs:1` \u{2014} Caller\n\n</details>";
+        let posted = post_follow_up(Some(anchor), false, suffix).await;
+        assert_eq!(posted.comments.len(), 0);
+    }
+
+    #[tokio::test]
     async fn prior_text_example_does_not_hide_distinct_concern() {
         let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
         let suffix = "\n\n```text\nother();\n```\nOnly for a different operation.";
@@ -2222,6 +2230,7 @@ mod tests {
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: path.into(),
             line_start: 1,

@@ -196,6 +196,7 @@ mod tests {
         use ar_prompts::FindingSide;
         let candidate = |line_start, severity, category| ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: "src/lib.rs".into(),
             line_start,

@@ -51,6 +51,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
         findings: vec![
             ReviewFinding {
                 original_message: None,
+                evidence: Vec::new(),
                 suggestion: None,
                 path: "src/first.rs".into(),
                 line_start: 12,
@@ -63,6 +64,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
             },
             ReviewFinding {
                 original_message: None,
+                evidence: Vec::new(),
                 suggestion: None,
                 path: "src/first.rs".into(),
                 line_start: 34,
@@ -107,6 +109,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
 fn native_range_requires_one_right_side_hunk() {
     let finding = |start, end, message: &str| ReviewFinding {
         original_message: None,
+        evidence: Vec::new(),
         suggestion: None,
         path: "a.rs".into(),
         line_start: start,

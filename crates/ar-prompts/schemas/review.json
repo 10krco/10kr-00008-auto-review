@@ -23,7 +23,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "line_start", "side", "line_end", "severity", "title", "category", "message", "suggestion"],
+        "required": ["path", "line_start", "side", "line_end", "severity", "title", "category", "message", "suggestion", "evidence"],
         "properties": {
           "path": {
             "type": "string",
@@ -64,6 +64,21 @@
             "maxLength": 600,
             "minLength": 1,
             "description": "Concrete, actionable comment for the PR author."
+          },
+          "evidence": {
+            "type": "array",
+            "maxItems": 3,
+            "description": "Supporting locations in the head revision, or [] when none are cited.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "line", "note"],
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "line": { "type": "integer", "minimum": 1 },
+                "note": { "type": "string", "maxLength": 120 }
+              }
+            }
           },
           "suggestion": {
             "type": ["string", "null"],

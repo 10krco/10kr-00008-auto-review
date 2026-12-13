@@ -198,6 +198,14 @@ async fn run_stages(
         }
         (generated, count)
     };
+    // Without a checkout, only the host's changed-file inventory is authoritative.
+    if args.workspace_path.is_none() {
+        for finding in &mut output.findings {
+            finding
+                .evidence
+                .retain(|entry| args.changed_files.contains(&entry.path));
+        }
+    }
     let pre_verify_count = output.findings.len();
     let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {

@@ -20,6 +20,7 @@
 //! takes them as parameters so future callers can tune.
 
 use crate::diff::char_boundary_prefix;
+use crate::workspace::evidence_text;
 use ar_index::sensitive::is_credential_path;
 use regex::Regex;
 use std::fs;
@@ -159,6 +160,22 @@ pub fn read_file(
         content,
         truncated,
     })
+}
+
+/// A citation must name the file itself, including each parent directory.
+/// A symlink's target has different line coordinates in the reviewed tree.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn has_evidence_line(root: &Path, head: &str, path: &str, line: u32) -> bool {
+    let Ok((canonical_root, resolved)) = resolve_inside(root, path) else {
+        return false;
+    };
+    canonical_root.join(path).as_os_str() == resolved.as_os_str()
+        && resolved.is_file()
+        && evidence_text(&canonical_root, head, path, SCAN_FILE_MAX_BYTES)
+            .is_some_and(|text| line > 0 && line <= line_number(text.lines().count()))
 }
 
 /// Search the workspace for lines matching `pattern`. When
@@ -356,12 +373,12 @@ fn is_skipped_dirname(name: &str) -> bool {
     )
 }
 
-/// Return the canonical root and target after checking confinement and
-/// denying credential-like paths in both the requested and resolved forms.
-fn resolve_inside(
-    workspace_root: &Path,
-    rel_path: &str,
-) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
+/// Shared lexical checks also apply when only the PR patch is available.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn check_relative_path(rel_path: &str) -> Result<(), WorkspaceToolError> {
     let candidate = Path::new(rel_path);
     if candidate.is_absolute() {
         return Err(WorkspaceToolError::PathEscape(rel_path.into()));
@@ -377,7 +394,17 @@ fn resolve_inside(
     if is_credential_path(rel_path) {
         return Err(WorkspaceToolError::Denied(rel_path.into()));
     }
-    let joined = workspace_root.join(candidate);
+    Ok(())
+}
+
+/// Return the canonical root and target after checking confinement and
+/// denying credential-like paths in both the requested and resolved forms.
+fn resolve_inside(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
+    check_relative_path(rel_path)?;
+    let joined = workspace_root.join(rel_path);
     let canonical_root = workspace_root
         .canonicalize()
         .map_err(WorkspaceToolError::Io)?;

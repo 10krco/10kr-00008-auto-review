@@ -102,6 +102,15 @@ If the bot cannot confirm the Forgejo version, multi-line replacements
 also appear as plain code so they cannot apply to just the first line.
 The bot never applies a suggestion.
 
+Expand **Why this was flagged** on an inline comment to see up to three
+supporting locations and the model's explanation of each. The reviewer
+checks that each path is a regular file in the checkout and verifies line
+numbers against the reviewed Git commit. Without a checkout, it shows
+only locations where the patch confirms both the line number and a regular
+file mode. For example, when GitHub returns individual patches for a large
+pull request, those patches omit file modes and the reviewer skips citations.
+A missing or invalid citation leaves the finding in place.
+
 Reply in a blocking thread with a technical explanation if the finding does
 not apply, or push a fix. On the next review, the bot checks its own open
 blocking threads against the current diff and replies. When a push reverts the
