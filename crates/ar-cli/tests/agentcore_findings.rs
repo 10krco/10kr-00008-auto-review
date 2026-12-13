@@ -2,6 +2,7 @@
 #![cfg(test)]
 use core::error::Error;
 use serde_json::json;
+use std::env;
 use std::process::Command;
 use tokio::process::Command as ChildCommand;
 use wiremock::matchers::{header, method, path};
@@ -110,6 +111,7 @@ async fn semantic_review_sends_posted_findings_to_the_configured_table(
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut process = ChildCommand::new(env!("CARGO_BIN_EXE_auto-review"))
         .env_clear()
+        .envs(env::var_os("SSL_CERT_FILE").map(|path| ("SSL_CERT_FILE", path)))
         .env("AWS_ENDPOINT_URL_DYNAMODB", server.uri())
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "fixture")
