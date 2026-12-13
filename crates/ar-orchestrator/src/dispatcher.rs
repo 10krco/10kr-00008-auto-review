@@ -11,7 +11,7 @@ use ar_review::config::GuidelineFiles;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
-    pr_is_skippable, review_pull_request_with_workspace, BaseRef, FindingCategory, LocalDiff,
+    pr_is_skippable, review_pull_request_with_history, BaseRef, FindingCategory, LocalDiff,
     MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError, VerifyMode,
     WorkspaceError,
 };
@@ -1059,7 +1059,7 @@ async fn run_review_input(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = review_pull_request_with_workspace(
+    let review_result = review_pull_request_with_history(
         ReviewArgs {
             review: config.review(),
             provider: forgejo.provider(),
@@ -1097,6 +1097,7 @@ async fn run_review_input(
         },
         incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
+        findings,
     )
     .await;
 
@@ -2287,7 +2288,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 Readback::Stalled => pending().await,
                 Readback::Shuffled => {
                     let requests = self.review_requests.lock().unwrap();
-                    let comments = &requests[0].3.comments;
+                    let Some(request) = requests.first() else {
+                        return Ok(Vec::new());
+                    };
+                    let comments = &request.3.comments;
                     assert_eq!(comments.len(), 3);
                     let comment =
                         |id, author: &str, review_id, index: usize| ar_forge::InlineReviewComment {
@@ -5805,6 +5809,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            deduplicated_count: 0,
             truncated_count: 0,
             suppressed_count: 0,
             posted: Vec::new(),
