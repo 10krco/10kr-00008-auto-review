@@ -725,9 +725,11 @@ mod policy {
         let fail_after_write = matches!(initial, Some((_, Change::ThreadFailureAfterWrite)));
         if let Some((first, change)) = initial {
             let reads: u64 = match change {
-                Change::DuringThreadScan | Change::ThreadFailureAfterWrite => 1,
+                Change::DuringThreadScan => 1,
                 Change::DuringPrRead => 2,
-                Change::DuringApproval | Change::ApprovalWithoutDismissalRights => 3,
+                Change::DuringApproval
+                | Change::ThreadFailureAfterWrite
+                | Change::ApprovalWithoutDismissalRights => 3,
             };
             Mock::given(method("GET"))
                 .and(path(reviews))
@@ -1267,7 +1269,7 @@ mod policy {
             "pr-author",
             "carol",
             "approval: {mode: on}",
-            &ready,
+            &[policy_review(1, "Ready"), chat_receipt(u64::MAX)],
             Some((&ready, Change::ThreadFailureAfterWrite)),
             None,
         )
