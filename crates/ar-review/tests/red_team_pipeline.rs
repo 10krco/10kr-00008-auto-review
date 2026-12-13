@@ -1566,3 +1566,26 @@ async fn concise_findings_post_without_retry_and_count_each_shortened_candidate_
     assert!(comment.body.contains("Fix this\u{2026}"));
     assert!(!comment.body.contains(&tail));
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "assert the public review body and counters"
+)]
+async fn concise_findings_keep_distinct_warnings_with_a_common_prefix() {
+    const LINE: u32 = 1;
+    let prefix = "x".repeat(595);
+    let findings = ["First concern", "Second concern", "First concern"].map(|title| {
+        serde_json::json!({
+            "title":title,"message":format!("{prefix} {title}"),
+            "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+        })
+    });
+    let (host, outcome, _, _) = submit_candidates("", findings.into()).await;
+    assert_eq!(outcome.warnings, 2);
+    let posted = host.posted_reviews.lock().expect("review log");
+    let review = posted.first().expect("posted review");
+    assert_eq!(review.body.matches("First concern").count(), 1);
+    assert_eq!(review.body.matches("Second concern").count(), 1);
+}

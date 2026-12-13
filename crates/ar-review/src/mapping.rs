@@ -316,7 +316,15 @@ pub(super) fn map_review_with_evidence(
     for finding in &out.findings {
         let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
             .then_some((finding.path.as_str(), finding.side, finding.line_start));
-        let key = (finding.severity, finding.message.as_str(), anchor);
+        // An ellipsis may hide the only difference between two messages.
+        // In that case deduplicate only exact matches, including title and location.
+        let shortened = finding.message.ends_with('\u{2026}').then_some(finding);
+        let key = (
+            finding.severity,
+            finding.message.as_str(),
+            anchor,
+            shortened,
+        );
         if seen_findings.contains(&key) {
             continue;
         }
