@@ -10,7 +10,7 @@ use alloc::collections::VecDeque;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
-use core::cmp::Reverse;
+use core::cmp::{Ordering, Reverse};
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
@@ -362,16 +362,6 @@ pub(super) async fn load(
     let mut positions: HashMap<_, Vec<Occurrence<'_>>> = HashMap::new();
     let mut by_id = HashMap::new();
     for (comment, marker) in reports.into_iter().rev() {
-        // Replay in order so the linked predecessor first supersedes its
-        // own legacy reports, even when the successor has moved.
-        if let Some(previous) = marker.predecessor {
-            if let Some(siblings) = by_id
-                .remove(&previous)
-                .and_then(|key| positions.get_mut(&key))
-            {
-                siblings.retain(|entry| entry.report.id != previous);
-            }
-        }
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
         let stored = rows
@@ -394,13 +384,26 @@ pub(super) async fn load(
                 .review_id
                 .or_else(|| stored.map(|row| row.review_id)),
         };
-        let siblings = positions.entry(position).or_default();
-        if let Some(index) =
-            repost_index(siblings, &next).or_else(|| outage_predecessor(siblings, &next))
-        {
-            siblings.remove(index);
+        // Replay in order so a linked predecessor supersedes its own
+        // earlier reports before being retired, even after a move.
+        let predecessor = next.marker.predecessor.or_else(|| {
+            if next.marker.history_unavailable {
+                outage_predecessor(positions.values().flatten(), &next)
+            } else {
+                let siblings = positions.get(&position)?;
+                let index = repost_index(siblings, &next)?;
+                Some(siblings.get(index)?.report.id)
+            }
+        });
+        if let Some(previous) = predecessor {
+            if let Some(siblings) = by_id
+                .remove(&previous)
+                .and_then(|key| positions.get_mut(&key))
+            {
+                siblings.retain(|entry| entry.report.id != previous);
+            }
         }
-        siblings.push(next);
+        positions.entry(position).or_default().push(next);
     }
     let mut current: Vec<_> = positions.into_values().flatten().collect();
     current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
@@ -473,22 +476,57 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
         .push(report);
 }
 
-/// A stored range or original marker may be stale after a push.
-/// For outage reposts, accept a unique matching message when no
-/// current host line contradicts it and no exact range matched.
-fn outage_predecessor(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<usize> {
-    if !next.marker.history_unavailable || next.marker.predecessor.is_some() {
+/// Find a unique best outage match, even if an edit changed one
+/// fingerprint or made the original marker position stale.
+fn outage_predecessor<'reports, 'body>(
+    reports: impl Iterator<Item = &'reports Occurrence<'body>>,
+    next: &Occurrence<'_>,
+) -> Option<u64>
+where
+    'body: 'reports,
+{
+    let message = message_text(next.marker.content);
+    if message.is_empty() {
         return None;
     }
-    let message = message_text(next.marker.content);
-    let mut matches = siblings.iter().enumerate().filter(|&(_, prior)| {
-        !prior.has_host_line
-            && (next.review.is_none() || prior.review != next.review)
-            && !message.is_empty()
-            && message_text(prior.marker.content) == message
-    });
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    let mut best = None;
+    let mut selected = None;
+    for prior in reports {
+        // Anonymous comments from a single outage may be siblings even
+        // when their rendered prose and both fingerprints are identical.
+        let different_run = match (prior.review, next.review) {
+            (Some(left), Some(right)) => left != right,
+            _ => !prior.marker.history_unavailable,
+        };
+        let anchor = prior.marker.anchor == next.marker.anchor;
+        let title = prior.marker.text == next.marker.text;
+        let line = prior.report.line == next.report.line;
+        if !different_run
+            || !(anchor || title)
+            || (!line && prior.has_host_line)
+            || message_text(prior.marker.content) != message
+        {
+            continue;
+        }
+        let range =
+            line && prior.report.end.or(prior.report.line) == next.report.end.or(next.report.line);
+        let rank = Some((
+            range,
+            line,
+            anchor && title,
+            anchor,
+            prior.marker.id == next.marker.id,
+        ));
+        match rank.cmp(&best) {
+            Ordering::Greater => {
+                best = rank;
+                selected = Some(prior.report.id);
+            }
+            Ordering::Equal => selected = None,
+            Ordering::Less => {}
+        }
+    }
+    selected
 }
 
 /// Infer a legacy repost only for the same fingerprints and location.
@@ -497,40 +535,33 @@ fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<us
     // Without any position evidence, count an unlinked legacy report
     // only once across reviews. Distinct siblings within one review
     // are known to represent separate occurrences.
-    if next.marker.predecessor.is_none() {
-        // A forced review may repeat just one of several equal-range
-        // concerns. Ordinals shift when a sibling is omitted, so prefer
-        // matching prose and use the ID to recognize reworded reports.
-        let message = message_text(next.marker.content);
-        let predecessor = siblings
-            .iter()
-            .enumerate()
-            .filter_map(|(index, prior)| {
-                if prior.report.line != next.report.line
-                    || prior.report.end.or(prior.report.line)
-                        != next.report.end.or(next.report.line)
-                {
-                    return None;
-                }
-                let same_review = next.review.is_some() && next.review == prior.review;
-                let same_id = prior.marker.id == next.marker.id;
-                // Equal fingerprints alone do not prove a repost. Legacy
-                // siblings can lack review IDs and share the same range.
-                let same_message =
-                    !message.is_empty() && message_text(prior.marker.content) == message;
-                let unlinked = next.marker.line.is_none() || next.marker.history_unavailable;
-                (!same_review && (same_id || (unlinked && same_message))).then_some((
-                    same_message,
-                    same_id,
-                    index,
-                ))
-            })
-            .max();
-        if let Some((_, _, index)) = predecessor {
-            return Some(index);
-        }
-    }
-    None
+    // A forced review may repeat just one of several equal-range
+    // concerns. Ordinals shift when a sibling is omitted, so prefer
+    // matching prose and use the ID to recognize reworded reports.
+    let message = message_text(next.marker.content);
+    siblings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, prior)| {
+            if prior.report.line != next.report.line
+                || prior.report.end.or(prior.report.line) != next.report.end.or(next.report.line)
+            {
+                return None;
+            }
+            let same_review = next.review.is_some() && next.review == prior.review;
+            let same_id = prior.marker.id == next.marker.id;
+            // Equal fingerprints alone do not prove a repost. Legacy
+            // siblings can lack review IDs and share the same range.
+            let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
+            let unlinked = next.marker.line.is_none();
+            (!same_review && (same_id || (unlinked && same_message))).then_some((
+                same_message,
+                same_id,
+                index,
+            ))
+        })
+        .max()
+        .map(|(_, _, index)| index)
 }
 
 /// Retain the stored range when the host omits all or part of it.
