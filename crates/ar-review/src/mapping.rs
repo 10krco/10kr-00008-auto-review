@@ -414,7 +414,7 @@ pub(super) fn map_review_with_evidence(
 
 /// Keep model text on one row and outside the surrounding HTML.
 fn overflow_cell(text: &str) -> String {
-    sanitize_title(text)
+    text.replace(char::is_control, " ")
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -447,9 +447,9 @@ fn append_overflow(
         }
         let path = overflow_cell(&finding.path);
         let line = finding.line_start;
-        let mut title = overflow_cell(&finding.title);
+        let mut title = overflow_cell(&sanitize_title(&finding.title));
         if title.is_empty() {
-            title = overflow_cell(&finding.message);
+            title = overflow_cell(&sanitize_title(&finding.message));
         }
         if uncertain.contains(finding) {
             title.push_str(" (Not independently verified.)");
@@ -542,10 +542,22 @@ pub(super) fn render_body(
         let prefix_bytes = char_boundary_prefix(&body, budget).len();
         body.truncate(prefix_bytes);
         if inside_overflow {
-            body.push_str(close);
+            // A partial row must not count as a published finding.
+            let boundary = body.rfind('\n').unwrap_or(start);
+            if boundary > start.saturating_add(2) {
+                body.truncate(boundary);
+                body.push_str(close);
+            } else {
+                body.truncate(start);
+            }
         }
+        let visible_content = if inside_overflow {
+            body.len().saturating_sub(close.len())
+        } else {
+            prefix_bytes
+        };
         body.push_str(TRUNCATION_NOTE);
-        prefix_bytes
+        visible_content
     } else {
         body.len()
     };
@@ -698,15 +710,16 @@ mod tests {
         let mut items = vec![finding(ReviewSeverity::Error, 1, None)];
         items.extend((1..=6).map(|line| finding(ReviewSeverity::Error, line, None)));
         let mut last = finding(ReviewSeverity::Error, 7, None);
-        last.path = "a|b".into();
+        let prefix = "directory/".repeat(15);
+        last.path = format!("{prefix}a  |b");
         last.message = "check|this\n</details>".into();
         items.push(last);
         let req = request_for_head(&output("", items), "head");
         assert_eq!(req.comments.len(), 6);
         assert!(req.body.contains("Blocking findings: 7."));
-        assert!(req
-            .body
-            .contains(r"error | a\|b:7 | check\|this &lt;/details&gt;"));
+        assert!(req.body.contains(&format!(
+            r"error | {prefix}a  \|b:7 | check\|this &lt;/details&gt;"
+        )));
         assert_eq!(req.body.matches("</details>").count(), 1);
     }
 
@@ -719,7 +732,7 @@ mod tests {
         assert!(req.body.len() <= REVIEW_BODY_MAX_BYTES);
         assert!(req
             .body
-            .ends_with("</details>\n\n[review body truncated]\n"));
+            .ends_with("do the thing\n\n</details>\n\n[review body truncated]\n"));
     }
 
     #[test]
