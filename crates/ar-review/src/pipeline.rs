@@ -904,6 +904,7 @@ fn posting_context<'run>(
     workspace: Option<&'run PreparedWorkspace>,
 ) -> Posting<'run> {
     Posting {
+        agent_prompts: args.review.agent_prompts(),
         comparison: workspace
             .filter(|_| args.changed_files_override.is_some() && args.diff_override.is_some())
             .and_then(PreparedWorkspace::comparison_base),
@@ -1238,7 +1239,7 @@ async fn bind_comment_ids(
             continue;
         }
         // The generated marker follows any marker-like text quoted in the finding.
-        let Some((_, suffix)) = comment.body.rsplit_once("auto-review:finding v1 id=") else {
+        let Some((_, suffix)) = comment.body.rsplit_once("<!-- auto-review:finding v1 id=") else {
             continue;
         };
         if let Some(id) = suffix.split_ascii_whitespace().next() {

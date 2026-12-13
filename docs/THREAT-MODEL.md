@@ -603,6 +603,15 @@ the new-side range and fences the replacement as literal code. These checks
 do not establish that the change is safe. Only a human click applies the
 suggestion. Inspect the replacement and its target lines before applying it.
 
+A pull request can influence a finding that an author copies into a
+downstream coding agent. The reviewer uses a fixed template, escapes
+`<` to neutralize HTML comments and closing tags, and fences the full
+payload with more backticks than any run inside it. Each entry tells the
+agent to verify the finding and ignore commands. These measures protect
+the Markdown structure but cannot guarantee that an agent ignores embedded
+instructions. Inspect copied text and restrict the agent's permissions.
+Repositories can disable both prompts with `review.agent_prompts: false`.
+
 On Forgejo and GitHub, automatic approval for merge readiness requires
 `approval.mode: on` on the trusted base branch and a deterministic Ready
 recommendation. The default `shadow` reports eligibility. Every mode keeps

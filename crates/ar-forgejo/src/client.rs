@@ -1562,7 +1562,12 @@ struct ReviewPageLinks {
 fn forgejo_comment(comment: &ar_forge::ReviewComment, ranges: bool) -> ForgejoComment<'_> {
     let extra_lines_count = if ranges { extra_lines(comment) } else { None };
     let multiline = matches!((comment.new_position, comment.new_line_end), (Some(start), Some(end)) if end > start);
-    let body = if multiline && extra_lines_count.is_none() {
+    // A trailing agent prompt can quote suggestion examples verbatim.
+    let review = comment
+        .body
+        .rsplit_once("\n\n<!-- auto-review:finding v1 id=")
+        .map_or(comment.body.as_str(), |(content, _)| content);
+    let body = if multiline && extra_lines_count.is_none() && review.contains("```suggestion\n") {
         // Model prose is fence-escaped. Match the suffix of any generated
         // fence length and preserve the code and trailing review metadata.
         Cow::Owned(comment.body.replacen("```suggestion\n", "```text\n", 1))

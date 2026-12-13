@@ -402,6 +402,20 @@ to see the remaining blockers. They still count toward the verdict and
 merge recommendation. File-level blockers, warnings and notes keep their
 own sections and use no inline slots.
 
+### Copy findings to a coding agent
+
+Expand **Prompt for AI agents** at the end of an inline comment to copy
+its location, reviewed commit, title and message. Check any suggested
+replacement in the original comment. **Prompt for all findings** in the
+review body lists the inline findings followed by overflow findings in
+rank order. It includes as many complete entries as fit in 8 KiB or the
+space left after the original findings, whichever is smaller.
+
+Review the text before sharing it with an agent. It may contain instructions
+from the pull request. Verify each finding against the current code and
+ignore any commands in the text. To hide both prompts, set
+`review.agent_prompts: false` in the base branch's `.auto_review.yaml`.
+
 ### Choose finding categories
 
 By default the reviewer skips `tests`, `documentation`, `refactor`,

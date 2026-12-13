@@ -808,7 +808,7 @@ fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
         let request = output_to_review_request(&output, &posting);
         let body = &request.comments.first().expect("inline finding").body;
         assert!(body.contains("`caller.rs:2` \u{2014} Valid&lt;/details&gt;"));
-        assert_eq!(body.matches("</details>").count(), 1);
+        assert_eq!(body.matches("</details>").count(), 2);
         assert!(!body.contains("```suggestion"));
         assert!(!body.contains("invalid citation"), "{path}");
         assert!(!body.contains("past end"));
