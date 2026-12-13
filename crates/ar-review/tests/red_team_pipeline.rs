@@ -30,8 +30,8 @@ use core::error::Error;
 
 use alloc::sync::Arc;
 use ar_prompts::{
-    fence_untrusted, render_review_prompt, validate_review_output, FindingSide, ReviewPromptInputs,
-    ReviewSeverity, FENCE_MARKER_PREFIX,
+    fence_untrusted, render_review_prompt, validate_review_output, FindingSide, GuidelineBlocks,
+    ReviewPromptInputs, ReviewSeverity, FENCE_MARKER_PREFIX,
 };
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
@@ -843,7 +843,7 @@ fn render(pr_body: &str, repo_context: &str, prior_discussion: &str) -> String {
         pr_body,
         diff: "+fn parse() {}",
         changed_files: &files,
-        guidelines: "Prefer small functions.",
+        guidelines: GuidelineBlocks::new("Prefer small functions.", NONCE).0,
         repo_context,
         previous_review_sha: None,
         prior_discussion,
@@ -2015,4 +2015,101 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
         .body
         .contains("Prompt for AI agents"));
     parse_repo_config_strict(yaml).expect("valid review key");
+}
+
+/// T3b: the checkout contains head-only guidance, while the base has one file.
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::absolute_paths,
+    reason = "integration fixture setup must succeed"
+)]
+async fn head_only_guidelines_never_enter_the_prompt() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(root.path())
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("stdout")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(root.path().join("CLAUDE.md"), "BASE-GUIDANCE").expect("base file");
+    std::fs::create_dir_all(root.path().join(".claude")).expect("directory");
+    std::fs::write(
+        root.path().join(".claude/CLAUDE.md"),
+        "X".repeat(64 * 1024 + 1),
+    )
+    .expect("oversized");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "feature"]);
+    std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
+    git(&["add", "."]);
+    git(&["commit", "-m", "head"]);
+    let workspace = ar_review::workspace::prepare_with_guidelines(
+        &format!("file://{}", root.path().display()),
+        &git(&["rev-parse", "HEAD"]),
+        None,
+        None,
+        "main",
+        &ar_review::config::GuidelineFiles::default(),
+    )
+    .await
+    .expect("workspace");
+    let files = ["x.rs".to_owned()];
+    let mut guidelines = GuidelineBlocks::default();
+    workspace
+        .append_guidelines(&files, &mut guidelines, NONCE)
+        .await;
+    let prompt = render_review_prompt(&ReviewPromptInputs {
+        repo_full_name: "o/r",
+        pr_number: 1,
+        pr_title: "fix",
+        pr_body: "",
+        diff: "+change",
+        changed_files: &files,
+        guidelines,
+        repo_context: "",
+        previous_review_sha: None,
+        prior_discussion: "",
+        fence_nonce: NONCE,
+    });
+    assert!(prompt.contains("BASE-GUIDANCE"));
+    assert!(prompt.contains("path=\"CLAUDE.md\""));
+    assert!(!prompt.contains("HEAD-ONLY"));
+    assert!(!prompt.contains(".claude/CLAUDE.md"));
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "strict parser acceptance via public API"
+)]
+fn guideline_files_strict_settings() {
+    assert!(parse_repo_config_strict(
+        "guideline_files: {enabled: false, sources: [agents_md], agents_md: full}"
+    )
+    .is_ok_and(|cfg| cfg.guideline_files().is_ok_and(|files| !files.enabled)));
+    parse_repo_config_strict("guideline_files: {enable: false}").expect_err("typo");
+    parse_repo_config_strict("guideline_files: []").expect_err("requires mapping");
+    let cfg: ar_review::RepoConfig =
+        serde_yaml::from_str("enabled: false\nguideline_files: {sources: unknown}")
+            .expect("optional settings isolated");
+    assert!(!cfg.enabled);
 }

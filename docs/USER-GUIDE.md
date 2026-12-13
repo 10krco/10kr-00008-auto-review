@@ -439,6 +439,31 @@ The reviewer tells the model which categories to skip. If the model still
 returns those findings, the reviewer counts them by category in the review
 body and removes them before verification.
 
+### Repository guidelines
+
+The reviewer reads `guidelines` from the base branch configuration first.
+By default it also fetches the base branch by name and reads regular files
+from that revision. For a change to `services/billing/x.rs`, it checks the
+root, then `services/`, then `services/billing/`. At each level it reads
+`AGENTS.md` followed by `CLAUDE.md`. At the root it also checks
+`.claude/CLAUDE.md` after `CLAUDE.md`. Each file appears once. Directories
+at the same depth sort by path. Closer guidance wins for its own paths.
+
+```yaml
+guideline_files:
+  enabled: true
+  sources: [agents_md, claude_md]
+  agents_md: full
+```
+
+Set `enabled: false` to keep only YAML guidance, or remove a family from
+`sources` to skip it. `full` includes all sections up to the size limits.
+Files over 64 KiB are skipped before reading their blobs. Each fenced
+source gets up to 8 KiB, with 32 KiB shared across all sources. When the
+branch or workspace is unavailable, the review continues with YAML guidance.
+A PR changing a guideline file can show those edits in the diff. The new
+guidance takes effect once it reaches the base branch.
+
 ### How guidelines reach the model
 
 The bot cannot tell guidelines a maintainer wrote from text someone else

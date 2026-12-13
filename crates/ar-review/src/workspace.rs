@@ -5,8 +5,11 @@
 //! checks it out, and removes the credential-bearing `origin` remote. The
 //! returned [`PreparedWorkspace`] auto-deletes its tempdir when dropped.
 
+use crate::config::GuidelineFiles;
 use crate::error::ReviewError;
+use crate::guidelines::{select_guidelines, BaseTree, GuidelineSource};
 use ar_forge::ChangedFile;
+use ar_prompts::{GuidelineBlocks, GuidelineStatus};
 use core::time::Duration;
 use core::{iter, ops::Range};
 use std::{collections::HashMap, env, ffi::OsStr, io, path::Path, process::Stdio};
@@ -197,6 +200,8 @@ pub struct PreparedWorkspace {
     base_sha: Option<String>,
     /// Temporary directory holding the clone; deleted on drop.
     dir: TempDir,
+    /// Base-branch conventions pinned before dropping the remote.
+    guidelines: Option<GitBaseTree>,
     /// Commit checked out in the workspace.
     head_sha: String,
     /// Merge base of the previously reviewed commit and the head, or why
@@ -206,7 +211,50 @@ pub struct PreparedWorkspace {
     merge_base: Result<String, MergeBaseUnavailable>,
 }
 
+/// Regular instruction files from the fetched branch, indexed by raw Git path.
+#[derive(Debug)]
+struct GitBaseTree {
+    /// Selection settings.
+    config: GuidelineFiles,
+    /// Regular files by path.
+    files: HashMap<String, GuidelineSource>,
+    /// Resolved base branch revision.
+    sha: String,
+}
+
+impl BaseTree for GitBaseTree {
+    fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
+        self.files.get(path)
+    }
+}
+
 impl PreparedWorkspace {
+    /// Read selected regular blobs by object ID, independently of checkout contents.
+    #[inline]
+    pub async fn append_guidelines(
+        &self,
+        changed: &[String],
+        blocks: &mut GuidelineBlocks,
+        nonce: &str,
+    ) {
+        let Some(tree) = self.guidelines.as_ref() else {
+            return;
+        };
+        for entry in select_guidelines(tree, changed, &tree.config) {
+            let status = if entry.size > 64 * 1024 {
+                GuidelineStatus::TooLarge
+            } else {
+                let Ok(bytes) = git_stdout_in(self.path(), &["cat-file", "blob", &entry.oid]).await
+                else {
+                    tracing::warn!(path = ?entry.path, "guideline blob unavailable");
+                    continue;
+                };
+                blocks.push_file(&entry.path, &String::from_utf8_lossy(&bytes), nonce)
+            };
+            tracing::debug!(sha = %tree.sha, path = ?entry.path, ?status, "repository guideline");
+        }
+    }
+
     /// The exact comparison base for a successful local PR diff.
     #[must_use = "the comparison base is used for review provenance"]
     pub(crate) fn comparison_base(&self) -> Option<&str> {
@@ -595,6 +643,83 @@ impl PreparedWorkspace {
         .ok()?
     }
 }
+/// Check the accepted branch name subset before constructing a refspec.
+fn valid_branch(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && part.strip_suffix(".lock").is_none()
+        })
+}
+
+/// Decode one NUL-delimited ls-tree record.
+fn regular_guideline(record: &[u8]) -> Option<GuidelineSource> {
+    let (meta, path) = str::from_utf8(record).ok()?.split_once('\t')?;
+    if !matches!(path.rsplit('/').next()?, "AGENTS.md" | "CLAUDE.md") {
+        return None;
+    }
+    let mut fields = meta.split_ascii_whitespace();
+    if !matches!(fields.next()?, "100644" | "100755") || fields.next()? != "blob" {
+        return None;
+    }
+    Some(GuidelineSource {
+        oid: fields.next()?.to_owned(),
+        path: path.to_owned(),
+        size: fields.next()?.parse().ok()?,
+    })
+}
+
+/// Pin and list the base branch tip.
+async fn fetch_tree(
+    path: &Path,
+    name: &str,
+    config: &GuidelineFiles,
+) -> Result<GitBaseTree, WorkspaceError> {
+    let spec = format!("refs/heads/{name}:refs/ar/base");
+    git_in(path, &["fetch", "--depth=1", "--no-tags", "origin", &spec]).await?;
+    let resolved = git_stdout_in(path, &["rev-parse", "refs/ar/base"]).await?;
+    let sha = String::from_utf8_lossy(&resolved).trim().to_owned();
+    let listing = git_stdout_in(path, &["ls-tree", "-r", "-z", "--long", "refs/ar/base"]).await?;
+    let files = listing
+        .split(|byte| *byte == 0)
+        .filter_map(regular_guideline)
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+    Ok(GitBaseTree {
+        config: config.clone(),
+        files,
+        sha,
+    })
+}
+
+/// An unavailable optional source does not block review.
+async fn guideline_tree(
+    path: &Path,
+    source: Option<(&str, &GuidelineFiles)>,
+) -> Option<GitBaseTree> {
+    let (name, config) = source?;
+    if !config.enabled || config.sources.is_empty() {
+        return None;
+    }
+    if !valid_branch(name) {
+        tracing::warn!("invalid base branch, skipping guideline files");
+        return None;
+    }
+    if let Ok(Ok(tree)) =
+        time::timeout(MERGE_BASE_FETCH_TIMEOUT, fetch_tree(path, name, config)).await
+    {
+        tracing::debug!(sha = %tree.sha, "resolved guideline base");
+        return Some(tree);
+    }
+    tracing::warn!("base branch unavailable, skipping guideline files");
+    None
+}
 
 /// Build the authenticated clone URL for a given Forgejo `(base, owner, repo)`.
 ///
@@ -752,6 +877,33 @@ pub async fn prepare_workspace_from_clone_url(
         head_sha,
         base_sha,
         previous_sha,
+        None,
+        MERGE_BASE_FETCH_TIMEOUT,
+    )
+    .await
+}
+
+/// Prepare a workspace and optionally fetch the named base branch for guidelines.
+///
+/// # Errors
+///
+/// Propagates the same errors as [`prepare_workspace_from_clone_url`].
+/// Missing guideline metadata is optional.
+#[inline]
+pub async fn prepare_with_guidelines(
+    clone_url: &str,
+    head_sha: &str,
+    base_sha: Option<&str>,
+    previous_sha: Option<&str>,
+    name: &str,
+    config: &GuidelineFiles,
+) -> Result<PreparedWorkspace, WorkspaceError> {
+    prepare_workspace_with_fetch_budget(
+        clone_url,
+        head_sha,
+        base_sha,
+        previous_sha,
+        Some((name, config)),
         MERGE_BASE_FETCH_TIMEOUT,
     )
     .await
@@ -764,6 +916,7 @@ async fn prepare_workspace_with_fetch_budget(
     head_sha: &str,
     base_sha: Option<&str>,
     previous_sha: Option<&str>,
+    source: Option<(&str, &GuidelineFiles)>,
     fetch_budget: Duration,
 ) -> Result<PreparedWorkspace, WorkspaceError> {
     // Defence in depth: head_sha is interpolated into git argv
@@ -804,6 +957,7 @@ async fn prepare_workspace_with_fetch_budget(
     .await?;
     git_in(&path, &["fetch", "--depth=1", "origin", head_sha]).await?;
     git_in(&path, &["checkout", head_sha]).await?;
+    let guidelines = guideline_tree(&path, source).await;
     let merge_base = match base_sha {
         Some(base) => {
             locate_merge_base_within(&path, head_sha, base, MERGE_BASE_DEEPEN_STEPS, fetch_budget)
@@ -835,6 +989,7 @@ async fn prepare_workspace_with_fetch_budget(
     git_in(&path, &["remote", "remove", "origin"]).await?;
 
     Ok(PreparedWorkspace {
+        guidelines,
         dir,
         head_sha: head_sha.to_owned(),
         base_sha: base_sha.map(str::to_owned),
@@ -2498,6 +2653,7 @@ line three of the renamed file\nline four of the renamed file\n";
             &repo.head_sha,
             Some(&repo.base_sha),
             Some(&repo.reviewed_sha),
+            None,
             core::time::Duration::ZERO,
         )
         .await
