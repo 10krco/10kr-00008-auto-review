@@ -31,6 +31,7 @@ pub mod pipeline;
 pub mod rag_context;
 pub mod review_core;
 mod scope;
+mod summary;
 mod threads;
 pub mod triage;
 pub mod trusted_files;

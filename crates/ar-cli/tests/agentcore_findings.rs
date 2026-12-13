@@ -58,6 +58,11 @@ async fn services() -> MockServer {
             "/api/v1/repos/o/r/pulls/7/files",
             json!([{"filename":"src/x.rs","status":"modified"}]),
         ),
+        (
+            "POST",
+            "/api/v1/repos/o/r/issues/7/comments",
+            json!({"id":NUMBER}),
+        ),
         ("POST", "/api/v1/repos/o/r/statuses/deadbeef", json!({})),
         (
             "POST",

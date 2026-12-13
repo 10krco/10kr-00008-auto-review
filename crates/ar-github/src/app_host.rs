@@ -347,7 +347,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         self.client
             .create_review(owner, repo, pr_number, request, &token)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(crate::review_submission_error)
     }
 
     #[inline]
@@ -486,6 +486,11 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .get_pull_request(owner, repo, pr_number, &token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        usize::try_from(crate::MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }
 
     #[inline]

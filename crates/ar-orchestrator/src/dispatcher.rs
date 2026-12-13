@@ -1983,6 +1983,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
         inventory_seen: Mutex<bool>,
+        issue_comments: Mutex<Vec<String>>,
         /// Opt in to native publication, readback and resolution over HTTP.
         native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
@@ -2400,6 +2401,17 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 status.clone(),
             ));
             Ok(())
+        }
+
+        async fn post_issue_comment(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            body: &str,
+        ) -> Result<u64, ar_forge::HostError> {
+            self.issue_comments.lock().unwrap().push(body.to_owned());
+            Ok(887)
         }
 
         async fn resolve_owned_review_thread(
@@ -3360,9 +3372,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert!(posted.body.contains("Changes requested"), "{}", posted.body);
         assert!(!posted.body.contains("Approved, nothing must be fixed"));
         assert_eq!(posted.comments.len(), 1, "only blockers open threads");
-        assert!(posted.body.contains("Non-blocking suggestions"));
-        assert!(posted.body.contains("Consider a more descriptive name."));
-        assert!(posted.body.contains("src/lib.rs:2"));
+        assert!(posted.body.contains("#issuecomment-887"));
+        let summary = &host.issue_comments.lock().unwrap()[0];
+        assert!(summary.contains("Non-blocking suggestions"));
+        assert!(summary.contains("Consider a more descriptive name."));
+        assert!(summary.contains("src/lib.rs:2"));
     }
 
     #[tokio::test]
@@ -3606,7 +3620,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
             let reviews = host.review_requests.lock().unwrap();
             assert_eq!(reviews.len(), 1, "{refusal}");
-            let posted = format!("{:?}", reviews[0].3);
+            let posted = format!(
+                "{:?} {:?}",
+                reviews[0].3,
+                host.issue_comments.lock().unwrap()
+            );
             assert!(posted.contains("LOCAL-FINDING"), "{posted}");
             let statuses = host.status_requests.lock().unwrap();
             let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
@@ -4160,7 +4178,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             1,
             "a PR-supplied enabled: false must not disable its own review"
         );
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 2);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 3);
         let statuses = host.status_requests.lock().unwrap();
         let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
         assert!(
@@ -4687,7 +4705,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn run_review_job_checks_the_snapshot_twice_and_reads_config_at_its_base_name() {
+    async fn run_review_job_checks_the_snapshot_before_each_write_and_reads_config_at_its_base_name(
+    ) {
         let host = RecordingReviewHost::default();
 
         run_with(
@@ -4698,7 +4717,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
 
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 2);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 3);
         assert_eq!(
             host.file_requests.lock().unwrap().as_slice(),
             &[
@@ -5254,6 +5273,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .mount(&server)
             .await;
 
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":887})))
+            .mount(&server)
+            .await;
+
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
         let provider = Arc::new(priced_review_with_capped_suggestions());
         let llm = Router::new()
@@ -5312,7 +5337,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     fn priced_review_with_capped_suggestions() -> CannedProvider {
-        // Fourteen distinct security suggestions fill the review body. A duplicate and
+        // Thirteen complete security suggestions fit in the summary. A duplicate and
         // the reliability suggestion beyond the cap must not inflate posted counts.
         let line: u32 = 2;
         let mut findings = vec![serde_json::json!({
@@ -5343,7 +5368,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     fn assert_posted_observation(observer: &RecordingObserver, cost: f64) {
         let expected = FindingCategory::ALL.map(|category| {
             if category == FindingCategory::Security {
-                14
+                13
             } else {
                 usize::from(category == FindingCategory::Correctness)
             }
@@ -5356,7 +5381,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    category_counts, errors: 1, notes: 0, warnings: 14, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 15
+                    category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
                 } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }

@@ -37,6 +37,7 @@ use ar_prompts::{
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
+use tokio::task::yield_now;
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -107,20 +108,52 @@ enum DiffScenario {
     TwoFiles,
 }
 
+/// Whether a concurrent write supersedes the rejected review.
+enum Rejection {
+    Concurrent,
+    Isolated(u16),
+    LostResponse,
+}
+
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
 struct RecordingHost {
+    cap: Option<usize>,
     changed_code: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
+    edit_error: Option<&'static str>,
+    edits: Mutex<Vec<(u64, String)>>,
+    history_failure: Option<&'static str>,
     inline: Vec<ar_forge::InlineReviewComment>,
-    issue_comments: Mutex<usize>,
+    interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
+    issue_comments: Mutex<Vec<String>>,
+    post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    prior: Vec<ar_forge::PrReviewComment>,
+    refuse_edit: bool,
+    rejection: Option<Rejection>,
     scenario: DiffScenario,
     stale: Option<bool>,
+    title: Option<String>,
     unavailable_on_head: Option<&'static str>,
+}
+
+impl RecordingHost {
+    #[expect(
+        clippy::expect_used,
+        reason = "assert summary publication in host fixtures"
+    )]
+    fn summary(&self) -> String {
+        self.issue_comments
+            .lock()
+            .expect("posts")
+            .first()
+            .expect("summary")
+            .clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -140,7 +173,21 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         request: &ar_forge::CreateReviewRequest,
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+        let rejection = match self.rejection {
+            Some(Rejection::Isolated(status)) => Some(status),
+            Some(Rejection::Concurrent) => Some(422),
+            Some(Rejection::LostResponse) | None => None,
+        };
+        if let Some(status) = rejection {
+            return Err(ar_forge::HostError::review_response_error(
+                status,
+                "review rejected",
+            ));
+        }
         self.posted_reviews.lock().unwrap().push(request.clone());
+        if matches!(self.rejection, Some(Rejection::LostResponse)) {
+            return Err(ar_forge::HostError::new("lost response"));
+        }
         Ok(ar_forge::CreatedReview {
             id: 1,
             state: String::new(),
@@ -164,6 +211,35 @@ impl ar_review::ReviewHost for RecordingHost {
         *self.dismissed.lock().expect("dismissal") = true;
         if self.stale == Some(false) {
             return Err(ar_forge::HostError::refused_dismissal("refused"));
+        }
+        Ok(())
+    }
+
+    async fn edit_issue_comment(
+        &self,
+        _: &str,
+        _: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("checked");
+            yield_now().await;
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("finished");
+        }
+        self.edits
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push((comment_id, body.to_owned()));
+        if let Some(reason) = self.edit_error {
+            return Err(ar_forge::HostError::new(reason));
+        }
+        if self.refuse_edit {
+            return Err(ar_forge::HostError::new("refused"));
         }
         Ok(())
     }
@@ -241,6 +317,10 @@ impl ar_review::ReviewHost for RecordingHost {
         })
     }
 
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        self.cap.is_some_and(|limit| count >= limit)
+    }
+
     async fn list_changed_files(
         &self,
         _owner: &str,
@@ -286,7 +366,52 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
-        Ok(Vec::new())
+        if let Some(message) = self.history_failure {
+            return Err(ar_forge::HostError::new(message));
+        }
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                .push("read");
+            yield_now().await;
+        }
+        let mut comments = self.prior.clone();
+        if !self.refuse_edit {
+            let edits = self
+                .edits
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            let posts = self
+                .issue_comments
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            if let Some((id, mut body)) = edits
+                .last()
+                .cloned()
+                .or_else(|| posts.last().map(|body| (1, body.clone())))
+            {
+                if self.edit_error == Some("unavailable") {
+                    return Err(ar_forge::HostError::new("failed readback"));
+                }
+                comments.retain(|comment| comment.id != id);
+                if self.edit_error == Some("missing") {
+                    return Ok(comments);
+                }
+                if self.edit_error == Some("other") {
+                    "<!-- auto-review:summary v1 --> another attempt".clone_into(&mut body);
+                }
+                if matches!(self.rejection, Some(Rejection::Concurrent)) {
+                    body = "<!-- auto-review:summary v1 --> newer".into();
+                }
+                comments.push(
+                    serde_json::from_value(
+                        serde_json::json!({"id":id,"user":{"login":"bot"},"body":body}),
+                    )
+                    .map_err(|error| ar_forge::HostError::new(error.to_string()))?,
+                );
+            }
+        }
+        Ok(comments)
     }
 
     async fn list_pull_review_comments(
@@ -355,10 +480,6 @@ impl ar_review::ReviewHost for RecordingHost {
     }
 
     #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "test counters and fixture offsets stay small, so the arithmetic cannot overflow"
-    )]
-    #[expect(
         clippy::unwrap_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
@@ -367,9 +488,18 @@ impl ar_review::ReviewHost for RecordingHost {
         _owner: &str,
         _repo: &str,
         _issue_number: u64,
-        _body: &str,
+        body: &str,
     ) -> Result<u64, ar_forge::HostError> {
-        *self.issue_comments.lock().unwrap() += 1;
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock().unwrap().push("posting");
+        }
+        if let Some(message) = self.post_failure {
+            if message == "lost" {
+                self.issue_comments.lock().unwrap().push(body.to_owned());
+            }
+            return Err(ar_forge::HostError::new(message));
+        }
+        self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
     }
 
@@ -745,7 +875,7 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
         host.posted_reviews.lock().unwrap().is_empty(),
         "no review or inline comment may be posted from a rejected output"
     );
-    assert_eq!(*host.issue_comments.lock().unwrap(), 0);
+    assert_eq!(host.issue_comments.lock().unwrap().len(), 0);
     assert_eq!(*host.posted_statuses.lock().unwrap(), 0);
 
     let labels: alloc::collections::BTreeSet<&str> = ar_prompts::FindingCategory::ALL
@@ -860,6 +990,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "{diff:?}"
         );
         assert!(review.comments.is_empty(), "{diff:?}");
+        let summary = host.summary();
         for text in [
             "## File-level blockers",
             "Blocking findings: 1.",
@@ -868,14 +999,14 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "The file-level change breaks the build entry point.",
             "Review packaging rules",
         ] {
-            assert_eq!(review.body.contains(text), blocks, "{text:?} in {diff:?}");
+            assert_eq!(summary.contains(text), blocks, "{text:?} in {diff:?}");
         }
         for text in [
             "Invalid old side anchor.",
             "Invalid range anchor.",
             "src/lib.rs:0",
         ] {
-            assert!(!review.body.contains(text), "{text:?} in {diff:?}");
+            assert!(!summary.contains(text), "{text:?} in {diff:?}");
         }
     }
 }
@@ -1450,7 +1581,7 @@ async fn t3_category_policy_preserves_protected_findings() {
             .content;
         let posted = host.posted_reviews.lock().expect("review log");
         let review = posted.first().expect("posted review");
-        assert_category_delivery(review, candidates, hidden, inline);
+        assert_category_delivery(review, &host.summary(), candidates, hidden, inline);
         assert!(model
             .requests()
             .first()
@@ -1466,6 +1597,7 @@ async fn t3_category_policy_preserves_protected_findings() {
 /// Check the verifier and the posted review against the same surviving findings.
 fn assert_category_delivery(
     review: &ar_forge::CreateReviewRequest,
+    summary: &str,
     candidates: &str,
     hidden: &str,
     inline: usize,
@@ -1485,7 +1617,7 @@ fn assert_category_delivery(
     );
     if inline < 3 {
         assert!(
-            review.body.contains(&format!(
+            summary.contains(&format!(
                 "<details><summary>{} more findings not posted inline</summary>",
                 SURVIVORS.saturating_sub(inline)
             )),
@@ -1498,9 +1630,7 @@ fn assert_category_delivery(
         assert_eq!(candidates.contains(&marker), kept, "{category}");
         let overflow = kept && (inline == 0 || (inline == 1 && category != "security"));
         assert_eq!(
-            review
-                .body
-                .contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
+            summary.contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
             overflow,
             "{category}"
         );
@@ -1514,7 +1644,7 @@ fn assert_category_delivery(
         );
     }
     assert!(
-        review.body.contains("5 findings suppressed by category"),
+        summary.contains("5 findings suppressed by category"),
         "wrong suppression count"
     );
 }
@@ -1574,14 +1704,13 @@ async fn submit_candidates(
 
 /// Exercise normalization, filtering and posting with one scripted response.
 #[expect(
-    clippy::absolute_paths,
     clippy::expect_used,
     reason = "public review with recording host and scripted verifier"
 )]
 async fn submit_with_history(
     yaml: &str,
     findings: Vec<serde_json::Value>,
-    host: RecordingHost,
+    fixture: RecordingHost,
     store: Option<&dyn ar_index::FindingStore>,
 ) -> (
     RecordingHost,
@@ -1589,8 +1718,48 @@ async fn submit_with_history(
     Arc<ScriptedProvider>,
     Arc<ScriptedProvider>,
 ) {
+    let (host, outcome, model, verifier) = try_submit(fixture, yaml, findings, store).await;
+    (host, outcome.expect("review should post"), model, verifier)
+}
+
+/// Exercise normalization, filtering and posting with one scripted response.
+#[expect(
+    clippy::expect_used,
+    reason = "public review with recording host and scripted verifier"
+)]
+async fn submit_to(
+    fixture: RecordingHost,
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+) -> (
+    RecordingHost,
+    ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    let (host, outcome, model, verifier) = try_submit(fixture, yaml, findings, None).await;
+    (host, outcome.expect("review should post"), model, verifier)
+}
+
+/// Exercise failed submissions through the public API.
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "scripted review"
+)]
+async fn try_submit(
+    host: RecordingHost,
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> (
+    RecordingHost,
+    Result<ar_review::ReviewOutcome, ar_review::ReviewError>,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
-    let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
+    let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
     let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
     let llm = ar_llm::Router::new()
@@ -1618,7 +1787,7 @@ async fn submit_with_history(
             pr_number: 7,
             head_sha: host.unavailable_on_head.unwrap_or("head"),
             base_ref: &base_ref,
-            pr_title: "fix: something",
+            pr_title: host.title.as_deref().unwrap_or("fix: something"),
             pr_body: "body",
             ignored_paths: &ar_review::GlobSet::empty(),
             guidelines: "",
@@ -1630,7 +1799,7 @@ async fn submit_with_history(
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
             pr_metadata_check: ar_review::config::PrMetadataCheck {
-                enabled: false,
+                enabled: host.title.is_some(),
                 ..Default::default()
             },
         },
@@ -1638,8 +1807,7 @@ async fn submit_with_history(
         None,
         store,
     )
-    .await
-    .expect("review should post");
+    .await;
 
     (host, outcome, model, verifier)
 }
@@ -1681,7 +1849,6 @@ async fn concise_findings_post_without_retry_and_count_each_shortened_candidate_
 
 #[tokio::test]
 #[expect(
-    clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "assert the public review body and counters"
 )]
@@ -1696,10 +1863,10 @@ async fn concise_findings_keep_distinct_warnings_with_a_common_prefix() {
     });
     let (host, outcome, _, _) = submit_candidates("", findings.into()).await;
     assert_eq!(outcome.warnings, 2);
-    let posted = host.posted_reviews.lock().expect("review log");
-    let review = posted.first().expect("posted review");
-    assert_eq!(review.body.matches("First concern").count(), 1);
-    assert_eq!(review.body.matches("Second concern").count(), 1);
+    let summary = host.summary();
+    assert_eq!(summary.matches("First concern").count(), 1);
+    assert_eq!(summary.matches("Second concern").count(), 1);
+    assert!(summary.contains("Duplicate findings removed: 1."));
 }
 
 #[tokio::test]
@@ -1781,8 +1948,8 @@ async fn review_profiles() {
         let posted = host.posted_reviews.lock().expect("reviews");
         let review = posted.first().expect("review");
         assert_eq!(review.comments.len(), inline, "{settings}");
-        assert!(review.body.contains(&format!("profile: {profile}")));
-        assert_eq!(review.body.contains("candidate-security-note"), note, "{settings}");
+        assert!(host.summary().contains(&format!("profile: {profile}")));
+        assert_eq!(host.summary().contains("candidate-security-note"), note, "{settings}");
     }
 }
 
@@ -2093,7 +2260,7 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
     let (host, _, _, _) = submit_candidates(yaml, findings).await;
     let posted = host.posted_reviews.lock().expect("review log");
     let review = posted.first().expect("posted");
-    assert!(!review.body.contains("Prompt for all findings"));
+    assert!(!host.summary().contains("Prompt for all findings"));
     assert!(!review
         .comments
         .first()
@@ -2101,6 +2268,294 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
         .body
         .contains("Prompt for AI agents"));
     parse_repo_config_strict(yaml).expect("valid review key");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise summary failure through public review submission"
+)]
+async fn persistent_summary_preserves_verdict_when_post_is_denied() {
+    const LINE: u32 = 1;
+    for post_failure in [Some("forbidden"), None, Some("lost")] {
+        let denied = post_failure == Some("forbidden");
+        let fixture = RecordingHost {
+            post_failure,
+            title: Some("x".repeat(40_000)),
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Inline error","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+            serde_json::json!({"message":"Summary advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let review = reviews.first().expect("submitted");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(review.comments.len(), 1);
+        assert!(review.body.len() <= 32 * 1024);
+        assert!(review.body.contains("Merge recommendation:"));
+        assert!(review.body.contains("PR metadata quality: failed"));
+        assert_eq!(review.body.contains("#issuecomment-1"), !denied);
+        if !denied {
+            assert!(host
+                .edits
+                .lock()
+                .expect("edits")
+                .last()
+                .is_some_and(|entry| !entry.1.contains("Pending until")));
+        }
+        assert_eq!(review.body.contains("Summary advice"), denied);
+        assert!(!review.body.contains("Pending until"));
+        assert!(!review.body.contains("auto-review:summary"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review submission and host writes"
+)]
+async fn persistent_summary() {
+    const MARKER: &str = "<!-- auto-review:summary v1 -->";
+    let comment = |id: u64, login: &str, body: &str| {
+        serde_json::from_value(serde_json::json!({"id":id,"user":{"login":login},"body":body}))
+            .expect("issue comment")
+    };
+    for (reuse, refuse_edit, edit_error) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some("lost")),
+    ] {
+        let mut prior = vec![comment(9, "alice", MARKER), comment(10, "bot", "ordinary")];
+        if reuse {
+            prior.push(comment(8, "bot", MARKER));
+            prior.push(comment(6, "bot", MARKER));
+        }
+        let fixture = RecordingHost {
+            edit_error,
+            prior,
+            refuse_edit,
+            ..RecordingHost::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        let posts = host.issue_comments.lock().expect("posts");
+        let edits = host.edits.lock().expect("edits");
+        assert_eq!(edits.len(), usize::from(reuse) + usize::from(!refuse_edit));
+        if !refuse_edit {
+            let finalized = &edits.last().expect("confirmed").1;
+            assert!(!finalized.contains("Pending"));
+            assert!(finalized.contains("Review profile:"));
+        }
+        assert_eq!(
+            posts.len(),
+            usize::from(!reuse || refuse_edit),
+            "expected a new summary"
+        );
+        if reuse {
+            let edit = edits.first().expect("edit");
+            assert_eq!(edit.0, 8);
+            assert!(edit.1.starts_with(MARKER));
+        }
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("posted").body;
+        if let Some(summary) = posts.first() {
+            assert!(summary.starts_with(MARKER));
+            assert!(summary.contains("Review profile:"));
+            assert!(body.contains("#issuecomment-1)"));
+        } else {
+            assert!(body.contains("#issuecomment-8)"));
+        }
+        assert!(body.contains("Merge recommendation:"));
+        assert!(!body.contains("Review profile:"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise summary budget and counters through public submission"
+)]
+async fn summary_omits_entire_over_budget_findings() {
+    const LINE: u32 = 1;
+    let middle = "\u{1f40d}".repeat(580);
+    let findings = (u8::MIN..16)
+        .map(|index| {
+            serde_json::json!({
+                "message":format!("Begin {index} {middle} End"),
+                "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+            })
+        })
+        .collect();
+    let (host, outcome, _, _) = submit_candidates("", findings).await;
+    let summary = host.summary();
+    assert!(summary.len() <= 32 * 1024);
+    assert!(summary.contains("[review body truncated]"));
+    assert!(outcome.warnings > 0 && outcome.warnings < 16);
+    assert_eq!(summary.matches("Begin ").count(), outcome.warnings);
+    assert_eq!(summary.matches(" End").count(), outcome.warnings);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the review after a lost PATCH and failed GET"
+)]
+async fn persistent_summary_inconclusive_edit_keeps_review_self_contained() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    for error in ["unavailable", "missing", "other"] {
+        let fixture=RecordingHost{
+            edit_error:Some(error),
+            prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Keep this advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        assert_eq!(host.edits.lock().expect("edits").len(), 1);
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("review").body;
+        assert!(body.contains("Keep this advice"));
+        assert!(!body.contains("Pending until"));
+        assert!(!body.contains("#issuecomment-"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect accepted review after response loss"
+)]
+async fn persistent_summary_lost_response_preserves_findings() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    let fixture = RecordingHost {
+        rejection:Some(Rejection::LostResponse),
+        prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+        ..RecordingHost::default()
+    };
+    let findings = vec![
+        serde_json::json!({"message":"Keep this finding","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+    ];
+    let (host, outcome, _, _) = try_submit(fixture, "", findings, None).await;
+    outcome.expect_err("lost response");
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert!(reviews
+        .first()
+        .expect("accepted")
+        .body
+        .contains("#issuecomment-8"));
+    let edits = host.edits.lock().expect("edits");
+    let last = edits.last().expect("summary");
+    assert!(last.1.contains("Keep this finding"), "{}", last.1);
+    assert!(last.1.contains("Pending"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "recorded host writes"
+)]
+async fn persistent_summary_rejected_submission() {
+    const OLD: &str = "<!-- auto-review:summary v1 --> previous";
+    const ID: u64 = 8;
+    for (reuse, concurrent, status) in [
+        (true, false, 422),
+        (false, false, 422),
+        (true, true, 422),
+        (true, false, 413),
+    ] {
+        let mut fixture = RecordingHost {
+            rejection: Some(if concurrent {
+                Rejection::Concurrent
+            } else {
+                Rejection::Isolated(status)
+            }),
+            ..RecordingHost::default()
+        };
+        if reuse {
+            fixture.prior.push(
+                serde_json::from_value(
+                    serde_json::json!({"id":ID,"user":{"login":"bot"},"body":OLD}),
+                )
+                .expect("summary"),
+            );
+        }
+        let (host, outcome, _, _) = try_submit(fixture, "", Vec::new(), None).await;
+        outcome.expect_err("rejected");
+        let edits = host.edits.lock().expect("edits");
+        if concurrent {
+            assert_eq!(edits.len(), 1);
+            continue;
+        }
+        let last = edits.last().expect("reconcile provisional write");
+        if reuse {
+            assert_eq!(last.1, OLD);
+        } else {
+            assert_eq!(last.0, 1);
+            assert!(!last.1.contains("Merge recommendation:"));
+        }
+        let pending = if reuse {
+            edits.first().expect("first").1.clone()
+        } else {
+            host.summary()
+        };
+        assert!(pending.contains("Pending"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe second publication during guarded edit"
+)]
+async fn persistent_summary_serializes_after_ownership_check() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let fixture = || RecordingHost {
+        interleave: Some(Arc::clone(&log)),
+        ..Default::default()
+    };
+    let _results =
+        tokio::join!(biased;submit_to(fixture(),"",Vec::new()),submit_to(fixture(),"",Vec::new()));
+    assert_eq!(
+        *log.lock().expect("log"),
+        [
+            "read", "read", "read", "posting", "read", "checked", "finished", "read", "posting",
+            "read", "checked", "finished"
+        ]
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "check fallback review"
+)]
+async fn persistent_summary_incomplete_history_keeps_review_self_contained() {
+    for capped in [false, true] {
+        let fixture = RecordingHost {
+            cap: capped.then_some(0),
+            history_failure: (!capped).then_some("incomplete listing"),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("published").body;
+        assert!(body.contains("Review profile:"));
+        assert!(!body.contains("#issuecomment-"));
+    }
 }
 
 #[tokio::test]
@@ -2400,12 +2855,8 @@ async fn repeated_findings_keep_distinct_suggestions_in_either_order() {
         )
         .await;
         assert_eq!(outcome.deduplicated_count, 1, "{paths:?}");
-        let review = result
-            .posted_reviews
-            .into_inner()
-            .expect("review")
-            .remove(0);
-        assert!(review.body.contains("src/b.rs:1"), "{}", review.body);
+        let summary = result.summary();
+        assert!(summary.contains("src/b.rs:1"), "{summary}");
     }
 }
 
