@@ -317,6 +317,7 @@ async fn populate_with(
         .await?;
     store
         .record_feedback(
+            &run.pr,
             &FindingKey {
                 finding_id: "far".into(),
                 review_id: 1,
@@ -810,6 +811,7 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
     assert_eq!(model.call_count(), 1);
     store
         .record_feedback(
+            &pr,
             &FindingKey {
                 finding_id: "near".into(),
                 review_id: 1,
@@ -1166,6 +1168,7 @@ async fn github_finding_reactions_preserve_feedback_and_survive_errors(
     store.begin_evaluation(&pr, "last", "merged").await?;
     store
         .record_feedback(
+            &pr,
             &FindingKey {
                 finding_id: "gone".into(),
                 review_id: 1,

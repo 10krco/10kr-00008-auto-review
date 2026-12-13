@@ -238,6 +238,7 @@ impl<T: Database> FindingStore for T {
     #[inline]
     async fn record_feedback(
         &self,
+        pr: &FindingPr,
         key: &FindingKey,
         feedback: &Feedback,
     ) -> Result<bool, sqlx::Error> {
@@ -245,7 +246,7 @@ impl<T: Database> FindingStore for T {
             "INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
             actor_is_author,source_comment_id,reason,created_at)
             SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
-            WHERE finding_id=? AND review_id=?
+            WHERE finding_id=? AND review_id=? AND provider=? AND owner=? AND repo=? AND pr_number=?
             ON CONFLICT(finding_id,review_id,actor_login,verb) DO NOTHING",
         )
         .bind(feedback.verb)
@@ -256,6 +257,10 @@ impl<T: Database> FindingStore for T {
         .bind(feedback.created_at)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)

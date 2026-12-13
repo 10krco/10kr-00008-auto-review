@@ -93,7 +93,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
                 reason: Some("test".into()),
                 source_comment_id: 42,
             };
-            store.record_feedback(&key, &reply).await?;
+            store.record_feedback(&run.pr, &key, &reply).await?;
         }
         store.set_outcome(&key, &evaluation).await?;
         store.record_findings(&run, &findings).await?;
@@ -250,6 +250,7 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
     let pending = seeded.get(&item_key).cloned().ok_or("missing pending")?;
     drop(seeded);
     seed.record_feedback(
+        &run.pr,
         &key,
         &Feedback {
             actor_is_author: true,
@@ -518,15 +519,17 @@ async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
         reason: None,
         source_comment_id: 7,
     };
-    store.record_feedback(&key, &feedback).await?;
+    assert!(
+        !store.record_feedback(&other.pr, &key, &feedback).await?,
+        "staged PR reply leaked to published PR"
+    );
+    assert!(store.record_feedback(&run.pr, &key, &feedback).await?);
     assert!(store
         .findings_for_pr(&run.pr)
         .await?
         .iter()
         .any(|row| row.outcome_source.as_deref() == Some("feedback")));
     store.record_findings(&other, &findings).await?;
-    assert!(
-        matches!(store.record_feedback(&key,&feedback).await,Err(sqlx::Error::Protocol(message)) if message=="ambiguous finding identity")
-    );
+    assert!(store.record_feedback(&other.pr, &key, &feedback).await?);
     Ok(())
 }

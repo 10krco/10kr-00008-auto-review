@@ -274,19 +274,21 @@ impl FindingStore for DynamoDbFindingStore {
         Ok(total)
     }
     #[inline]
-    async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
-        let Some(pr) = self.locate(key).await? else {
-            return Ok(false);
-        };
+    async fn record_feedback(
+        &self,
+        pr: &FindingPr,
+        key: &FindingKey,
+        feedback: &Feedback,
+    ) -> Result<bool, Error> {
         let sk = format!(
             "{}FEEDBACK#{}#{}#{}",
-            prefix(&pr),
+            prefix(pr),
             key.finding_id,
             feedback.actor_login,
             feedback.verb.as_str()
         );
-        self.edit(&pr, None, |rows| {
-            if posting(rows, &pr, key).is_none() {
+        self.edit(pr, None, |rows| {
+            if posting(rows, pr, key).is_none() {
                 return Ok(false);
             }
             let Item::Replies(replies) = rows
@@ -299,7 +301,7 @@ impl FindingStore for DynamoDbFindingStore {
                 return Ok(false);
             }
             replies.insert(key.review_id, feedback.clone());
-            let entry = posting(rows, &pr, key).ok_or_else(|| invalid(()))?;
+            let entry = posting(rows, pr, key).ok_or_else(|| invalid(()))?;
             let rank = (feedback.actor_is_author, feedback.created_at);
             if entry.winner.is_none_or(|prior| rank >= prior) {
                 entry.winner = Some(rank);
