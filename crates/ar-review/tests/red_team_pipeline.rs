@@ -1529,7 +1529,7 @@ async fn submit_candidates(
         previous_review_sha: None,
         verify_mode: ar_review::VerifyMode::Simple,
         workspace_path: None,
-        min_severity: ReviewSeverity::Note,
+        min_severity: ReviewSeverity::Warning,
         pr_metadata_check: ar_review::config::PrMetadataCheck {
             enabled: false,
             ..Default::default()
@@ -1652,8 +1652,9 @@ async fn review_profiles() {
     for (settings, profile, kept, inline, note, tests) in [
         ("profile: quiet", "quiet", 4, 3, false, false),
         ("profile: thorough", "thorough", 7, 6, true, true),
-        ("profile: unknown", "standard", 6, 5, true, false),
-        ("profile: unknown, max_inline_comments: 1", "standard", 6, 1, true, false),
+        ("profile: standard", "standard", 5, 5, false, false),
+        ("profile: unknown", "standard", 5, 5, false, false),
+        ("profile: unknown, max_inline_comments: 1", "standard", 5, 1, false, false),
         ("profile: quiet, severity_floor: note, max_inline_comments: 2, allow_categories: [tests], suppress_categories: [compatibility]", "quiet", 5, 2, true, true),
     ] {
         let findings = [
@@ -1678,5 +1679,6 @@ async fn review_profiles() {
         let review = posted.first().expect("review");
         assert_eq!(review.comments.len(), inline, "{settings}");
         assert!(review.body.contains(&format!("profile: {profile}")));
+        assert_eq!(review.body.contains("candidate-security-note"), note, "{settings}");
     }
 }
