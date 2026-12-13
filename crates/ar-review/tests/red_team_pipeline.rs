@@ -2338,19 +2338,29 @@ async fn repeated_findings_use_current_severity_even_for_resolved_conversations(
         ("error", ar_forge::ReviewEvent::RequestChanges),
         ("warning", ar_forge::ReviewEvent::Comment),
     ] {
-        let mut prior = with_inline("bot", original.clone(), Some(1));
-        prior.inline.first_mut().expect("inline").resolved = Some(true);
-        let (host, outcome, _, _) = submit_with_history(
-            "",
-            vec![candidate(severity), candidate(severity)],
-            prior,
-            None,
-        )
-        .await;
-        let review = host.posted_reviews.into_inner().expect("review").remove(0);
-        assert_eq!(outcome.deduplicated_count, 1);
-        assert_eq!(review.comments.len(), 0);
-        assert_eq!(review.event, event);
+        let mut singleton = candidate(severity);
+        singleton
+            .as_object_mut()
+            .expect("candidate")
+            .insert("line_end".to_owned(), LINE.into());
+        let mut suggestion = candidate(severity);
+        suggestion
+            .as_object_mut()
+            .expect("candidate")
+            .insert("suggestion".to_owned(), "replacement".into());
+        for candidates in [
+            vec![candidate(severity), suggestion.clone()],
+            vec![suggestion, candidate(severity)],
+            vec![candidate(severity), candidate(severity), singleton],
+        ] {
+            let mut prior = with_inline("bot", original.clone(), Some(1));
+            prior.inline.first_mut().expect("inline").resolved = Some(true);
+            let (host, outcome, _, _) = submit_with_history("", candidates, prior, None).await;
+            let review = host.posted_reviews.into_inner().expect("review").remove(0);
+            assert_eq!(outcome.deduplicated_count, 1);
+            assert_eq!(review.comments.len(), 0);
+            assert_eq!(review.event, event);
+        }
     }
 }
 
@@ -3626,10 +3636,12 @@ async fn repeated_findings_reconcile_outage_after_code_or_title_change() {
 )]
 async fn repeated_findings_reconcile_same_id_outage_reposts() {
     let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
-    for (latest, line) in [
-        ("Original prose", 1),
-        ("Reworded", 1),
-        ("Original prose", 2),
+    for (latest, line, positions) in [
+        ("Original prose", 1, (None, None)),
+        ("Reworded", 1, (None, None)),
+        ("Original prose", 2, (None, None)),
+        ("Original prose", 1, (Some(20), None)),
+        ("Reworded", 1, (None, Some(20))),
     ] {
         let mut host = RecordingHost {
             unavailable_on_head: Some("head"),
@@ -3651,7 +3663,7 @@ async fn repeated_findings_reconcile_same_id_outage_reposts() {
                 .body;
             let mut entry = with_inline("bot", body, None).inline.remove(0);
             entry.id = id;
-            entry.line = None;
+            entry.line = if id == 1 { positions.0 } else { positions.1 };
             result.inline.push(entry);
             host = result;
         }

@@ -162,10 +162,13 @@ impl History {
             findings.retain(fallback);
             return;
         }
-        // Suppress only exact copies here. The mapper can combine
-        // suggestions by prose after we know which ones are still new.
+        // The mapper can combine suggestions by prose after we know
+        // which occurrences are still new.
         for finding in take(findings) {
-            if !findings.contains(&finding) {
+            if !findings
+                .iter()
+                .any(|prior| same_occurrence(prior, &finding))
+            {
                 findings.push(finding);
             }
         }
@@ -546,6 +549,20 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
         .push(report);
 }
 
+/// Evidence and replacement text support a finding without creating
+/// another occurrence. Both singleton range encodings mean one line.
+fn same_occurrence(left: &ReviewFinding, right: &ReviewFinding) -> bool {
+    left.path == right.path
+        && left.side == right.side
+        && left.line_start == right.line_start
+        && left.line_end.unwrap_or(left.line_start) == right.line_end.unwrap_or(right.line_start)
+        && left.severity == right.severity
+        && left.category == right.category
+        && left.title == right.title
+        && left.original_message.as_ref().unwrap_or(&left.message)
+            == right.original_message.as_ref().unwrap_or(&right.message)
+}
+
 /// Find a unique best outage match, even if an edit changed one
 /// fingerprint or made the original marker position stale.
 fn outage_predecessor<'reports, 'body>(
@@ -586,12 +603,19 @@ where
         let different_run = distinct.unwrap_or(reused || !prior.marker.history_unavailable);
         let anchor = prior.marker.anchor == next.marker.anchor;
         let title = prior.marker.text == next.marker.text;
-        let line = prior.report.line == next.report.line;
+        // A moved host position cannot be compared with an original
+        // stamp. For a reused ID we checked both original ranges above.
+        let stamped = reused
+            && prior.has_host_line != next.has_host_line
+            && prior.marker.line.is_some()
+            && next.marker.line.is_some();
+        let line = stamped || prior.report.line == next.report.line;
         if !different_run || !(anchor || title) || (!line && prior.has_host_line) {
             continue;
         }
-        let range =
-            line && prior.report.end.or(prior.report.line) == next.report.end.or(next.report.line);
+        let range = stamped
+            || line
+                && prior.report.end.or(prior.report.line) == next.report.end.or(next.report.line);
         let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
         // A reworded forced review can reuse the original occurrence
         // ID. Prefer exact prose in case the ordinal was reassigned.
