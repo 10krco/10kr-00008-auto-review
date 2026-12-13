@@ -972,26 +972,63 @@ fn review_verdict(
     body
 }
 
+/// Only an exact match for this attempt can confirm an ambiguous write.
+/// Edits must also match the original comment ID.
+async fn pending_summary_id(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+    expected: Option<u64>,
+    pending: &str,
+) -> Option<u64> {
+    args.host
+        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|item| {
+            expected.is_none_or(|id| id == item.id)
+                && owns_summary(item, bot)
+                && item.body == pending
+        })
+        .map(|item| item.id)
+}
+
 /// Reuse the newest owned summary, including after a previous failed edit.
 async fn publish_summary(
     args: &ReviewArgs<'_>,
+    bot: &str,
     prior: Option<u64>,
     body: &str,
-) -> Result<u64, ReviewError> {
+) -> Option<u64> {
     if let Some(id) = prior {
         match args
             .host
             .edit_issue_comment(args.owner, args.repo, id, body)
             .await
         {
-            Ok(()) => return Ok(id),
-            Err(error) => tracing::warn!(%error, id, "summary edit failed, posting a replacement"),
+            Ok(()) => return Some(id),
+            Err(error) => {
+                if pending_summary_id(args, bot, Some(id), body)
+                    .await
+                    .is_some()
+                {
+                    return Some(id);
+                }
+                tracing::warn!(%error, id, "summary edit failed, posting a replacement");
+            }
         }
     }
-    Ok(args
+    match args
         .host
         .post_issue_comment(args.owner, args.repo, args.pr_number, body)
-        .await?)
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!(%error,"checking for an unconfirmed summary post");
+            pending_summary_id(args, bot, None, body).await
+        }
+    }
 }
 
 /// Distinguish concurrent attempts even when they review the same commit.
@@ -1015,16 +1052,9 @@ async fn reconcile_summary(
     pending: &str,
     replacement: &str,
 ) {
-    let comments = args
-        .host
-        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
-        .await;
-    if bot.is_empty()
-        || !comments.is_ok_and(|items| {
-            items.iter().any(|item| {
-                item.id == id && item.body == pending && item.user.login.eq_ignore_ascii_case(bot)
-            })
-        })
+    if pending_summary_id(args, bot, Some(id), pending)
+        .await
+        .is_none()
     {
         tracing::warn!(
             id,
@@ -1053,22 +1083,9 @@ async fn submit_with_summary(
 ) -> Result<CreatedReview, ReviewError> {
     let publication = match target {
         SummaryTarget::Conversation(previous) => {
-            match publish_summary(args, previous.as_ref().map(|old| old.id), pending).await {
-                Ok(id) => Some((id, previous)),
-                Err(error) => {
-                    tracing::warn!(%error, "checking for an unconfirmed summary post");
-                    args.host
-                        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
-                        .await
-                        .ok()
-                        .and_then(|comments| {
-                            comments
-                                .into_iter()
-                                .find(|item| owns_summary(item, bot) && item.body == pending)
-                        })
-                        .map(|item| (item.id, previous))
-                }
-            }
+            publish_summary(args, bot, previous.as_ref().map(|old| old.id), pending)
+                .await
+                .map(|id| (id, previous))
         }
         SummaryTarget::Review => None,
     };

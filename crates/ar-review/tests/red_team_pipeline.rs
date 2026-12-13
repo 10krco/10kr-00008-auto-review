@@ -123,6 +123,7 @@ struct RecordingHost {
     changed_code: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
+    edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     history_failure: Option<&'static str>,
     inline: Vec<ar_forge::InlineReviewComment>,
@@ -232,6 +233,9 @@ impl ar_review::ReviewHost for RecordingHost {
             .lock()
             .map_err(|error| ar_forge::HostError::new(error.to_string()))?
             .push((comment_id, body.to_owned()));
+        if let Some(reason) = self.edit_error {
+            return Err(ar_forge::HostError::new(reason));
+        }
         if self.refuse_edit {
             return Err(ar_forge::HostError::new("refused"));
         }
@@ -2309,13 +2313,19 @@ async fn persistent_summary() {
         serde_json::from_value(serde_json::json!({"id":id,"user":{"login":login},"body":body}))
             .expect("issue comment")
     };
-    for (reuse, refuse_edit) in [(false, false), (true, false), (true, true)] {
+    for (reuse, refuse_edit, edit_error) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some("lost")),
+    ] {
         let mut prior = vec![comment(9, "alice", MARKER), comment(10, "bot", "ordinary")];
         if reuse {
             prior.push(comment(8, "bot", MARKER));
             prior.push(comment(6, "bot", MARKER));
         }
         let fixture = RecordingHost {
+            edit_error,
             prior,
             refuse_edit,
             ..RecordingHost::default()
