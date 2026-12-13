@@ -1,13 +1,18 @@
 //! Semantic scoring for Martian fixtures, independent of location matching.
 
-use crate::{bench::ratio, bench_martian::Issue, cli::BenchArgs};
-use alloc::collections::BTreeSet;
+use crate::{
+    bench::{ratio, Fixture},
+    cli::BenchArgs,
+};
+use alloc::collections::{BTreeMap, BTreeSet};
 use anyhow::{ensure, Context as _, Result};
 use ar_llm::{CompleteRequest, LlmProvider, Message, ModelTier, OpenAiProvider, ResponseFormat};
-use ar_prompts::ReviewFinding;
+use ar_prompts::{ReviewFinding, ReviewSeverity};
+use ar_review::mapping::finding_fingerprints;
 use ar_review::review_core::ReviewUsageEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::{fs, path::Path};
 
 /// Raw counts across PRs, before computing micro averages.
 #[derive(Default)]
@@ -20,24 +25,62 @@ struct Counts {
     winners: BTreeSet<(usize, usize)>,
 }
 
+/// Maintainer verdict for a post outside the golden set.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decision {
+    /// Remains a false positive.
+    Invalid,
+    /// Excluded from the denominator.
+    ValidUnlisted,
+}
+
+/// One post for manual inspection, independent of the current overlay.
+#[derive(Serialize)]
+struct Unmatched {
+    /// Fixture name.
+    fixture: String,
+    /// Code identity.
+    fp_anchor: String,
+    /// Adjudication key.
+    fp_text: String,
+    /// Start line.
+    line: u32,
+    /// Review body.
+    message: String,
+    /// Repository path.
+    path: String,
+    /// Reported severity.
+    severity: ReviewSeverity,
+}
+
 /// Golden categories are nested. Every profile ignores winners outside it.
 #[derive(Default)]
 pub struct Evaluation {
+    /// Unmatched posts excluded by the overlay.
+    adjudicated_valid: usize,
     /// All categories.
     all: Counts,
     /// Strict plus performance, tests and documentation.
     core: Counts,
+    /// Decisions by text fingerprint.
+    decisions: BTreeMap<String, Decision>,
     /// Posted findings including neutral ones.
     findings: usize,
     /// Number of issue-labelled PRs.
     prs: usize,
     /// Defects affecting behavior.
     strict: Counts,
+    /// Keep the messages only on request.
+    unmatched: Option<Vec<Unmatched>>,
 }
 
 /// Micro-averaged profile metrics.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Profile {
+    /// Valid posts outside the golden set.
+    #[serde(default)]
+    adjudicated_valid: usize,
     /// Harmonic mean.
     f1: f64,
     /// Recall weighted four times as strongly as precision.
@@ -50,6 +93,9 @@ pub struct Profile {
     missed: usize,
     /// Addressed proxy.
     precision: f64,
+    /// Precision counting every unmatched post as a false positive.
+    #[serde(default)]
+    precision_without_adjudications: f64,
     /// Fraction of golden issues found.
     recall: f64,
 }
@@ -97,12 +143,15 @@ impl Counts {
         clippy::float_arithmetic,
         reason = "Compute weighted harmonic means of unit rates with a zero guard."
     )]
-    fn profile(self, false_positive: usize) -> Profile {
+    fn profile(self, unmatched: usize, adjudicated_valid: usize) -> Profile {
         let Self {
             matched,
             missed,
             winners,
         } = self;
+        let false_positive = unmatched.saturating_sub(adjudicated_valid);
+        let precision_without_adjudications =
+            ratio(winners.len(), winners.len().saturating_add(unmatched));
         let precision = ratio(winners.len(), winners.len().saturating_add(false_positive));
         let recall = ratio(matched, matched.saturating_add(missed));
         let f_score = |weight: f64, scale: f64| {
@@ -112,6 +161,8 @@ impl Counts {
             scale * precision * recall / (weight * precision + recall)
         };
         Profile {
+            adjudicated_valid,
+            precision_without_adjudications,
             matched,
             missed,
             false_positive,
@@ -128,11 +179,12 @@ impl Evaluation {
     pub async fn add(
         &mut self,
         provider: &dyn LlmProvider,
-        issues: &[Issue],
+        fixture: &Fixture,
+        workspace: Option<&Path>,
         findings: &[ReviewFinding],
         usage: &mut Vec<ReviewUsageEntry>,
     ) -> Result<()> {
-        for issue in issues {
+        for issue in &fixture.expected_issues {
             let mut best = None;
             for (index, finding) in findings.iter().enumerate() {
                 let answer = provider
@@ -174,18 +226,79 @@ impl Evaluation {
             }
             self.all.add(winner);
         }
+        self.collect_unmatched(fixture, workspace, findings);
         self.prs = self.prs.saturating_add(1);
         self.findings = self.findings.saturating_add(findings.len());
         Ok(())
     }
 
+    /// A post may win several issues or win only outside the core profile.
+    fn collect_unmatched(
+        &mut self,
+        fixture: &Fixture,
+        workspace: Option<&Path>,
+        findings: &[ReviewFinding],
+    ) {
+        if self.unmatched.is_none() && self.decisions.is_empty() {
+            return;
+        }
+        for (index, finding) in findings.iter().enumerate() {
+            if self.all.winners.contains(&(self.prs, index)) {
+                continue;
+            }
+            let (fp_anchor, fp_text) = finding_fingerprints(&fixture.diff, workspace, finding);
+            if matches!(self.decisions.get(&fp_text), Some(Decision::ValidUnlisted)) {
+                self.adjudicated_valid = self.adjudicated_valid.saturating_add(1);
+            }
+            if let Some(rows) = self.unmatched.as_mut() {
+                rows.push(Unmatched {
+                    fixture: fixture.name.clone(),
+                    fp_anchor,
+                    fp_text,
+                    line: finding.line_start,
+                    message: finding.message.clone(),
+                    path: finding.path.clone(),
+                    severity: finding.severity,
+                });
+            }
+        }
+    }
+
+    /// Write the complete audit set even when the overlay is active.
+    pub fn dump(&self, destination: Option<&Path>) -> Result<()> {
+        if let (Some(path), Some(rows)) = (destination, self.unmatched.as_ref()) {
+            let file = fs::File::create_new(path)
+                .with_context(|| format!("create unmatched findings {}", path.display()))?;
+            serde_json::to_writer_pretty(file, rows)
+                .with_context(|| format!("write unmatched findings {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Load the overlay before issuing any model requests.
+    pub fn open(args: &BenchArgs) -> Result<Self> {
+        let decisions = if let Some(path) = args.adjudications.as_deref() {
+            let bytes =
+                fs::read(path).with_context(|| format!("read adjudications {}", path.display()))?;
+            serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse adjudications {}", path.display()))?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            decisions,
+            unmatched: args.dump_unmatched.as_ref().map(|_| Vec::new()),
+            ..Self::default()
+        })
+    }
+
     /// Emit one report for the labelled subset.
     pub fn score(self, judge_model: String) -> Score {
-        let false_positive = self.findings.saturating_sub(self.all.winners.len());
+        let unmatched = self.findings.saturating_sub(self.all.winners.len());
         Score {
-            all: self.all.profile(false_positive),
-            core: self.core.profile(false_positive),
-            strict: self.strict.profile(false_positive),
+            all: self.all.profile(unmatched, self.adjudicated_valid),
+            core: self.core.profile(unmatched, self.adjudicated_valid),
+            strict: self.strict.profile(unmatched, self.adjudicated_valid),
             findings_per_pr: ratio(self.findings, self.prs),
             judge_model,
         }
@@ -306,7 +419,7 @@ mod tests {
         let strong = r#"{"reasoning":"same issue","match":true,"confidence":0.9}"#;
         let different = r#"{"reasoning":"other","match":false,"confidence":1.0}"#;
         let provider = ScriptedProvider::new(vec![weak, strong, different, strong]);
-        let issues: Vec<Issue> = serde_json::from_value(json!([
+        let issues = serde_json::from_value(json!([
             {"category":"data","severity":"high","comment":"lost update"},
             {"category":"style","severity":"low","comment":"name"}
         ]))?;
@@ -315,10 +428,14 @@ mod tests {
             {"path":"x","line_start":first,"severity":"warning","message":"first"},
             {"path":"x","line_start":second,"severity":"warning","message":"second"}
         ]))?;
+        let fixture = Fixture {
+            expected_issues: issues,
+            ..Fixture::default()
+        };
         let mut evaluation = Evaluation::default();
         let mut usage = Vec::new();
         evaluation
-            .add(&provider, &issues, &findings, &mut usage)
+            .add(&provider, &fixture, None, &findings, &mut usage)
             .await?;
         let score = evaluation.score("test".into());
         assert_eq!(score.strict.matched, 1);
@@ -342,7 +459,7 @@ mod tests {
         ] {
             let judge = ScriptedProvider::new(vec![invalid]);
             assert!(Evaluation::default()
-                .add(&judge, &issues, &findings, &mut usage)
+                .add(&judge, &fixture, None, &findings, &mut usage)
                 .await
                 .is_err());
             assert_eq!(judge.call_count(), 1);

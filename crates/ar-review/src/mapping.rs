@@ -160,6 +160,25 @@ impl PublishedFindings {
     }
 }
 
+/// Compute the stable code and description fingerprints used for posting and benchmarking.
+#[inline]
+#[must_use = "fingerprints identify the finding across revisions"]
+pub fn finding_fingerprints(
+    diff: &str,
+    workspace: Option<&Path>,
+    finding: &ReviewFinding,
+) -> (String, String) {
+    let code = anchor_text(diff, workspace, finding);
+    let anchor = fp_anchor(&finding.path, finding.category.as_str(), &code);
+    let description = if finding.title.trim().is_empty() {
+        &finding.message
+    } else {
+        &finding.title
+    };
+    let text = fp_text(&finding.path, description);
+    (anchor, text)
+}
+
 /// Append trusted metadata only after capping and escaping model output.
 fn stamp(
     comment: &mut ReviewComment,
@@ -170,14 +189,7 @@ fn stamp(
     if let Some(base) = posting.comparison {
         stamp_comparison(comment, base);
     }
-    let code = anchor_text(posting.diff, posting.workspace, finding);
-    let anchor = fp_anchor(&finding.path, finding.category.as_str(), &code);
-    let description = if finding.title.trim().is_empty() {
-        &finding.message
-    } else {
-        &finding.title
-    };
-    let text = fp_text(&finding.path, description);
+    let (anchor, text) = finding_fingerprints(posting.diff, posting.workspace, finding);
     let canonical = finding_id(
         posting.provider,
         posting.owner_repo,

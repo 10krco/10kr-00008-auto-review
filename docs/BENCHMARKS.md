@@ -114,6 +114,38 @@ to fail on a Core F1 drop of **more than five percentage points**. The gate
 requires semantic scores on both sides. Older baselines remain usable with
 `--fail-on-regression`, which still uses the local metrics below.
 
+### Adjudicate findings missing from the golden set
+
+Add `--dump-unmatched unmatched.json` to a Martian run to create a new JSON
+file outside the fixture directory. The array contains every post that won
+no golden issue, including previously adjudicated posts. Each entry includes
+`fixture`, `path`, `line`, `severity`, `message`, `fp_anchor` (code and category)
+and `fp_text` (description). Treat the dump as private review content.
+
+Inspect each post and record decisions in
+[`bench/martian-adjudications.json`](../bench/martian-adjudications.json),
+which starts as `{}`. The schema maps each `fp_text` string to one of two verdicts.
+
+```json
+{
+  "17a03bcd4529": "valid_unlisted",
+  "81b08211d7fc": "invalid"
+}
+```
+
+Run again with `--adjudications bench/martian-adjudications.json`. Each
+decision covers all unmatched posts with the same path and normalized title
+(or message if untitled), even across fixtures. Line drift preserves the key.
+Rewording the fingerprinted text requires re-adjudication. Case, punctuation
+and whitespace are normalized.
+
+Each `issue_score` profile reports `precision_without_adjudications` alongside
+`precision`. A `valid_unlisted` post increments `adjudicated_valid` and drops
+out of `false_positive` and the precision denominator. An `invalid` or unknown
+post still counts as a false positive. Golden matches, recall, volume and
+location scores stay unchanged. F1 and F2 use adjusted precision, so use
+the same overlay for both sides of a gate comparison.
+
 ## Baseline comparison
 
 ```sh

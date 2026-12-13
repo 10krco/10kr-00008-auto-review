@@ -931,6 +931,14 @@ pub enum BenchVerifier {
     reason = "Independent command-line switches."
 )]
 pub struct BenchArgs {
+    /// Read Martian adjudications keyed by the text fingerprint.
+    #[arg(long, value_name = "FILE")]
+    pub adjudications: Option<PathBuf>,
+
+    /// Write all unmatched Martian findings as a JSON array.
+    #[arg(long, value_name = "FILE")]
+    pub dump_unmatched: Option<PathBuf>,
+
     /// One or more fixture file paths or directories. Each fixture is
     /// a JSON file with the shape documented in `docs/BENCHMARKS.md`.
     /// When a directory is given, JSON files outside snapshots are loaded.

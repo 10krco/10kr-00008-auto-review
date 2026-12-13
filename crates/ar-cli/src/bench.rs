@@ -403,7 +403,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     } else {
         None
     };
-    let mut evaluation = judge::Evaluation::default();
+    let mut evaluation = judge::Evaluation::open(&args)?;
     let llm = build_router(&args)?;
     let verifier_enabled = llm.provider(ModelTier::Cheap).is_ok();
 
@@ -424,6 +424,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     }
 
     findings.finish(&results)?;
+    evaluation.dump(args.dump_unmatched.as_deref())?;
     let mut aggregate = aggregate(&results);
     aggregate.issue_score =
         judge.map(|provider| evaluation.score(provider.completion_model_name()));
@@ -821,7 +822,7 @@ async fn run_one(
     )
     .await;
     let mut result = FixtureResult {
-        name: fixture.name,
+        name: fixture.name.clone(),
         latency_ms: started.elapsed().as_millis(),
         verify_mode_used: requested.map(|_| match mode {
             VerifyMode::Agentic => BenchVerifier::Agentic,
@@ -829,13 +830,12 @@ async fn run_one(
         }),
         ..FixtureResult::default()
     };
+    let semantic = judge.filter(|_| !fixture.expected_issues.is_empty());
     match review {
         Err(err) => {
-            if let Some((provider, evaluation)) =
-                judge.filter(|_| !fixture.expected_issues.is_empty())
-            {
+            if let Some((provider, evaluation)) = semantic {
                 evaluation
-                    .add(provider, &fixture.expected_issues, &[], &mut Vec::new())
+                    .add(provider, &fixture, None, &[], &mut Vec::new())
                     .await?;
             }
             result.error = Some(format!("review LLM call failed: {err}"));
@@ -844,13 +844,12 @@ async fn run_one(
             if matches!(findings, Findings::Replay(_)) && !draft.verification_complete {
                 anyhow::bail!("incomplete verifier verdicts for {}", result.name);
             }
-            if let Some((provider, evaluation)) =
-                judge.filter(|_| !fixture.expected_issues.is_empty())
-            {
+            if let Some((provider, evaluation)) = semantic {
                 evaluation
                     .add(
                         provider,
-                        &fixture.expected_issues,
+                        &fixture,
+                        workspace.as_deref(),
                         &draft.output.findings,
                         &mut draft.usage,
                     )
@@ -1811,6 +1810,8 @@ mod tests {
         // Leak the tempdir so the file outlives the test scope.
         let _kept_dir = dir.keep();
         BenchArgs {
+            adjudications: None,
+            dump_unmatched: None,
             fixtures: vec![fixture_path],
             llm_base_url: llm_base_url.into(),
             llm_api_key: None,
