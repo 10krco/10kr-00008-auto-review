@@ -1291,7 +1291,7 @@ fn judge_evidence_is_opt_in() -> Result<(), Box<dyn Error>> {
 fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
     use ar_review::config::parse_repo_config_strict;
     parse_repo_config_strict(
-        "review: {allow_categories: [tests], suppress_categories: [ci_coverage]}",
+        "review: {max_inline_comments: 0, allow_categories: [tests], suppress_categories: [ci_coverage]}",
     )?;
     for invalid in [
         "suppress_categories: [security]",
@@ -1300,6 +1300,9 @@ fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
         "allow_categories: [unknown]",
         "allow_category: [tests]",
         "allow_categories: tests",
+        "max_inline_comments: -1",
+        "max_inline_comments: 1.5",
+        "max_inline_comments: null",
     ] {
         if parse_repo_config_strict(&format!("review: {{{invalid}}}")).is_ok() {
             return Err(format!("accepted invalid review policy {invalid}").into());
@@ -1318,16 +1321,27 @@ fn category_policy_strict_validation() -> Result<(), Box<dyn Error>> {
 async fn t3_category_policy_preserves_protected_findings() {
     const LINE: u32 = 1;
     let configured = "review: {allow_categories: [tests], suppress_categories: [security, correctness, performance, tests]}";
-    for (yaml, hidden) in [
-        ("", "tests, documentation, refactor, naming, style"),
+    for (yaml, hidden, inline) in [
+        ("", "tests, documentation, refactor, naming, style", 3),
+        (
+            "review: {max_inline_comments: 1}",
+            "tests, documentation, refactor, naming, style",
+            1,
+        ),
+        (
+            "review: {max_inline_comments: 0}",
+            "tests, documentation, refactor, naming, style",
+            0,
+        ),
         (
             configured,
             "performance, documentation, refactor, naming, style",
+            3,
         ),
     ] {
         let config = ar_review::parse_repo_config(yaml).expect("runtime config");
         let findings: Vec<_> = CANDIDATES.iter().map(|category| serde_json::json!({
-            "category": category, "message": format!("candidate-{category}"), "path": "src/lib.rs",
+            "category": category, "title": format!("check|{category}"), "message": format!("candidate-{category}"), "path": "src/lib.rs",
             "line_start": LINE, "severity":"error"
         })).collect();
         let response = serde_json::json!({"summary":"Review","findings": findings}).to_string();
@@ -1390,20 +1404,7 @@ async fn t3_category_policy_preserves_protected_findings() {
             .content;
         let posted = host.posted_reviews.lock().expect("review log");
         let review = posted.first().expect("posted review");
-        for category in CANDIDATES {
-            let marker = format!("candidate-{category}");
-            let kept = !hidden.contains(category);
-            assert_eq!(candidates.contains(&marker), kept, "{category}");
-            assert_eq!(
-                review
-                    .comments
-                    .iter()
-                    .any(|comment| comment.body.contains(&marker)),
-                kept,
-                "{category}"
-            );
-        }
-        assert!(review.body.contains("5 findings suppressed by category"));
+        assert_category_delivery(review, candidates, hidden, inline);
         assert!(model
             .requests()
             .first()
@@ -1414,6 +1415,62 @@ async fn t3_category_policy_preserves_protected_findings() {
             .content
             .contains(hidden));
     }
+}
+
+/// Check the verifier and the posted review against the same surviving findings.
+fn assert_category_delivery(
+    review: &ar_forge::CreateReviewRequest,
+    candidates: &str,
+    hidden: &str,
+    inline: usize,
+) {
+    const SURVIVORS: usize = 3;
+    assert_eq!(review.comments.len(), inline, "wrong inline count");
+    assert_eq!(
+        review.event,
+        ar_forge::ReviewEvent::RequestChanges,
+        "overflow must block"
+    );
+    assert!(
+        review
+            .body
+            .contains("Merge recommendation: Changes requested"),
+        "recommendation ignored blockers"
+    );
+    if inline < 3 {
+        assert!(
+            review.body.contains(&format!(
+                "<details><summary>{} more findings not posted inline</summary>",
+                SURVIVORS.saturating_sub(inline)
+            )),
+            "missing overflow heading"
+        );
+    }
+    for category in CANDIDATES {
+        let marker = format!("candidate-{category}");
+        let kept = !hidden.contains(category);
+        assert_eq!(candidates.contains(&marker), kept, "{category}");
+        let overflow = kept && (inline == 0 || (inline == 1 && category != "security"));
+        assert_eq!(
+            review
+                .body
+                .contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
+            overflow,
+            "{category}"
+        );
+        assert_eq!(
+            review
+                .comments
+                .iter()
+                .any(|comment| comment.body.contains(&marker)),
+            kept && (inline == 3 || (inline == 1 && category == "security")),
+            "{category}"
+        );
+    }
+    assert!(
+        review.body.contains("5 findings suppressed by category"),
+        "wrong suppression count"
+    );
 }
 
 /// Base branch shared by review fixtures.

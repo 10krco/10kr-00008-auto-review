@@ -28,6 +28,8 @@ enabled: true
 # Add categories to suppress_categories or restore them with allow_categories.
 # Allow wins on overlap. Security and correctness cannot be suppressed.
 review:
+  # New inline comments per review. Use 0 to list every finding in the body.
+  max_inline_comments: 6
   suppress_categories: [] # e.g. [performance]
   allow_categories: []    # e.g. [tests]
 

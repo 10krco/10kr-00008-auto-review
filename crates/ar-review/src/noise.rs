@@ -2,7 +2,7 @@
 
 use crate::config::ReviewSettings;
 use alloc::collections::BTreeMap;
-use ar_prompts::{FindingCategory, ReviewOutput};
+use ar_prompts::{FindingCategory, ReviewFinding, ReviewOutput, ReviewSeverity};
 
 /// Counts of candidates actually removed, independent of severity and verification.
 #[derive(Debug, Clone, Default)]
@@ -79,9 +79,66 @@ pub(crate) fn append_instructions(prompt: &mut String, settings: &ReviewSettings
     }
 }
 
+/// Stable sorting preserves model order within each severity and category.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) fn rank_and_cap(
+    mut findings: Vec<&ReviewFinding>,
+    cap: usize,
+) -> (Vec<&ReviewFinding>, Vec<&ReviewFinding>) {
+    findings.sort_by_key(|finding| {
+        let severity: u8 = match finding.severity {
+            ReviewSeverity::Error => 0,
+            ReviewSeverity::Warning => 1,
+            ReviewSeverity::Note => 2,
+        };
+        let category: u8 = match finding.category {
+            FindingCategory::Security => 0,
+            FindingCategory::Correctness => 1,
+            FindingCategory::Reliability => 2,
+            FindingCategory::Compatibility => 3,
+            FindingCategory::Performance => 4,
+            FindingCategory::CiCoverage => 5,
+            FindingCategory::Tests => 6,
+            FindingCategory::Documentation => 7,
+            FindingCategory::Refactor => 8,
+            FindingCategory::Naming => 9,
+            FindingCategory::Style => 10,
+        };
+        (severity, category)
+    });
+    let overflow = findings.split_off(cap.min(findings.len()));
+    (findings, overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_is_stable_and_severity_takes_priority() {
+        use ar_prompts::FindingSide;
+        let candidate = |line_start, severity, category| ReviewFinding {
+            path: "src/lib.rs".into(),
+            line_start,
+            line_end: None,
+            side: FindingSide::New,
+            message: "problem".into(),
+            severity,
+            category,
+            title: String::new(),
+        };
+        let note = candidate(1, ReviewSeverity::Note, FindingCategory::Security);
+        let warning = candidate(2, ReviewSeverity::Warning, FindingCategory::Style);
+        let first = candidate(3, ReviewSeverity::Error, FindingCategory::Performance);
+        let second = candidate(4, ReviewSeverity::Error, FindingCategory::Performance);
+        let higher = candidate(5, ReviewSeverity::Error, FindingCategory::Compatibility);
+        let (posted, overflow) = rank_and_cap(vec![&note, &first, &second, &warning, &higher], 2);
+        assert_eq!(posted, [&higher, &first]);
+        assert_eq!(overflow, [&second, &warning, &note]);
+    }
 
     #[test]
     fn summary_reports_only_nonzero_counts() {
