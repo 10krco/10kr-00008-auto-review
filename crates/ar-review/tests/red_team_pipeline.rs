@@ -2115,6 +2115,10 @@ async fn repeated_findings_skip_only_bot_markers_before_the_cap() {
             bot
         );
         assert_eq!(prompt.contains("Original"), bot);
+        assert_eq!(
+            prompt.contains("Reassess previously reported findings against the current diff"),
+            bot
+        );
     }
 }
 
@@ -2235,5 +2239,38 @@ fn with_inline(author: &str, body: String, review_id: Option<u64>) -> RecordingH
             side: None,
         }],
         ..RecordingHost::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun a resolved conversation through public submission"
+)]
+async fn repeated_findings_use_current_severity_even_for_resolved_conversations() {
+    const LINE: u32 = 1;
+    let candidate = |severity: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":severity,"category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("error")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for (severity, event) in [
+        ("error", ar_forge::ReviewEvent::RequestChanges),
+        ("warning", ar_forge::ReviewEvent::Comment),
+    ] {
+        let mut prior = with_inline("bot", original.clone(), Some(1));
+        prior.inline.first_mut().expect("inline").resolved = Some(true);
+        let (host, outcome, _, _) =
+            submit_with_history("", vec![candidate(severity)], prior, None).await;
+        let review = host.posted_reviews.into_inner().expect("review").remove(0);
+        assert_eq!(outcome.deduplicated_count, 1);
+        assert_eq!(review.comments.len(), 0);
+        assert_eq!(review.event, event);
     }
 }

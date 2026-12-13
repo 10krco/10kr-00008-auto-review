@@ -1214,7 +1214,7 @@ pub async fn review_pull_request_with_history(
 
     Ok(review_outcome(
         review_id,
-        labels.deduplicated,
+        labels.deduplicated.len(),
         findings,
         draft.suppressed.total(),
         draft.truncated_count,

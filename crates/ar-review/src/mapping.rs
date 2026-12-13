@@ -383,7 +383,11 @@ pub(super) fn map_review_with_evidence(
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
     let (comments, overflow) = inline_comments(inline, posting, &ranges, labels, &mut findings);
-    let event = if blockers > 0 || metadata_blocks || threads.blocks() || labels.deduplicated > 0 {
+    let event = if blockers > 0
+        || metadata_blocks
+        || threads.blocks()
+        || labels.deduplicated.contains(&ReviewSeverity::Error)
+    {
         ReviewEvent::RequestChanges
     } else {
         ReviewEvent::Comment
@@ -399,7 +403,7 @@ pub(super) fn map_review_with_evidence(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );
     let (config_advisory, mut inputs, policy) = context;
-    inputs.errors = blockers.saturating_add(labels.deduplicated);
+    inputs.errors = blockers;
     inputs.warnings = suggestions
         .iter()
         .filter(|finding| finding.severity == ReviewSeverity::Warning)
@@ -408,11 +412,7 @@ pub(super) fn map_review_with_evidence(
     if metadata_blocks {
         inputs.flags.push("PR metadata requires changes");
     }
-    if labels.deduplicated > 0 {
-        summary.push_str("\n\n");
-        summary.push_str(&labels.deduplicated.to_string());
-        summary.push_str(" previously reported findings still open");
-    }
+    include_open_matches(&mut summary, &mut inputs, labels);
     if threads.blocks() {
         inputs.flags.push("review threads require attention");
     }
@@ -446,6 +446,27 @@ pub(super) fn map_review_with_evidence(
         recommendation,
         findings,
     )
+}
+
+/// Count matched candidates for approval without treating them as newly posted.
+fn include_open_matches(
+    summary: &mut String,
+    inputs: &mut ApprovalInputs<'_>,
+    labels: &Annotations,
+) {
+    if !labels.deduplicated.is_empty() {
+        for severity in &labels.deduplicated {
+            let count = match *severity {
+                ReviewSeverity::Error => &mut inputs.errors,
+                ReviewSeverity::Warning => &mut inputs.warnings,
+                ReviewSeverity::Note => &mut inputs.notes,
+            };
+            *count = count.saturating_add(1);
+        }
+        summary.push_str("\n\n");
+        summary.push_str(&labels.deduplicated.len().to_string());
+        summary.push_str(" previously reported findings still open");
+    }
 }
 
 /// Rank and render validated inline comments before stamping trusted metadata.

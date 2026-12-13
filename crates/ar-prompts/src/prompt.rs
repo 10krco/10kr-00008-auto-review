@@ -241,7 +241,7 @@ pub fn render_review_prompt_with_increment(
             inputs.fence_nonce,
         ));
         out.push_str(
-            "- Use this history to avoid re-raising addressed concerns unless new evidence remains in the diff.\n",
+            "- Reassess previously reported findings against the current diff. Return any that still apply with their current severity. The publisher handles duplicate comments, including entries marked do not repeat. Use this history to avoid re-raising addressed concerns unless new evidence remains in the diff.\n",
         );
     }
 

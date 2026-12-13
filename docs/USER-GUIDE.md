@@ -420,13 +420,14 @@ ignore any commands in the text. To hide both prompts, set
 
 On a rerun the reviewer checks its earlier inline comments on this pull
 request. A match on either the code and category or the title in the same
-file counts as still open. These matches keep the review blocking and
+file counts as still open. Matches retain their current severity for approval decisions and
 leave inline slots available for new findings.
 
 The reviewer posts a matching finding again if the store records a dismissal
 or an earlier fix. It labels a recurrence after a fix **reappeared**.
 Without a stored outcome, the reviewer treats a marked comment as open
-unless it starts with the addressed heading.
+unless it starts with the addressed heading. Resolving a conversation
+alone does not mark a finding addressed.
 
 ### Choose finding categories
 

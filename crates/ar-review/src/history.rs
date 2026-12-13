@@ -4,7 +4,7 @@ use crate::mapping::{finding_fingerprints, parse_marker};
 use crate::pipeline::ReviewArgs;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
-use ar_prompts::ReviewFinding;
+use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
@@ -44,7 +44,7 @@ pub(super) struct History {
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct Annotations {
     /// Candidates already reported and still open.
-    pub deduplicated: usize,
+    pub deduplicated: Vec<ReviewSeverity>,
     /// Candidates matching addressed findings.
     pub reappeared: Vec<ReviewFinding>,
     /// Candidates the verifier could not confirm.
@@ -74,7 +74,7 @@ impl History {
         }
         let (anchor, text) = finding_fingerprints(diff, args.workspace_path, finding);
         if self.open.matches(&anchor, &text) {
-            labels.deduplicated = labels.deduplicated.saturating_add(1);
+            labels.deduplicated.push(finding.severity);
             Some(false)
         } else if self.addressed.matches(&anchor, &text) {
             labels.reappeared.push(finding.clone());
@@ -143,6 +143,8 @@ pub(super) async fn load(
                 None => None,
             })
             .map(String::as_str);
+        // A host resolution closes the conversation, not the finding.
+        // Without a stored outcome only an addressed edit retires a marker.
         let index = match outcome {
             Some("addressed") => &mut history.addressed,
             Some("dismissed_incorrect" | "dismissed_wont_fix") => &mut history.dismissed,
