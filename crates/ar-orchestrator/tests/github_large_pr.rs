@@ -119,6 +119,12 @@ async fn mount_github(server: &MockServer, too_large_body: &str) {
         .mount(server)
         .await;
     Mock::given(method("POST"))
+        .and(path("/repos/o/r/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 887})))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
         .and(path(format!("/repos/o/r/statuses/{HEAD_SHA}")))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
         .mount(server)
@@ -194,7 +200,13 @@ fn assert_reviewed(requests: &[Request]) {
         })
         .expect("a review was posted");
     let review_body = String::from_utf8_lossy(&review.body);
-    assert!(review_body.contains("WIDGET-FINDING"), "{review_body}");
+    assert!(review_body.contains("#issuecomment-887"), "{review_body}");
+    assert!(
+        requests.iter().any(|request| request.method == Method::POST
+            && request.url.path() == "/repos/o/r/issues/7/comments"
+            && String::from_utf8_lossy(&request.body).contains("WIDGET-FINDING")),
+        "summary should include WIDGET-FINDING"
+    );
 
     let last_status = requests
         .iter()

@@ -10,8 +10,7 @@ use crate::error::ReviewError;
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
-    finding_to_comment, map_review_with_evidence, render_body, PostedFinding, Posting,
-    PublishedFindings,
+    finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
 };
 use crate::noise::effective_policy;
 use crate::outstanding::{latest_bot_review, try_dismiss, DismissFailure};
@@ -20,6 +19,7 @@ use crate::override_marker::{
 };
 use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs};
 use crate::scope::PrScope;
+use crate::summary::{self, bounded_review, SUMMARY_MARKER};
 use crate::threads::{reconcile, ThreadStatus};
 use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
@@ -677,8 +677,20 @@ async fn load_prior_pr_discussion(
     repo: &str,
     pr_number: u64,
     reviews: &[PullReviewSummary],
+    bot: &str,
+    summary_id: &mut Option<u64>,
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
+    comments.retain(|comment| {
+        if !bot.is_empty()
+            && comment.user.login.eq_ignore_ascii_case(bot)
+            && comment.body.starts_with(SUMMARY_MARKER)
+        {
+            *summary_id = (*summary_id).max(Some(comment.id));
+            return false;
+        }
+        true
+    });
     for review in reviews {
         if review.comments_count == Some(0) {
             continue;
@@ -826,7 +838,7 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
-async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>) {
+async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>, Option<u64>) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -843,12 +855,15 @@ async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u
             (reviews, false)
         }
     };
+    let mut summary_id = None;
     let comments = match load_prior_pr_discussion(
         args.host,
         args.owner,
         args.repo,
         args.pr_number,
         &reviews,
+        bot,
+        &mut summary_id,
     )
     .await
     {
@@ -862,19 +877,54 @@ async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u
         .filter(|_| complete)
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
         .map(|review| review.id);
-    (render_prior_pr_discussion(&comments), prior)
+    (render_prior_pr_discussion(&comments), prior, summary_id)
 }
 
-/// Append the cost footer to `body` unless `AR_REVIEW_COST_FOOTER`
-/// disables it; the estimated total is returned either way.
-fn append_cost_footer_if_enabled(body: &mut String, usage: &UsageLog) -> f64 {
-    let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
-    let mut suppressed_footer = String::new();
-    if should_emit_cost_footer() {
-        append_llm_usage_cost_footer(body, &usage_entries)
-    } else {
-        append_llm_usage_cost_footer(&mut suppressed_footer, &usage_entries)
+/// Keep the decision and pre-merge failures on each immutable review.
+fn linked_verdict(verdict: &str, id: u64, blocker: Option<&PrMetadataValidation>) -> String {
+    let escaped = verdict.replace("<!--", r"<\!--");
+    let mut body = format!("{escaped}\n\n[Review summary](#issuecomment-{id})");
+    if let Some(validation) = blocker {
+        append_pre_merge_checks(&mut body, validation);
     }
+    bounded_review(&mut body);
+    body
+}
+
+/// Reuse the newest owned summary, including after a previous failed edit.
+async fn publish_summary(
+    args: &ReviewArgs<'_>,
+    prior: Option<u64>,
+    body: &str,
+) -> Result<u64, ReviewError> {
+    if let Some(id) = prior {
+        match args
+            .host
+            .edit_issue_comment(args.owner, args.repo, id, body)
+            .await
+        {
+            Ok(()) => return Ok(id),
+            Err(error) => tracing::warn!(%error, id, "summary edit failed, posting a replacement"),
+        }
+    }
+    Ok(args
+        .host
+        .post_issue_comment(args.owner, args.repo, args.pr_number, body)
+        .await?)
+}
+
+/// Build the cost footer unless `AR_REVIEW_COST_FOOTER`
+/// disables it; the estimated total is returned either way.
+fn cost_footer(usage: &UsageLog) -> (String, f64) {
+    let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
+    let mut footer = String::new();
+    let total = append_llm_usage_cost_footer(&mut footer, &usage_entries);
+    if !footer.is_empty() && should_emit_cost_footer() {
+        footer.insert_str(0, "\n\n");
+    } else {
+        footer.clear();
+    }
+    (footer, total)
 }
 
 /// End-to-end review activity for one PR.
@@ -1105,7 +1155,7 @@ pub async fn review_pull_request_with_workspace(
     let repo_full = format!("{}/{}", args.owner, args.repo);
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = args.host.bot_login().await.unwrap_or_default();
-    let (prior_discussion, prior) = prior_discussion(&args, &bot_login).await;
+    let (prior_discussion, prior, summary_id) = prior_discussion(&args, &bot_login).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
         ReviewCoreArgs {
@@ -1167,15 +1217,13 @@ pub async fn review_pull_request_with_workspace(
         &mut req,
     )
     .await;
-    req.body.push_str("\n\nReview profile: ");
-    req.body.push_str(noise.profile);
-    draft.suppressed.append_summary(&mut req.body);
-    let (body, mut findings) = render_body(&output, &req.body, mapped);
-    req.body = body;
-    let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
-    if let Some(validation) = metadata_blocker {
-        append_pre_merge_checks(&mut req.body, &validation);
-    }
+    let (footer, estimated_total_cost_usd) = cost_footer(&usage);
+    let profile = noise.profile;
+    let suppressed = &draft.suppressed;
+    let (body, mut findings) =
+        summary::render(&output, &req.body, profile, suppressed, mapped, &footer);
+    let id = publish_summary(&args, summary_id, &body).await?;
+    req.body = linked_verdict(&req.body, id, metadata_blocker.as_ref());
 
     let created = args
         .host
@@ -1292,8 +1340,8 @@ mod tests {
     use std::env;
     use std::sync::Mutex;
     use tokio::sync::Mutex as AsyncMutex;
-    use wiremock::matchers::{body_partial_json, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{body_partial_json, method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     /// Serializes tests that read or write `AR_REVIEW_COST_FOOTER`; the
     /// process environment is shared across parallel test threads.
@@ -1440,6 +1488,7 @@ mod tests {
     struct FakeReviewHost {
         capped: bool,
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        summary: Mutex<String>,
         threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
     }
 
@@ -1570,6 +1619,20 @@ mod tests {
             Ok(())
         }
 
+        async fn post_issue_comment(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            body: &str,
+        ) -> Result<u64, ar_forge::HostError> {
+            self.summary
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push_str(body);
+            Ok(777)
+        }
+
         async fn resolve_owned_review_thread(
             &self,
             _owner: &str,
@@ -1664,6 +1727,25 @@ mod tests {
         fn provider_base_url(&self) -> String {
             self.base_url.clone()
         }
+    }
+
+    /// Ignore the separate issue comment POST.
+    fn is_review_post(request: &Request) -> bool {
+        request.method.as_str() == "POST" && request.url.path().ends_with("/reviews")
+    }
+
+    /// Accept the persistent summary before the review submission.
+    async fn review_server() -> MockServer {
+        let server = MockServer::start().await;
+        let summary_id: u64 = 777;
+        Mock::given(method("POST"))
+            .and(path_regex("/issues/[0-9]+/comments$"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": summary_id})),
+            )
+            .mount(&server)
+            .await;
+        server
     }
 
     /// Establish an empty, authoritative bot thread inventory on Forgejo.
@@ -2061,15 +2143,15 @@ mod tests {
         let review = posted.first().expect("one review posted");
         assert_eq!(review.event, ReviewEvent::Comment);
         assert!(review.body.starts_with("**Comment**"));
+        let summary = host.summary.into_inner().expect("summary");
         assert!(
-            review.body.len() <= 32 * 1024,
+            summary.len() <= 32 * 1024,
             "review body exceeded 32 KiB: {} bytes",
-            review.body.len()
+            summary.len()
         );
-        assert!(review.body.contains("[review body truncated]"));
-        assert!(review.body.contains("profile: standard"));
-        let (before_walkthrough, _) = review
-            .body
+        assert!(summary.contains("[review body truncated]"));
+        assert!(summary.contains("profile: standard"));
+        let (before_walkthrough, _) = summary
             .split_once("## Walkthrough")
             .expect("posted walkthrough");
         assert!(
@@ -2319,7 +2401,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn severity_floor_warning_drops_note_findings_before_posting() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2412,7 +2494,7 @@ mod tests {
         // The reasoning model emits 3 findings (Note + Warning +
         // Error). The cheap-tier verifier should ONLY see the 2
         // above the Warning floor — that's the cost-saving claim.
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2525,7 +2607,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn severity_floor_error_drops_everything_below_error() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(
@@ -2610,7 +2692,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn source_only_diff_with_no_findings_omits_pre_merge_checks_without_request_changes() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -2678,7 +2760,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -2712,7 +2794,7 @@ mod tests {
     )]
     async fn full_source_only_git_diff_with_no_findings_omits_pre_merge_checks_without_request_changes(
     ) {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -2788,7 +2870,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -2825,7 +2907,7 @@ mod tests {
         reason = "the test sets up a full review scenario inline so its fixture, the call and the assertions read top to bottom"
     )]
     async fn low_quality_pr_metadata_failure_posts_pre_merge_checks_request_changes() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2908,7 +2990,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -2954,7 +3036,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn over_72_character_pr_metadata_title_requests_changes_even_when_cheap_model_passes() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -3031,7 +3113,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3073,7 +3155,7 @@ mod tests {
     )]
     async fn clearly_acceptable_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks()
     {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3156,7 +3238,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3190,7 +3272,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn imperative_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3273,7 +3355,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3308,7 +3390,7 @@ mod tests {
     )]
     async fn scoped_pr_metadata_with_summary_and_verification_does_not_request_changes_when_cheap_model_over_blocks(
     ) {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3391,7 +3473,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3426,7 +3508,7 @@ mod tests {
     )]
     async fn unscoped_conventional_pr_metadata_with_summary_and_verification_does_not_request_changes_when_cheap_model_over_blocks(
     ) {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3509,7 +3591,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3543,7 +3625,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn release_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3626,7 +3708,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3664,7 +3746,7 @@ mod tests {
         // (`chore(release): vX.Y.Z`) whose body simply mirrors the title must
         // not be driven to REQUEST_CHANGES by a Cheap-tier metadata false
         // negative. The deterministic release-title recognizer exempts it.
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 8).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/8.diff"))
@@ -3748,7 +3830,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3782,7 +3864,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn generated_release_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -3865,7 +3947,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -3902,7 +3984,7 @@ mod tests {
         // A PR previously force-approved (marked) now passes cleanly: the
         // pipeline must strip the override marker from the title/body via PATCH
         // so the marker no longer rides into the merge commit.
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 11).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/11.diff"))
@@ -4023,7 +4105,7 @@ mod tests {
         reason = "short bindings are read by this test's assertions; renaming them would edit those assertions"
     )]
     async fn non_blocking_comment_without_a_marker_does_not_patch_the_pr() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 12).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/12.diff"))
@@ -4284,7 +4366,7 @@ mod tests {
         reason = "the test discards this result on purpose: it checks side effects recorded by the fakes, or does best-effort cleanup"
     )]
     async fn pr_metadata_prompt_includes_additional_rules_as_configured_data() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/9.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4391,7 +4473,7 @@ mod tests {
         reason = "keep HTTP fixture setup and review assertions in one test"
     )]
     async fn disabled_pr_metadata_check_skips_cheap_metadata_gate() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -4480,7 +4562,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -4513,7 +4595,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn disabled_body_required_check_allows_empty_body_metadata() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -4600,7 +4682,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -4633,7 +4715,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn disabled_body_required_check_preserves_mixed_metadata_failures() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4720,7 +4802,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -4757,7 +4839,7 @@ mod tests {
         reason = "the test sets up a full review scenario inline so its fixture, the call and the assertions read top to bottom"
     )]
     async fn custom_pre_merge_checks_are_not_evaluated_or_emitted_for_no_finding_reviews() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -4857,7 +4939,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -4904,7 +4986,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn default_review_prompt_requests_missing_ci_linter_recommendations() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4997,7 +5079,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn project_memory_declines_suppress_warning_level_missing_ci_linter_recommendations() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -5093,7 +5175,7 @@ mod tests {
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
     )]
     async fn incremental_compare_diff_prompt_mentions_previous_review_sha_walkthrough_scope() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7/files"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
@@ -5177,7 +5259,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn review_prompt_includes_prior_pr_discussion_history_and_dedup_guidance() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -5292,7 +5374,7 @@ mod tests {
         reason = "keep HTTP fixture setup and review assertions in one test"
     )]
     async fn review_prompt_includes_inline_review_thread_history_from_pull_reviews() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -5414,7 +5496,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn findings_cannot_use_paths_absent_from_the_reviewed_full_diff() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7/files"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
@@ -5502,7 +5584,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn review_pull_request_propagates_forgejo_404_on_diff() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
@@ -5562,7 +5644,7 @@ mod tests {
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     async fn review_pull_request_request_changes_when_error_severity_present() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(
@@ -5648,7 +5730,7 @@ mod tests {
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
     )]
     async fn semantic_review_omits_linter_context_from_prompt_and_posted_body() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string("d"))
@@ -5724,7 +5806,7 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| is_review_post(request))
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
@@ -5769,7 +5851,7 @@ mod tests {
     )]
     async fn review_pull_request_posts_review_with_llm_usage_cost_footer() {
         let _env_lock = COST_FOOTER_ENV_LOCK.lock().await;
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(
@@ -5870,14 +5952,16 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| {
+                request.method.as_str() == "POST" && request.url.path().ends_with("/comments")
+            })
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
         let review_body = body
             .get("body")
             .and_then(serde_json::Value::as_str)
-            .expect("posted review body");
+            .expect("posted summary body");
 
         let captured = usage.lock().unwrap().clone();
         let pricing = ar_llm::pricing::default_openai_price_table();
@@ -5982,7 +6066,7 @@ mod tests {
         let _env_lock = COST_FOOTER_ENV_LOCK.lock().await;
         let _footer_env = EnvVarRestoreGuard::set("AR_REVIEW_COST_FOOTER", "false");
 
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(
@@ -6108,14 +6192,16 @@ mod tests {
         let received = server.received_requests().await.expect("requests");
         let posted_review = received
             .iter()
-            .find(|request| request.method.as_str() == "POST")
+            .find(|request| {
+                request.method.as_str() == "POST" && request.url.path().ends_with("/comments")
+            })
             .expect("posted review");
         let body: serde_json::Value =
             serde_json::from_slice(&posted_review.body).expect("review body json");
         let review_body = body
             .get("body")
             .and_then(serde_json::Value::as_str)
-            .expect("posted review body");
+            .expect("posted summary body");
 
         assert!(
             !review_body.contains("## LLM usage and cost")
@@ -6150,7 +6236,7 @@ mod tests {
         reason = "the expected cost spells out its f64 literals; the restriction group forbids both suffix spellings and the expected value stays as written"
     )]
     async fn review_pull_request_cost_footer_uses_price_table_override_from_env_path() {
-        let server = MockServer::start().await;
+        let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(

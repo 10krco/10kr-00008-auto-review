@@ -88,6 +88,19 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
+    async fn edit_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, self.snapshot.number).await?;
+        self.host
+            .edit_issue_comment(owner, repo, comment_id, body)
+            .await
+    }
+
     async fn file_list_may_be_capped(&self, count: usize) -> bool {
         self.host.file_list_may_be_capped(count).await
     }
@@ -202,6 +215,19 @@ impl ReviewHost for PublicationHost<'_> {
         status: &CommitStatus,
     ) -> Result<(), HostError> {
         self.host.post_commit_status(owner, repo, sha, status).await
+    }
+
+    async fn post_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<u64, HostError> {
+        self.check(owner, repo, issue_number).await?;
+        self.host
+            .post_issue_comment(owner, repo, issue_number, body)
+            .await
     }
 
     async fn resolve_owned_review_thread(

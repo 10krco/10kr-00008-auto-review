@@ -8,6 +8,7 @@ use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
+use crate::summary::{bounded, REVIEW_BODY_MAX_BYTES};
 use crate::threads::{stamp_comparison, ThreadStatus};
 use crate::workspace_tools::{check_relative_path, has_evidence_line};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
@@ -16,15 +17,6 @@ use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
 use std::path::Path;
-
-/// Cap on the rendered review body posted to Forgejo. Forgejo
-/// accepts large review bodies but a multi-MB markdown blob from
-/// a misbehaving LLM (no length cap on the schema's `summary` /
-/// `walkthrough` / `mermaid` fields) would either 422 the
-/// `create_review` POST or render unreadably. Cap at 32 KiB to
-/// fit comfortably under any practical Forgejo limit while
-/// holding any reasonable summary + walkthrough + mermaid block.
-const REVIEW_BODY_MAX_BYTES: usize = 32 * 1024;
 
 /// Leave room in the rendered body for the verdict and findings.
 const WITHHELD_PATH_NOTICE_MAX_BYTES: usize = 4_096;
@@ -132,6 +124,10 @@ pub struct PostedFinding {
 /// Keep the body findings separate until approval text fixes the available space.
 #[derive(Default)]
 pub struct MappedFindings {
+    /// Candidates collapsed by exact message and anchor.
+    duplicates: usize,
+    /// Byte position of the end of each complete finding.
+    ends: Vec<(usize, ReviewSeverity, FindingCategory)>,
     /// End of the optional leading details block, relative to sections.
     overflow_end: usize,
     /// Inline comments do not share the review body budget.
@@ -140,8 +136,6 @@ pub struct MappedFindings {
     prompts: Vec<String>,
     /// Escaped body sections, with offsets relative to their start.
     sections: String,
-    /// Byte position of the first character of each finding's content.
-    starts: Vec<(usize, ReviewSeverity, FindingCategory)>,
 }
 
 /// Totals cover inline and body findings. Only inline comments carry reply metadata.
@@ -315,7 +309,7 @@ pub fn map_review(
         Vec::new(),
         ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
     );
-    request.body = render_body(out, &request.body, findings).0;
+    request.body = render_body(out, &request.body, findings, "", "").0;
     request
 }
 
@@ -349,6 +343,7 @@ pub(super) fn map_review_with_evidence(
             .unwrap_or(&finding.message);
         let key = (finding.severity, message, anchor);
         if seen_findings.contains(&key) {
+            findings.duplicates = findings.duplicates.saturating_add(1);
             continue;
         }
         seen_findings.push(key);
@@ -572,12 +567,12 @@ fn append_overflow(
         if uncertain.contains(finding) {
             title.push_str(" (Not independently verified.)");
         }
-        mapped
-            .starts
-            .push((summary.len(), finding.severity, finding.category));
         if writeln!(summary, "- error | {path}:{line}{side} | {title}").is_err() {
             break;
         }
+        mapped
+            .ends
+            .push((summary.len(), finding.severity, finding.category));
     }
     summary.push_str("\n</details>");
     mapped.overflow_end = summary.len();
@@ -614,12 +609,12 @@ fn append_summary_findings(
         if write!(summary, "\n- {location} \u{2014} ").is_err() {
             break;
         }
-        mapped
-            .starts
-            .push((summary.len(), finding.severity, finding.category));
         if writeln!(summary, "{body}{evidence}").is_err() {
             break;
         }
+        mapped
+            .ends
+            .push((summary.len(), finding.severity, finding.category));
     }
 }
 
@@ -633,13 +628,23 @@ pub(super) fn render_body(
     out: &ReviewOutput,
     preamble: &str,
     mapped: MappedFindings,
+    prefix: &str,
+    footer: &str,
 ) -> (String, PublishedFindings) {
-    const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
-    let mut body = preamble.replace("<!--", r"<\!--");
-    let prompt_budget = REVIEW_BODY_MAX_BYTES
-        .saturating_sub(TRUNCATION_NOTE.len())
+    let mut body = String::from(prefix);
+    body.push_str(&preamble.replace("<!--", r"<\!--"));
+    if mapped.duplicates > 0 {
+        let duplicates = mapped.duplicates;
+        let note = format!("\n\nDuplicate findings removed: {duplicates}.");
+        body.push_str(&note);
+    }
+    // Long provider labels must never displace the ownership marker.
+    let reserved = char_boundary_prefix(footer, 8 * 1024);
+    let limit = REVIEW_BODY_MAX_BYTES.saturating_sub(reserved.len());
+    let prompt_budget = limit
         .saturating_sub(body.len())
-        .saturating_sub(mapped.sections.len());
+        .saturating_sub(mapped.sections.len())
+        .saturating_sub(64);
     body.push_str(&agent_prompt::combined(mapped.prompts, prompt_budget));
     let start = body.len();
     body.push_str(&mapped.sections);
@@ -652,38 +657,21 @@ pub(super) fn render_body(
         body.push_str(&out.mermaid.trim().replace("<!--", r"<\!--"));
         body.push_str("\n```");
     }
-    let visible = if body.len() > REVIEW_BODY_MAX_BYTES {
-        let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
-        let close = "\n\n</details>";
-        let visible_content =
-            if start < prefix_budget && prefix_budget < start.saturating_add(mapped.overflow_end) {
-                // Reserve the closing tag and publish only complete rows.
-                let budget = prefix_budget.saturating_sub(close.len()).max(start);
-                let prefix = char_boundary_prefix(&body, budget);
-                let boundary = prefix.rfind('\n').unwrap_or(start);
-                if boundary > start.saturating_add(2) {
-                    body.truncate(boundary);
-                    body.push_str(close);
-                    boundary
-                } else {
-                    body.truncate(start);
-                    start
-                }
-            } else {
-                body.truncate(char_boundary_prefix(&body, prefix_budget).len());
-                body.len()
-            };
-        body.push_str(TRUNCATION_NOTE);
-        visible_content
-    } else {
-        body.len()
-    };
+    let visible = bounded(
+        &mut body,
+        limit,
+        start,
+        mapped.sections.len(),
+        mapped.overflow_end,
+        mapped.ends.iter().map(|entry| entry.0),
+    );
+    body.push_str(reserved);
     let mut counts = PublishedFindings::default();
     for finding in &mapped.posted {
         counts.count(finding.severity, finding.category);
     }
-    for (offset, severity, category) in mapped.starts {
-        if start.saturating_add(offset) < visible {
+    for (offset, severity, category) in mapped.ends {
+        if start.saturating_add(offset) <= visible {
             counts.count(severity, category);
         }
     }
@@ -867,7 +855,7 @@ mod tests {
         append_overflow(&mut mapped, &[&item], &[]);
         let reserved = "\n\n<details>\n\n[review body truncated]\n".len();
         let preamble = "a".repeat(REVIEW_BODY_MAX_BYTES.saturating_sub(reserved));
-        let (body, counts) = render_body(&output("", vec![]), &preamble, mapped);
+        let (body, counts) = render_body(&output("", vec![]), &preamble, mapped, "", "");
         assert!(!body.contains("<details>"));
         assert_eq!(counts.errors, 0);
     }

@@ -102,10 +102,28 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 #[derive(Default)]
 struct RecordingHost {
     dismissed: Mutex<bool>,
-    issue_comments: Mutex<usize>,
+    edits: Mutex<Vec<(u64, String)>>,
+    issue_comments: Mutex<Vec<String>>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    prior: Vec<ar_forge::PrReviewComment>,
+    refuse_edit: bool,
     stale: Option<bool>,
+}
+
+impl RecordingHost {
+    #[expect(
+        clippy::expect_used,
+        reason = "assert summary publication in host fixtures"
+    )]
+    fn summary(&self) -> String {
+        self.issue_comments
+            .lock()
+            .expect("posts")
+            .first()
+            .expect("summary")
+            .clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -149,6 +167,23 @@ impl ar_review::ReviewHost for RecordingHost {
         *self.dismissed.lock().expect("dismissal") = true;
         if self.stale == Some(false) {
             return Err(ar_forge::HostError::refused_dismissal("refused"));
+        }
+        Ok(())
+    }
+
+    async fn edit_issue_comment(
+        &self,
+        _: &str,
+        _: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.edits
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push((comment_id, body.to_owned()));
+        if self.refuse_edit {
+            return Err(ar_forge::HostError::new("refused"));
         }
         Ok(())
     }
@@ -220,7 +255,7 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
-        Ok(Vec::new())
+        Ok(self.prior.clone())
     }
 
     async fn list_pull_review_comments(
@@ -289,10 +324,6 @@ impl ar_review::ReviewHost for RecordingHost {
     }
 
     #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "test counters and fixture offsets stay small, so the arithmetic cannot overflow"
-    )]
-    #[expect(
         clippy::unwrap_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
@@ -301,9 +332,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _owner: &str,
         _repo: &str,
         _issue_number: u64,
-        _body: &str,
+        body: &str,
     ) -> Result<u64, ar_forge::HostError> {
-        *self.issue_comments.lock().unwrap() += 1;
+        self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
     }
 
@@ -679,7 +710,7 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
         host.posted_reviews.lock().unwrap().is_empty(),
         "no review or inline comment may be posted from a rejected output"
     );
-    assert_eq!(*host.issue_comments.lock().unwrap(), 0);
+    assert_eq!(host.issue_comments.lock().unwrap().len(), 0);
     assert_eq!(*host.posted_statuses.lock().unwrap(), 0);
 
     let labels: alloc::collections::BTreeSet<&str> = ar_prompts::FindingCategory::ALL
@@ -794,6 +825,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "{diff:?}"
         );
         assert!(review.comments.is_empty(), "{diff:?}");
+        let summary = host.summary();
         for text in [
             "## File-level blockers",
             "Blocking findings: 1.",
@@ -802,14 +834,14 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "The file-level change breaks the build entry point.",
             "Review packaging rules",
         ] {
-            assert_eq!(review.body.contains(text), blocks, "{text:?} in {diff:?}");
+            assert_eq!(summary.contains(text), blocks, "{text:?} in {diff:?}");
         }
         for text in [
             "Invalid old side anchor.",
             "Invalid range anchor.",
             "src/lib.rs:0",
         ] {
-            assert!(!review.body.contains(text), "{text:?} in {diff:?}");
+            assert!(!summary.contains(text), "{text:?} in {diff:?}");
         }
     }
 }
@@ -1383,7 +1415,7 @@ async fn t3_category_policy_preserves_protected_findings() {
             .content;
         let posted = host.posted_reviews.lock().expect("review log");
         let review = posted.first().expect("posted review");
-        assert_category_delivery(review, candidates, hidden, inline);
+        assert_category_delivery(review, &host.summary(), candidates, hidden, inline);
         assert!(model
             .requests()
             .first()
@@ -1399,6 +1431,7 @@ async fn t3_category_policy_preserves_protected_findings() {
 /// Check the verifier and the posted review against the same surviving findings.
 fn assert_category_delivery(
     review: &ar_forge::CreateReviewRequest,
+    summary: &str,
     candidates: &str,
     hidden: &str,
     inline: usize,
@@ -1418,7 +1451,7 @@ fn assert_category_delivery(
     );
     if inline < 3 {
         assert!(
-            review.body.contains(&format!(
+            summary.contains(&format!(
                 "<details><summary>{} more findings not posted inline</summary>",
                 SURVIVORS.saturating_sub(inline)
             )),
@@ -1431,9 +1464,7 @@ fn assert_category_delivery(
         assert_eq!(candidates.contains(&marker), kept, "{category}");
         let overflow = kept && (inline == 0 || (inline == 1 && category != "security"));
         assert_eq!(
-            review
-                .body
-                .contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
+            summary.contains(&format!(r"error | src/lib.rs:1 | check\|{category}")),
             overflow,
             "{category}"
         );
@@ -1447,7 +1478,7 @@ fn assert_category_delivery(
         );
     }
     assert!(
-        review.body.contains("5 findings suppressed by category"),
+        summary.contains("5 findings suppressed by category"),
         "wrong suppression count"
     );
 }
@@ -1493,12 +1524,26 @@ fn concise_findings_keep_complete_words_and_fit_unicode_limits() {
 }
 
 /// Exercise normalization, filtering and posting with one scripted response.
+async fn submit_candidates(
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+) -> (
+    RecordingHost,
+    ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    submit_to(RecordingHost::default(), yaml, findings).await
+}
+
+/// Exercise normalization, filtering and posting with one scripted response.
 #[expect(
     clippy::absolute_paths,
     clippy::expect_used,
     reason = "public review with recording host and scripted verifier"
 )]
-async fn submit_candidates(
+async fn submit_to(
+    host: RecordingHost,
     yaml: &str,
     findings: Vec<serde_json::Value>,
 ) -> (
@@ -1521,7 +1566,6 @@ async fn submit_candidates(
             Arc::<ScriptedProvider>::clone(&verifier),
         );
     let base_ref = review_base();
-    let host = RecordingHost::default();
     let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
         review: config.review(),
         provider: "forgejo",
@@ -1595,7 +1639,6 @@ async fn concise_findings_post_without_retry_and_count_each_shortened_candidate_
 
 #[tokio::test]
 #[expect(
-    clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "assert the public review body and counters"
 )]
@@ -1610,10 +1653,10 @@ async fn concise_findings_keep_distinct_warnings_with_a_common_prefix() {
     });
     let (host, outcome, _, _) = submit_candidates("", findings.into()).await;
     assert_eq!(outcome.warnings, 2);
-    let posted = host.posted_reviews.lock().expect("review log");
-    let review = posted.first().expect("posted review");
-    assert_eq!(review.body.matches("First concern").count(), 1);
-    assert_eq!(review.body.matches("Second concern").count(), 1);
+    let summary = host.summary();
+    assert_eq!(summary.matches("First concern").count(), 1);
+    assert_eq!(summary.matches("Second concern").count(), 1);
+    assert!(summary.contains("Duplicate findings removed: 1."));
 }
 
 #[tokio::test]
@@ -1695,8 +1738,8 @@ async fn review_profiles() {
         let posted = host.posted_reviews.lock().expect("reviews");
         let review = posted.first().expect("review");
         assert_eq!(review.comments.len(), inline, "{settings}");
-        assert!(review.body.contains(&format!("profile: {profile}")));
-        assert_eq!(review.body.contains("candidate-security-note"), note, "{settings}");
+        assert!(host.summary().contains(&format!("profile: {profile}")));
+        assert_eq!(host.summary().contains("candidate-security-note"), note, "{settings}");
     }
 }
 
@@ -2007,7 +2050,7 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
     let (host, _, _, _) = submit_candidates(yaml, findings).await;
     let posted = host.posted_reviews.lock().expect("review log");
     let review = posted.first().expect("posted");
-    assert!(!review.body.contains("Prompt for all findings"));
+    assert!(!host.summary().contains("Prompt for all findings"));
     assert!(!review
         .comments
         .first()
@@ -2015,4 +2058,79 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
         .body
         .contains("Prompt for AI agents"));
     parse_repo_config_strict(yaml).expect("valid review key");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review submission and host writes"
+)]
+async fn persistent_summary() {
+    const MARKER: &str = "<!-- auto-review:summary v1 -->";
+    let comment = |id: u64, login: &str, body: &str| {
+        serde_json::from_value(serde_json::json!({"id":id,"user":{"login":login},"body":body}))
+            .expect("issue comment")
+    };
+    for (reuse, refuse_edit) in [(false, false), (true, false), (true, true)] {
+        let mut prior = vec![comment(9, "alice", MARKER), comment(10, "bot", "ordinary")];
+        if reuse {
+            prior.push(comment(8, "bot", MARKER));
+            prior.push(comment(6, "bot", MARKER));
+        }
+        let fixture = RecordingHost {
+            prior,
+            refuse_edit,
+            ..RecordingHost::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        let posts = host.issue_comments.lock().expect("posts");
+        let edits = host.edits.lock().expect("edits");
+        assert_eq!(edits.len(), usize::from(reuse));
+        assert_eq!(
+            posts.len(),
+            usize::from(!reuse || refuse_edit),
+            "expected a new summary"
+        );
+        if let Some(edit) = edits.first() {
+            assert_eq!(edit.0, 8);
+            assert!(edit.1.starts_with(MARKER));
+        }
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("posted").body;
+        if let Some(summary) = posts.first() {
+            assert!(summary.starts_with(MARKER));
+            assert!(summary.contains("Review profile:"));
+            assert!(body.contains("#issuecomment-1)"));
+        } else {
+            assert!(body.contains("#issuecomment-8)"));
+        }
+        assert!(body.contains("Merge recommendation:"));
+        assert!(!body.contains("Review profile:"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise summary budget and counters through public submission"
+)]
+async fn summary_omits_entire_over_budget_findings() {
+    const LINE: u32 = 1;
+    let middle = "\u{1f40d}".repeat(580);
+    let findings = (u8::MIN..16)
+        .map(|index| {
+            serde_json::json!({
+                "message":format!("Begin {index} {middle} End"),
+                "path":"src/lib.rs","line_start":LINE,"severity":"warning"
+            })
+        })
+        .collect();
+    let (host, outcome, _, _) = submit_candidates("", findings).await;
+    let summary = host.summary();
+    assert!(summary.len() <= 32 * 1024);
+    assert!(summary.contains("[review body truncated]"));
+    assert!(outcome.warnings > 0 && outcome.warnings < 16);
+    assert_eq!(summary.matches("Begin ").count(), outcome.warnings);
+    assert_eq!(summary.matches(" End").count(), outcome.warnings);
 }

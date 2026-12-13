@@ -134,6 +134,12 @@ async fn ci_endpoint_through_dispatcher_through_pipeline_posts_review() {
     // Pending + final commit-status posts both go to this URL; we
     // accept both with a single mock.
     Mock::given(method("POST"))
+        .and(path("/api/v1/repos/o/r/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 887})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .and(path("/api/v1/repos/o/r/statuses/deadbeef"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
         .mount(&server)
