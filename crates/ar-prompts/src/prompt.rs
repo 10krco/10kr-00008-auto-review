@@ -140,12 +140,18 @@ impl GuidelineBlocks {
         self.rendered.push_str(&render(cap));
         GuidelineStatus::Truncated
     }
-    /// Skip blob reads when even the empty fence could not fit.
+    /// Reserve space for the file bytes or a truncation notice before reading.
     #[inline]
     #[must_use = "check the prompt budget before reading a file"]
-    pub fn can_fit_file(&self, path: &str, nonce: &str) -> bool {
+    pub fn can_fit_file(&self, path: &str, size: usize, nonce: &str) -> bool {
         let limit = self.remaining();
-        limit > 0 && fence_untrusted("guidelines", &[("path", path)], "", 0, nonce).len() <= limit
+        if limit == 0 {
+            return false;
+        }
+        let attrs = &[("path", path)];
+        let empty = fence_untrusted("guidelines", attrs, "", 0, nonce);
+        empty.len().saturating_add(size) <= limit
+            || fence_untrusted("guidelines", attrs, "x", 0, nonce).len() <= limit
     }
 
     /// Start with the YAML guidelines, before any files.
@@ -947,12 +953,28 @@ mod guideline_tests {
     use super::*;
 
     #[test]
+    fn nearly_full_guideline_budget_requires_room_for_a_truncation_notice() {
+        let path = "CLAUDE.md";
+        let nonce = "nonce";
+        let empty = fence_untrusted("guidelines", &[("path", path)], "", 0, nonce);
+        let mut blocks = GuidelineBlocks {
+            rendered: "x".repeat((32_usize * 1024).saturating_sub(empty.len().saturating_add(5))),
+        };
+        assert!(blocks.can_fit_file(path, 5, nonce));
+        assert!(!blocks.can_fit_file(path, 23, nonce));
+        assert_eq!(
+            blocks.push_file(path, "a longer guideline body", nonce),
+            GuidelineStatus::OverBudget
+        );
+    }
+
+    #[test]
     fn each_fence_and_the_combined_blocks_fit_their_byte_limits() {
         let text = "g".repeat(64 * 1024);
         let (mut blocks, status) = GuidelineBlocks::new(&text, "nonce");
         assert_eq!(status, Some(GuidelineStatus::Truncated));
         assert_eq!(blocks.rendered.len(), 8_192);
-        assert!(blocks.can_fit_file("CLAUDE.md", "nonce"));
+        assert!(blocks.can_fit_file("CLAUDE.md", text.len(), "nonce"));
         for path in ["AGENTS.md", "a/AGENTS.md", "a/b/AGENTS.md"] {
             assert_eq!(
                 blocks.push_file(path, &text, "nonce"),
@@ -960,7 +982,7 @@ mod guideline_tests {
             );
         }
         assert_eq!(blocks.rendered.len(), 32 * 1024);
-        assert!(!blocks.can_fit_file("CLAUDE.md", "nonce"));
+        assert!(!blocks.can_fit_file("CLAUDE.md", text.len(), "nonce"));
         assert_eq!(
             blocks.push_file("CLAUDE.md", "more", "nonce"),
             GuidelineStatus::OverBudget

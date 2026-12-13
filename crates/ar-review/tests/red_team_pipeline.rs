@@ -2109,6 +2109,11 @@ fn guideline_files_strict_settings() {
     )
     .is_ok_and(|cfg| cfg.guideline_files().is_ok_and(|files| !files.enabled)));
     parse_repo_config_strict("guideline_files: {enable: false}").expect_err("typo");
+    let runtime: ar_review::RepoConfig =
+        serde_yaml::from_str("enabled: false\nguideline_files: {enable: false}")
+            .expect("runtime config");
+    assert!(!runtime.enabled);
+    runtime.guideline_files().expect_err("unknown runtime key");
     parse_repo_config_strict("guideline_files: []").expect_err("requires mapping");
     let cfg: ar_review::RepoConfig =
         serde_yaml::from_str("enabled: false\nguideline_files: {sources: unknown}")

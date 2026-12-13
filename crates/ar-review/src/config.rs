@@ -238,7 +238,7 @@ pub enum AgentsMode {
 
 /// Optional repository conventions.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GuidelineFiles {
     /// Sections of AGENTS.md to use.

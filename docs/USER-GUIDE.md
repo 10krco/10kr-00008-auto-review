@@ -461,6 +461,10 @@ Set `enabled: false` to keep only YAML guidance, or remove a family from
 Files over 64 KiB are skipped before reading their blobs. Each fenced
 source gets up to 8 KiB, with 32 KiB shared across all sources. When the
 branch or workspace is unavailable, the review continues with YAML guidance.
+For file lookup the base branch must start with an ASCII letter or digit
+and contain only ASCII letters, digits, dots, underscores, slashes or hyphens.
+Branches such as `release+lts` and `_staging` skip file lookup with a warning.
+Unknown `guideline_files` settings also disable file lookup for that review.
 A PR changing a guideline file can show those edits in the diff. The new
 guidance takes effect once it reaches the base branch.
 
