@@ -1,6 +1,13 @@
 //! Persisted finding lifecycle across separate connections.
 #![cfg(test)]
-use ar_index::SqliteFindingStore;
+extern crate alloc;
+#[path = "support/dynamo.rs"]
+mod dynamo;
+use alloc::sync::Arc;
+use ar_index::{
+    findings::{Finding, FindingPr, ReviewRun},
+    FindingStore, SqliteFindingStore,
+};
 use core::error::Error;
 
 #[tokio::test]
@@ -35,47 +42,21 @@ async fn author_feedback_wins_after_reopen() -> Result<(), Box<dyn Error>> {
 )]
 async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
     use ar_index::findings::{
-        Evaluation, EvaluationSource, Feedback, FeedbackVerb, Finding, FindingKey, FindingPr,
-        ReviewRun, Verdict,
+        Evaluation, EvaluationSource, Feedback, FeedbackVerb, FindingKey, Verdict,
     };
-    use ar_index::{FindingStore, InMemoryFindingStore};
+    use ar_index::InMemoryFindingStore;
     let dir = tempfile::tempdir()?;
     let disk = SqliteFindingStore::open(&dir.path().join("findings.db")).await?;
     let memory = InMemoryFindingStore::new().await?;
-    let stores: [&dyn FindingStore; 2] = [&disk, &memory];
+    let fake = Arc::new(dynamo::Fake::default());
+    let dynamo =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let stores: [&dyn FindingStore; 3] = [&disk, &memory, &dynamo];
     for store in stores {
-        let mut run = ReviewRun {
-            pr: FindingPr {
-                provider: "github".into(),
-                owner: "o".into(),
-                repo: "r".into(),
-                pr_number: 1,
-            },
-            review_id: 2,
-            head_sha: "head".into(),
-            posted_at: 10,
-            incremental: false,
-            findings_posted: 1,
-            errors: 1,
-            warnings: 0,
-            notes: 0,
-            verifier_dropped: 2,
-            cost_usd: 0.015,
-        };
-        let findings = [Finding {
-            finding_id: "id".into(),
-            fp_anchor: "anchor".into(),
-            fp_text: "text".into(),
-            path: "a.rs".into(),
-            line_start: 1,
-            line_end: Some(2),
-            severity: "error".into(),
-            category: "correctness".into(),
-            title: "issue".into(),
-            message_excerpt: "short".into(),
-        }];
+        let (mut run, findings) = fixture();
         store.record_findings(&run, &findings).await?;
         let key = FindingKey {
+            pr: run.pr.clone(),
             finding_id: "id".into(),
             review_id: 2,
         };
@@ -85,7 +66,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             outcome_at: 11,
             outcome_reason: None,
             outcome_source: EvaluationSource::LlmJudge,
-            pr_state_at_eval: "merged".into(),
+            pr_state_at_eval: "open".into(),
         };
         store.set_outcome(&key, &evaluation).await?;
         evaluation.outcome = Verdict::Unknown;
@@ -97,7 +78,9 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             .map_err(|_rows| "expected one posted finding")?;
         assert_eq!(row.outcome, "not_addressed");
         assert_eq!(row.outcome_source.as_deref(), Some("llm_judge"));
+        fake.reads.lock().await.clear();
         store.set_comment_id(&key, 9).await?;
+        let binding_reads = fake.reads.lock().await.clone();
         for (author, verb, created) in [
             (false, FeedbackVerb::Addressed, 12),
             (true, FeedbackVerb::Wontfix, 13),
@@ -115,6 +98,8 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         }
         store.set_outcome(&key, &evaluation).await?;
         store.record_findings(&run, &findings).await?;
+        store.begin_evaluation(&run.pr, "last", "closed").await?;
+        store.begin_evaluation(&run.pr, "reopened", "open").await?;
         run.review_id = 3;
         run.posted_at = 11;
         store.record_findings(&run, &findings).await?;
@@ -126,10 +111,483 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         assert_eq!(old.outcome, "dismissed_wont_fix");
         assert_eq!(old.outcome_source.as_deref(), Some("feedback"));
         assert_eq!(old.comment_id, Some(9));
+        assert_eq!(old.pr_state_at_eval.as_deref(), Some("closed"));
+        assert!(
+            binding_reads.iter().all(|read| read.1 != "PR#0000000001#"),
+            "binding one inline comment should not query the complete PR"
+        );
         assert_eq!(new.outcome, "pending");
         run.pr.provider = "forgejo".into();
         assert!(store.findings_for_pr(&run.pr).await?.is_empty());
         assert_eq!(store.purge_older_than(11).await?, 1);
+        run.pr.provider = "github".into();
+        let [kept]: [_; 1] = store
+            .findings_for_pr(&run.pr)
+            .await?
+            .try_into()
+            .map_err(|_rows| "expected rerun only")?;
+        assert_eq!(kept.review_id, 3);
+        assert_eq!(kept.outcome, "pending");
     }
+    verify_cold(&fake).await
+}
+
+/// A single marker which can be reposted by a forced rerun.
+fn fixture() -> (ReviewRun, [Finding; 1]) {
+    let run = ReviewRun {
+        pr: FindingPr {
+            provider: "github".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            pr_number: 1,
+        },
+        review_id: 2,
+        head_sha: "head".into(),
+        posted_at: 10,
+        incremental: false,
+        findings_posted: 1,
+        errors: 1,
+        warnings: 0,
+        notes: 0,
+        verifier_dropped: 2,
+        cost_usd: 0.015,
+    };
+    let findings = [Finding {
+        finding_id: "id".into(),
+        fp_anchor: "anchor".into(),
+        fp_text: "text".into(),
+        path: "a.rs".into(),
+        line_start: 1,
+        line_end: Some(2),
+        severity: "error".into(),
+        category: "correctness".into(),
+        title: "issue".into(),
+        message_excerpt: "short".into(),
+    }];
+    (run, findings)
+}
+
+/// Check the persisted rows and exact key conditions after retention.
+async fn verify_cold(fake: &Arc<dynamo::Fake>) -> Result<(), Box<dyn Error>> {
+    let cold =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(fake), "findings");
+    let rows = cold
+        .findings_for_pr(&FindingPr {
+            provider: "github".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            pr_number: 1,
+        })
+        .await?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "cold invocation must recover the forced rerun"
+    );
+    assert_eq!(
+        fake.reads.lock().await.last(),
+        Some(&("REPO#github#o/r".into(), "PR#0000000001#".into()))
+    );
+    let keys: Vec<_> = fake
+        .items
+        .lock()
+        .await
+        .keys()
+        .filter(|key| key.0 == "REPO#github#o/r")
+        .map(|key| key.1.clone())
+        .collect();
+    assert!(keys.iter().any(|key| key == "PR#0000000001#RUN#3"));
+    assert!(keys.iter().any(|key| key == "PR#0000000001#FINDING#id"));
+    assert!(!keys.iter().any(|key| key.contains("#FEEDBACK#")));
+    Ok(())
+}
+
+/// Return a simulated `DynamoDB` item.
+fn attribute(sk: &str, payload: &str) -> serde_json::Value {
+    serde_json::json!({"sk":{"S":sk},"payload":{"S":payload}})
+}
+
+#[tokio::test]
+async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dyn Error>> {
+    use ar_index::{
+        findings::{Evaluation, EvaluationSource, Feedback, FeedbackVerb, FindingKey, Verdict},
+        DynamoDbFindingStore,
+    };
+    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (run, findings) = fixture();
+    let fake = Arc::new(dynamo::Fake::default());
+    let seed = DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    seed.record_findings(&run, &findings).await?;
+    seed.begin_evaluation(&run.pr, "last", "open").await?;
+    seed.reserve_judgment(&key, "last", 1).await?;
+    seed.begin_evaluation(&run.pr, "next", "open").await?;
+    let verdict = Evaluation {
+        final_head_sha: "last".into(),
+        outcome: Verdict::Addressed,
+        outcome_at: 15,
+        outcome_source: EvaluationSource::LlmJudge,
+        outcome_reason: None,
+        pr_state_at_eval: "open".into(),
+    };
+    let marker = "PR#0000000001#FINDING#id";
+    let pk = "REPO#github#o/r";
+    let item_key = (pk.to_owned(), marker.to_owned());
+    let seeded = fake.items.lock().await;
+    let run_key = "PR#0000000001#RUN#2";
+    let run_payload = seeded.get(&(pk.to_owned(), run_key.into())).ok_or("run")?;
+    let run_item = attribute(run_key, run_payload);
+    let state = "PR#0000000001#STATE";
+    let state_item = attribute(
+        state,
+        seeded.get(&(pk.to_owned(), state.into())).ok_or("state")?,
+    );
+    let pending = seeded.get(&item_key).cloned().ok_or("missing pending")?;
+    drop(seeded);
+    seed.record_feedback(
+        &key,
+        &Feedback {
+            actor_is_author: true,
+            actor_login: "alice".into(),
+            created_at: 12,
+            verb: FeedbackVerb::Incorrect,
+            reason: None,
+            source_comment_id: 7,
+        },
+    )
+    .await?;
+    seed.set_outcome(&key, &verdict).await?;
+    let decided = fake
+        .items
+        .lock()
+        .await
+        .get(&item_key)
+        .cloned()
+        .ok_or("missing feedback")?;
+    let server = MockServer::start().await;
+    let query = || header("x-amz-target", "DynamoDB_20120810.Query");
+    for (prefix, items) in [
+        ("PR#0000000001#RUN#2", vec![run_item]),
+        (state, vec![state_item]),
+    ] {
+        Mock::given(query())
+            .and(body_partial_json(
+                json!({"ExpressionAttributeValues":{":prefix":{"S":prefix}}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":items})))
+            .expect(2)
+            .mount(&server)
+            .await;
+    }
+    for payload in [&pending, &decided] {
+        Mock::given(query()).and(body_partial_json(json!({"ConsistentRead":true,"KeyConditionExpression":"pk = :pk AND begins_with(sk, :prefix)","ExpressionAttributeValues":{":pk":{"S":pk},":prefix":{"S":marker}}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute(marker,payload)]})))
+            .up_to_n_times(1).expect(1).mount(&server).await;
+    }
+    Mock::given(header("x-amz-target","DynamoDB_20120810.UpdateItem"))
+        .and(body_partial_json(json!({"Key":{"pk":{"S":pk},"sk":{"S":marker}},"ConditionExpression":"#body = :old","ExpressionAttributeNames":{"#body":"payload"},"ExpressionAttributeValues":{":old":{"S":pending}}})))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"__type":"ConditionalCheckFailedException"})))
+        .expect(1).mount(&server).await;
+    let config = aws_sdk_dynamodb::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .credentials_provider(Credentials::new(
+            "fixture", "fixture", None, None, "fixture",
+        ))
+        .region(Region::new("us-east-1"))
+        .endpoint_url(server.uri())
+        .build();
+    let store = DynamoDbFindingStore::new(aws_sdk_dynamodb::Client::from_conf(config), "findings");
+    store.set_outcome(&key, &verdict).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions with fallible setup"
+)]
+async fn large_reviews_fit_dynamodb_transactions() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (mut run, [finding]) = fixture();
+    run.findings_posted = 135;
+    let findings: Vec<_> = (0..run.findings_posted)
+        .map(|number| Finding {
+            finding_id: format!("marker-{number}"),
+            ..finding.clone()
+        })
+        .collect();
+    *fake.interrupt.lock().await = Some(1);
+    assert!(store.record_findings(&run, &findings).await.is_err());
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    assert!(matches!(
+        store.record_run(&run).await,
+        Err(sqlx::Error::Protocol(_))
+    ));
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    store.record_findings(&run, &findings).await?;
+    let rows = store.begin_evaluation(&run.pr, "merged", "merged").await?;
+    assert_eq!(rows.len(), 135);
+    *fake.interrupt.lock().await = Some(1);
+    assert!(
+        matches!(store.purge_older_than(11).await, Err(sqlx::Error::Protocol(message)) if message=="offline")
+    );
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    assert_eq!(store.purge_older_than(11).await?, 1);
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn evaluation_head_is_atomic_on_failure() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::FindingKey;
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (mut run, [finding]) = fixture();
+    run.findings_posted = 9;
+    let findings: Vec<_> = (0..run.findings_posted)
+        .map(|n| Finding {
+            finding_id: format!("m{n}"),
+            ..finding.clone()
+        })
+        .collect();
+    store.record_findings(&run, &findings).await?;
+    store.begin_evaluation(&run.pr, "a", "open").await?;
+    *fake.interrupt.lock().await = Some(1);
+    let registered = store.begin_evaluation(&run.pr, "b", "open").await.is_ok();
+    *fake.interrupt.lock().await = None;
+    for posted in findings {
+        let key = FindingKey {
+            pr: run.pr.clone(),
+            review_id: run.review_id,
+            finding_id: posted.finding_id,
+        };
+        assert_eq!(store.reserve_judgment(&key, "b", 10).await?, registered);
+        assert_ne!(store.reserve_judgment(&key, "a", 10).await?, registered);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (mut run, [finding]) = fixture();
+    run.findings_posted = 17;
+    let findings: Vec<_> = (0..run.findings_posted)
+        .map(|number| Finding {
+            finding_id: format!("marker-{number}"),
+            ..finding.clone()
+        })
+        .collect();
+    *fake.pause_after.lock().await = Some(2);
+    let replacement = async {
+        fake.paused.notified().await;
+        assert_eq!(store.purge_older_than(11).await?, 1);
+        *fake.interrupt.lock().await = Some(1);
+        assert!(store.record_findings(&run, &findings).await.is_err());
+        fake.resume.notify_one();
+        Ok::<_, sqlx::Error>(())
+    };
+    tokio::try_join!(store.record_findings(&run, &findings), replacement)?;
+    store.record_findings(&run, &findings).await?;
+    assert_eq!(store.findings_for_pr(&run.pr).await?.len(), 17);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
+    for existing in [false, true] {
+        let fake = Arc::new(dynamo::Fake::default());
+        let store = ar_index::DynamoDbFindingStore::from_parts(
+            Arc::<dynamo::Fake>::clone(&fake),
+            "findings",
+        );
+        let (run, findings) = fixture();
+        store.record_findings(&run, &findings).await?;
+        let key = FindingKey {
+            pr: run.pr.clone(),
+            review_id: run.review_id,
+            finding_id: "id".into(),
+        };
+        let mut evaluation = Evaluation {
+            final_head_sha: "old".into(),
+            outcome: Verdict::Addressed,
+            outcome_source: EvaluationSource::Deterministic,
+            outcome_at: 12,
+            outcome_reason: None,
+            pr_state_at_eval: "open".into(),
+        };
+        if existing {
+            evaluation.outcome_at = 10;
+            store.set_outcome(&key, &evaluation).await?;
+            evaluation.outcome_at = 12;
+        }
+        *fake.pause_before.lock().await = true;
+        let register = async {
+            fake.paused.notified().await;
+            store.begin_evaluation(&run.pr, "current", "open").await?;
+            fake.resume.notify_one();
+            Ok::<_, sqlx::Error>(())
+        };
+        tokio::try_join!(store.set_outcome(&key, &evaluation), register)?;
+        if existing {
+            assert_eq!(
+                store
+                    .findings_for_pr(&run.pr)
+                    .await?
+                    .first()
+                    .and_then(|row| row.outcome_at),
+                Some(10)
+            );
+            continue;
+        }
+        evaluation.final_head_sha = "current".into();
+        store.set_outcome(&key, &evaluation).await?;
+        let rows = store.findings_for_pr(&run.pr).await?;
+        assert_eq!(
+            rows.first().and_then(|row| row.final_head_sha.as_deref()),
+            Some("current")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn retention_skips_recent_runs_without_reading_the_pr() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    fake.reads.lock().await.clear();
+    let before = fake.items.lock().await.clone();
+    assert_eq!(store.purge_older_than(run.posted_at).await?, 0);
+    assert!(fake
+        .reads
+        .lock()
+        .await
+        .iter()
+        .all(|read| read.1 != "PR#0000000001#"));
+    assert_eq!(*fake.items.lock().await, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, [finding]) = fixture();
+    let mut other = run.clone();
+    other.pr.provider = "forgejo".into();
+    other.findings_posted = 9;
+    let mut findings = vec![finding.clone()];
+    findings.extend((1..other.findings_posted).map(|n| Finding {
+        finding_id: format!("other-{n}"),
+        ..finding.clone()
+    }));
+    store.record_findings(&run, &[finding]).await?;
+    *fake.interrupt.lock().await = Some(1);
+    assert!(store.record_findings(&other, &findings).await.is_err());
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: run.review_id,
+        finding_id: "id".into(),
+    };
+    let other_key = FindingKey {
+        pr: other.pr.clone(),
+        finding_id: key.finding_id.clone(),
+        review_id: key.review_id,
+    };
+    let feedback = Feedback {
+        actor_is_author: true,
+        actor_login: "alice".into(),
+        created_at: 12,
+        verb: FeedbackVerb::Incorrect,
+        reason: None,
+        source_comment_id: 7,
+    };
+    assert!(
+        !store.record_feedback(&other_key, &feedback).await?,
+        "staged PR reply leaked to published PR"
+    );
+    assert!(store.record_feedback(&key, &feedback).await?);
+    assert!(store
+        .findings_for_pr(&run.pr)
+        .await?
+        .iter()
+        .any(|row| row.outcome_source.as_deref() == Some("feedback")));
+    store.record_findings(&other, &findings).await?;
+    assert!(store.record_feedback(&other_key, &feedback).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn purged_posting_cannot_redirect_a_late_judgment() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
+    let fake = Arc::new(dynamo::Fake::default());
+    let store = ar_index::DynamoDbFindingStore::from_parts(fake, "findings");
+    let (run, findings) = fixture();
+    let mut other = run.clone();
+    other.pr.provider = "forgejo".into();
+    other.posted_at = 11;
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: run.review_id,
+        finding_id: "id".into(),
+    };
+    store.record_findings(&run, &findings).await?;
+    store.begin_evaluation(&run.pr, "last", "open").await?;
+    assert!(store.reserve_judgment(&key, "last", 1).await?);
+    store.record_findings(&other, &findings).await?;
+    store.begin_evaluation(&other.pr, "last", "open").await?;
+    store.set_comment_id(&key, 42).await?;
+    assert!(store
+        .findings_for_pr(&run.pr)
+        .await?
+        .iter()
+        .any(|row| row.comment_id == Some(42)));
+    assert_eq!(store.purge_older_than(11).await?, 1);
+    store
+        .set_outcome(
+            &key,
+            &Evaluation {
+                final_head_sha: "last".into(),
+                outcome: Verdict::Addressed,
+                outcome_at: 12,
+                outcome_source: EvaluationSource::LlmJudge,
+                outcome_reason: None,
+                pr_state_at_eval: "open".into(),
+            },
+        )
+        .await?;
+    store.set_comment_id(&key, 999).await?;
+    let [row]: [_; 1] = store
+        .findings_for_pr(&other.pr)
+        .await?
+        .try_into()
+        .map_err(|_rows| "expected one finding")?;
+    assert_eq!(row.outcome, "pending");
+    assert_eq!(row.comment_id, None);
+    assert!(!store.reserve_judgment(&key, "last", 1).await?);
     Ok(())
 }

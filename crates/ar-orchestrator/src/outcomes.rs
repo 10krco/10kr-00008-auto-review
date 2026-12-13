@@ -314,6 +314,7 @@ async fn evaluate(
             let current = classify(files.as_ref(), &row);
             let outcome = observed_outcome(current, &row, final_head_sha);
             let target = FindingKey {
+                pr: row.pr.clone(),
                 finding_id: row.finding.finding_id.clone(),
                 review_id: row.review_id,
             };

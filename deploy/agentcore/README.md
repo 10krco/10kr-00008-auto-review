@@ -26,6 +26,29 @@ AgentCore runtime state can use DynamoDB:
 - `AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE` for duplicate CI invocation claims.
 - `AGENTCORE_HISTORY_DYNAMODB_TABLE` for last-reviewed SHA history.
 - `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` for remembered guidance.
+- `AGENTCORE_FINDINGS_DYNAMODB_TABLE` (or `--findings-dynamodb-table`) for
+  posted reviews, findings, and feedback.
+
+For durable measurement, provision a dedicated findings table with string
+partition key `pk` and string sort key `sk`. Leave TTL disabled. Without this
+setting the runtime keeps its existing local store (in memory by default).
+The table takes precedence over `AR_FINDINGS_DB`.
+
+Repository items use `REPO#{provider}#{owner}/{repo}` and a sort key starting
+with `PR#{pr:010}#` (decimal, zero padded to ten digits). The suffix is
+`RUN#{review_id}`, `FINDING#{finding_id}`, `FEEDBACK#{finding_id}#{actor}#{verb}`,
+or `STATE` for concurrency control. Repeated markers keep distinct postings
+and replies by review ID. The same table holds a
+`RUNS` lookup partition for retention. No secondary index or
+table scan is needed. Large uploads publish only after the final batch.
+Each marker including all its reruns must fit within DynamoDB’s 400 KiB
+item limit.
+
+Look for `failed to record review findings` with the provider and review
+ID if a posted review is missing from measurement. An interrupted upload
+stays hidden. Only a caller retaining the exact original run and findings
+can resume it through the store API. Replaying the AgentCore invocation
+cannot restore the original upload. A forced review creates a new run.
 
 Forgejo gateway deployment remains supported separately. This path is for
 semantic review from CI when no dedicated gateway should be kept online.

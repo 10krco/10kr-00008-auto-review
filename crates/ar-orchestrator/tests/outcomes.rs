@@ -318,6 +318,7 @@ async fn populate_with(
     store
         .record_feedback(
             &FindingKey {
+                pr: run.pr.clone(),
                 finding_id: "far".into(),
                 review_id: 1,
             },
@@ -437,6 +438,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
     store
         .set_outcome(
             &FindingKey {
+                pr: pr.clone(),
                 finding_id: "far".into(),
                 review_id: 4,
             },
@@ -454,11 +456,9 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
     let again = store.findings_for_pr(&pr).await?;
     assert_eq!(format!("{seeded:?}"), format!("{again:?}"));
+    let requests = server.received_requests().await.ok_or("missing requests")?;
     assert_eq!(
-        server
-            .received_requests()
-            .await
-            .ok_or("missing requests")?
+        requests
             .iter()
             .filter(|request| request
                 .headers
@@ -811,6 +811,7 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
     store
         .record_feedback(
             &FindingKey {
+                pr: pr.clone(),
                 finding_id: "near".into(),
                 review_id: 1,
             },
@@ -1024,6 +1025,7 @@ async fn judge_finishing_after_merge_keeps_closed_state() -> Result<(), Box<dyn 
     legacy_store
         .set_outcome(
             &FindingKey {
+                pr: legacy_pr.clone(),
                 finding_id: "far".into(),
                 review_id: 4,
             },
@@ -1108,6 +1110,7 @@ async fn judge_superseded_comparison_cannot_reserve_or_publish() -> Result<(), B
     let store = InMemoryFindingStore::new().await?;
     let pr = populate(&store).await?;
     let key = FindingKey {
+        pr: pr.clone(),
         finding_id: "near".into(),
         review_id: 1,
     };
@@ -1167,6 +1170,7 @@ async fn github_finding_reactions_preserve_feedback_and_survive_errors(
     store
         .record_feedback(
             &FindingKey {
+                pr: pr.clone(),
                 finding_id: "gone".into(),
                 review_id: 1,
             },
@@ -1205,6 +1209,7 @@ async fn github_finding_reactions_preserve_feedback_and_survive_errors(
         store
             .set_comment_id(
                 &FindingKey {
+                    pr: pr.clone(),
                     finding_id: name.into(),
                     review_id: 1,
                 },
@@ -1254,6 +1259,7 @@ async fn finding_reactions_storage_failure_preserves_evaluation() -> Result<(), 
     store
         .set_comment_id(
             &FindingKey {
+                pr: pr.clone(),
                 finding_id: "near".into(),
                 review_id: 1,
             },

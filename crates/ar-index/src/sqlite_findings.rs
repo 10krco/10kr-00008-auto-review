@@ -245,7 +245,7 @@ impl<T: Database> FindingStore for T {
             "INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
             actor_is_author,source_comment_id,reason,created_at)
             SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
-            WHERE finding_id=? AND review_id=?
+            WHERE finding_id=? AND review_id=? AND provider=? AND owner=? AND repo=? AND pr_number=?
             ON CONFLICT(finding_id,review_id,actor_login,verb) DO NOTHING",
         )
         .bind(feedback.verb)
@@ -256,6 +256,10 @@ impl<T: Database> FindingStore for T {
         .bind(feedback.created_at)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&key.pr.provider)
+        .bind(&key.pr.owner)
+        .bind(&key.pr.repo)
+        .bind(sql_id(key.pr.pr_number)?)
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
@@ -347,7 +351,8 @@ impl<T: Database> FindingStore for T {
              (finding_id, review_id, final_head_sha, provider, owner, repo, pr_number)
              SELECT finding_id, review_id, ?, provider, owner, repo, pr_number
              FROM review_findings f
-             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+             WHERE finding_id=? AND review_id=?
+               AND provider=? AND owner=? AND repo=? AND pr_number=? AND outcome_source IS NOT 'feedback'
                AND observed_head=?
                AND (SELECT count(*) FROM judgment_slots s
                     WHERE s.provider=f.provider AND s.owner=f.owner
@@ -357,6 +362,10 @@ impl<T: Database> FindingStore for T {
         .bind(final_head_sha)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&key.pr.provider)
+        .bind(&key.pr.owner)
+        .bind(&key.pr.repo)
+        .bind(sql_id(key.pr.pr_number)?)
         .bind(final_head_sha)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .execute(self.pool())
@@ -367,12 +376,19 @@ impl<T: Database> FindingStore for T {
 
     #[inline]
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE review_findings SET comment_id=? WHERE finding_id=? AND review_id=?")
-            .bind(sql_id(comment_id)?)
-            .bind(&key.finding_id)
-            .bind(sql_id(key.review_id)?)
-            .execute(self.pool())
-            .await?;
+        sqlx::query(
+            "UPDATE review_findings SET comment_id=? WHERE finding_id=? AND review_id=?
+                                                       AND provider=? AND owner=? AND repo=? AND pr_number=?",
+        )
+        .bind(sql_id(comment_id)?)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(&key.pr.provider)
+        .bind(&key.pr.owner)
+        .bind(&key.pr.repo)
+        .bind(sql_id(key.pr.pr_number)?)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
@@ -390,7 +406,8 @@ impl<T: Database> FindingStore for T {
             "UPDATE review_findings SET reactions_positive=COALESCE(?, reactions_positive),
                      reactions_negative=COALESCE(?, reactions_negative),
                      thread_resolved=COALESCE(?, thread_resolved)
-                     WHERE finding_id=? AND review_id=? AND comment_id=?
+                     WHERE finding_id=? AND review_id=?
+                       AND provider=? AND owner=? AND repo=? AND pr_number=? AND comment_id=?
                      AND (outcome_source='feedback' OR observed_head IS ?)",
         )
         .bind(reactions.map(|(positive, _)| positive))
@@ -398,6 +415,10 @@ impl<T: Database> FindingStore for T {
         .bind(resolved)
         .bind(&row.finding.finding_id)
         .bind(sql_id(row.review_id)?)
+        .bind(&row.pr.provider)
+        .bind(&row.pr.owner)
+        .bind(&row.pr.repo)
+        .bind(sql_id(row.pr.pr_number)?)
         .bind(sql_id(id)?)
         .bind(&row.final_head_sha)
         .execute(self.pool())
@@ -417,13 +438,18 @@ impl<T: Database> FindingStore for T {
         if matches!(evaluation.outcome_source, EvaluationSource::LlmJudge) {
             sqlx::query(
                 "UPDATE judgment_slots SET outcome=?, reason=?, judged_at=?
-                 WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NULL",
+                 WHERE finding_id=? AND review_id=?
+                   AND provider=? AND owner=? AND repo=? AND pr_number=? AND final_head_sha=? AND outcome IS NULL",
             )
             .bind(evaluation.outcome)
             .bind(&evaluation.outcome_reason)
             .bind(evaluation.outcome_at)
             .bind(&key.finding_id)
             .bind(sql_id(key.review_id)?)
+            .bind(&key.pr.provider)
+            .bind(&key.pr.owner)
+            .bind(&key.pr.repo)
+            .bind(sql_id(key.pr.pr_number)?)
             .bind(&evaluation.final_head_sha)
             .execute(&mut *tx)
             .await?;
@@ -432,7 +458,8 @@ impl<T: Database> FindingStore for T {
         sqlx::query(
             "WITH saved AS (
                 SELECT outcome, reason, judged_at FROM judgment_slots
-                WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NOT NULL
+                WHERE finding_id=? AND review_id=?
+                  AND provider=? AND owner=? AND repo=? AND pr_number=? AND final_head_sha=? AND outcome IS NOT NULL
              )
              UPDATE review_findings SET
             outcome=COALESCE((SELECT outcome FROM saved), ?),
@@ -443,7 +470,8 @@ impl<T: Database> FindingStore for T {
                 WHEN observed_head=? THEN observed_state
                 WHEN final_head_sha=? AND pr_state_at_eval IS NOT NULL THEN pr_state_at_eval
                 ELSE ? END
-            WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+            WHERE finding_id=? AND review_id=?
+              AND provider=? AND owner=? AND repo=? AND pr_number=? AND outcome_source IS NOT 'feedback'
               AND (observed_head IS NULL OR observed_head=?)
               AND (final_head_sha IS ? OR final_head_sha IS ?)
               AND (final_head_sha IS NOT ? OR
@@ -453,6 +481,10 @@ impl<T: Database> FindingStore for T {
         )
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&key.pr.provider)
+        .bind(&key.pr.owner)
+        .bind(&key.pr.repo)
+        .bind(sql_id(key.pr.pr_number)?)
         .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome)
         .bind(evaluation.outcome_source)
@@ -464,6 +496,10 @@ impl<T: Database> FindingStore for T {
         .bind(&evaluation.pr_state_at_eval)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&key.pr.provider)
+        .bind(&key.pr.owner)
+        .bind(&key.pr.repo)
+        .bind(sql_id(key.pr.pr_number)?)
         .bind(&evaluation.final_head_sha)
         .bind(observed_final_head)
         .bind(&evaluation.final_head_sha)

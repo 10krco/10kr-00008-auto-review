@@ -248,6 +248,13 @@ pub struct AgentcoreServeArgs {
     )]
     pub idempotency_ttl_secs: u64,
 
+    /// DynamoDB table for durable AgentCore runs, findings and feedback.
+    #[arg(
+        long = "findings-dynamodb-table",
+        env = "AGENTCORE_FINDINGS_DYNAMODB_TABLE"
+    )]
+    pub findings_dynamodb_table: Option<String>,
+
     /// DynamoDB table for durable AgentCore review history.
     #[arg(
         long = "history-dynamodb-table",
