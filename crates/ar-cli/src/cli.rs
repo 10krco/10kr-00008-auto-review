@@ -14,6 +14,26 @@ pub enum OutcomeProvider {
     Github,
 }
 
+/// Limit the report to matching review runs.
+#[derive(Debug, clap::Args)]
+pub struct StatsArgs {
+    /// SQLite findings file. Defaults to `AR_FINDINGS_DB` or findings.db beside history.
+    #[arg(long)]
+    pub findings_db: Option<PathBuf>,
+    /// Emit a single JSON object.
+    #[arg(long)]
+    pub json: bool,
+    /// Repository host.
+    #[arg(long)]
+    pub provider: Option<OutcomeProvider>,
+    /// Repository owner/name.
+    #[arg(long, value_parser = parse_repo_scope)]
+    pub repo: Option<RepoScope>,
+    /// Include reviews posted in the last N days (for example 30d).
+    #[arg(long, value_parser = parse_days)]
+    pub since: Option<i64>,
+}
+
 /// Manual outcome evaluation.
 #[derive(Debug, Subcommand)]
 pub enum OutcomesCommand {
@@ -100,6 +120,9 @@ pub enum Command {
     /// Operational diagnostics commands.
     #[command(subcommand)]
     Ops(OpsCommand),
+
+    /// Report review volume, outcomes, reactions and cost from SQLite.
+    Stats(StatsArgs),
 
     /// Review-history maintenance commands.
     #[command(subcommand)]
@@ -1114,6 +1137,16 @@ fn parse_llm_omit_temperature(raw: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         _ => Err("LLM_OMIT_TEMPERATURE takes true/false, yes/no, on/off, or 1/0".to_owned()),
     }
+}
+
+/// Parse a positive number of days as seconds for SQLite Unix timestamps.
+fn parse_days(value: &str) -> Result<i64, String> {
+    value
+        .strip_suffix('d')
+        .and_then(|days| days.parse::<u32>().ok())
+        .filter(|days| *days > 0)
+        .map(|days| i64::from(days).saturating_mul(86_400))
+        .ok_or_else(|| "expected a positive number of days such as 30d".into())
 }
 
 /// Parse `--repo` as an `owner/repo` learning scope.

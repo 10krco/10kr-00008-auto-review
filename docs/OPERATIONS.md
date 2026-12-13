@@ -736,6 +736,19 @@ Validate locally:
 auto-review config validate .auto_review.yaml
 ```
 
+### Review statistics
+
+Run `auto-review stats --since 30d --repo owner/repo --provider forgejo --json`
+on a host with read access to the gateway's SQLite findings database.
+`--findings-db PATH` overrides `AR_FINDINGS_DB`. The default is `findings.db`
+beside the history file selected by `AR_HISTORY_DB` or the gateway default.
+The command opens an existing database read-only and needs no forge token.
+In-memory stores are process-local. DynamoDB reporting is deferred.
+
+A purge removes older reviews from future reports. Export a snapshot before
+cleanup if you need a longer reporting window. Run [outcome backfill](./CLI.md#backfill-finding-outcomes)
+for missed close events before interpreting [addressed rates](./CLI.md#review-statistics).
+
 ### 7.1.4 Purge old review-history rows
 
 Long-running deployments accumulate one row per PR ever
