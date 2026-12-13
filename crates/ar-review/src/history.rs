@@ -385,7 +385,7 @@ pub(super) async fn load(
             line,
             state,
         };
-        let position = (marker.anchor, marker.text, line, end);
+        let position = (marker.anchor, marker.text, line, end.or(line));
         by_id.insert(comment.id, position);
         let siblings = positions.entry(position).or_insert_with(Vec::new);
         record_occurrence(
@@ -479,11 +479,13 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
             .filter_map(|(index, prior)| {
                 let same_review = next.review.is_some() && next.review == prior.review;
                 let same_id = prior.marker.id == next.marker.id;
-                if same_review || (next.marker.line.is_some() && !same_id) {
-                    return None;
-                }
-                Some((
-                    message_text(prior.marker.content) == message,
+                // Equal fingerprints alone do not prove a repost. Legacy
+                // siblings can lack review IDs and share the same range.
+                let same_message =
+                    !message.is_empty() && message_text(prior.marker.content) == message;
+                let legacy_repeat = next.marker.line.is_none() && same_message;
+                (!same_review && (same_id || legacy_repeat)).then_some((
+                    same_message,
                     same_id,
                     index,
                 ))
