@@ -8,6 +8,7 @@ use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
+use crate::workspace_tools::check_relative_path;
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::markdown::{append_suggestion, escape_fences};
 use ar_prompts::validate::{shorten_message, shorten_title};
@@ -26,6 +27,13 @@ const REVIEW_BODY_MAX_BYTES: usize = 32 * 1024;
 
 /// Leave room in the rendered body for the verdict and findings.
 const WITHHELD_PATH_NOTICE_MAX_BYTES: usize = 4_096;
+
+/// Keep optional supporting context outside the stable thread identity.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const EVIDENCE_MARKER: &str = "\n\n<!-- auto-review:evidence v1 -->\n\n";
 
 /// Separate generated code from ordinary examples in the escaped prose.
 #[expect(
@@ -423,6 +431,7 @@ fn inline_comments<'finding>(
     let mut comments = Vec::new();
     for finding in selected {
         let mut comment = finding_to_comment(finding);
+        append_evidence(&mut comment.body, finding, posting.workspace, ranges);
         if let Some(code) = finding
             .suggestion
             .as_deref()
@@ -438,6 +447,48 @@ fn inline_comments<'finding>(
         comments.push(comment);
     }
     (comments, overflow)
+}
+
+/// Render only verified citations. A missing workspace file never falls back
+/// to the diff, which may still contain a deleted file or a symlink.
+fn append_evidence(
+    body: &mut String,
+    finding: &ReviewFinding,
+    workspace: Option<&Path>,
+    ranges: &RightSideRanges<'_>,
+) {
+    let mut opened = false;
+    for entry in finding.evidence.iter().take(3) {
+        let path = entry.path.as_str();
+        let line = entry.line;
+        if line == 0
+            || entry.note.chars().count() > 120
+            || path.contains(['`', '<', '>'])
+            || path.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let verified = match workspace {
+            // Four bytes fit any first UTF-8 scalar, including the newline on a blank line.
+            Some(root) => crate::read_file(root, path, Some(line), Some(line), 4)
+                .is_ok_and(|file| !file.content.is_empty()),
+            None => check_relative_path(path).is_ok() && ranges.proves_line(path, line),
+        };
+        if !verified {
+            continue;
+        }
+        if !opened {
+            body.push_str(EVIDENCE_MARKER);
+            body.push_str("<details><summary>Why this was flagged</summary>\n\n");
+            opened = true;
+        }
+        if writeln!(body, "- `{path}:{line}` — {}", overflow_cell(&entry.note)).is_err() {
+            return;
+        }
+    }
+    if opened {
+        body.push_str("\n</details>");
+    }
 }
 
 /// Keep model text on one row and outside the surrounding HTML.
@@ -914,6 +965,7 @@ mod tests {
     fn finding(severity: ReviewSeverity, line_start: u32, line_end: Option<u32>) -> ReviewFinding {
         ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: "src/x.rs".into(),
             line_start,
@@ -1239,6 +1291,7 @@ mod tests {
         let huge = "x".repeat(20_000);
         let finding = ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: "src/x.rs".into(),
             line_start: 1,

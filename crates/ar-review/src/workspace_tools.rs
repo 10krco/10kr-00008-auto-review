@@ -113,6 +113,9 @@ pub fn read_file(
     // indexer's per-file ceiling and covers any source file the
     // verifier would meaningfully read.
     if let Ok(meta) = fs::metadata(&resolved) {
+        if !meta.is_file() {
+            return Err(WorkspaceToolError::NotFound(rel_path.into()));
+        }
         if meta.len() > SCAN_FILE_MAX_BYTES {
             return Err(WorkspaceToolError::NotFound(format!(
                 "{rel_path} (exceeds {SCAN_FILE_MAX_BYTES} byte read cap)"
@@ -356,12 +359,12 @@ fn is_skipped_dirname(name: &str) -> bool {
     )
 }
 
-/// Return the canonical root and target after checking confinement and
-/// denying credential-like paths in both the requested and resolved forms.
-fn resolve_inside(
-    workspace_root: &Path,
-    rel_path: &str,
-) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
+/// Shared lexical checks also apply when only the PR patch is available.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn check_relative_path(rel_path: &str) -> Result<(), WorkspaceToolError> {
     let candidate = Path::new(rel_path);
     if candidate.is_absolute() {
         return Err(WorkspaceToolError::PathEscape(rel_path.into()));
@@ -377,7 +380,17 @@ fn resolve_inside(
     if is_credential_path(rel_path) {
         return Err(WorkspaceToolError::Denied(rel_path.into()));
     }
-    let joined = workspace_root.join(candidate);
+    Ok(())
+}
+
+/// Return the canonical root and target after checking confinement and
+/// denying credential-like paths in both the requested and resolved forms.
+fn resolve_inside(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
+    check_relative_path(rel_path)?;
+    let joined = workspace_root.join(rel_path);
     let canonical_root = workspace_root
         .canonicalize()
         .map_err(WorkspaceToolError::Io)?;

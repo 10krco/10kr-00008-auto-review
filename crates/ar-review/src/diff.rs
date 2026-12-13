@@ -66,6 +66,13 @@ impl RightSideRanges<'_> {
         })
     }
 
+    /// A visible postimage line proves that all earlier lines exist as well.
+    pub(super) fn proves_line(&self, path: &str, line: u32) -> bool {
+        self.0
+            .get(path)
+            .is_some_and(|hunks| hunks.iter().any(|hunk| line <= *hunk.range.end()))
+    }
+
     /// Validate against the exact reviewed patch, never a moving checkout.
     pub(super) fn suggestion_is_postable(&self, finding: &ar_prompts::ReviewFinding) -> bool {
         let Some(code) = finding.suggestion.as_deref() else {
@@ -348,6 +355,7 @@ mod tests {
         let ranges = super::right_side_ranges(patch);
         let mut finding = ar_prompts::ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: Some("new\ncontext\n".into()),
             path: "x".into(),
             line_start: 1,

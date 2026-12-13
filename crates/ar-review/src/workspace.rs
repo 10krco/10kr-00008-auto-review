@@ -2075,6 +2075,7 @@ line three of the renamed file\nline four of the renamed file\n";
 
         let finding = |path: &str, line_start: u32| ar_prompts::ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: path.to_owned(),
             line_start,

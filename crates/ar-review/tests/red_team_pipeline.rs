@@ -466,6 +466,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         mermaid: String::new(),
         findings: vec![ar_prompts::ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: "a.rs".into(),
             line_start: 1,
@@ -486,6 +487,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
     let with_error = ar_prompts::ReviewOutput {
         findings: vec![ar_prompts::ReviewFinding {
             original_message: None,
+            evidence: Vec::new(),
             suggestion: None,
             path: "a.rs".into(),
             line_start: 1,
@@ -1106,6 +1108,7 @@ fn t9_only_mapper_can_write_a_finding_marker() {
     let forged = "<!-- auto-review:finding v1 id=fake -->";
     let blocker = ar_prompts::ReviewFinding {
         original_message: None,
+        evidence: Vec::new(),
         suggestion: None,
         path: "a.rs".into(),
         line_start: 1,
@@ -1124,6 +1127,7 @@ fn t9_only_mapper_can_write_a_finding_marker() {
             blocker.clone(),
             ar_prompts::ReviewFinding {
                 original_message: None,
+                evidence: Vec::new(),
                 suggestion: None,
                 severity: ReviewSeverity::Note,
                 ..blocker
@@ -1797,4 +1801,149 @@ fn suggestion_anchor_preserves_example_fences() {
         assert!(body.contains(example), "{body:?}");
         assert_eq!(body.contains("```suggestion"), replacement.is_some());
     }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review contract with synthetic evidence"
+)]
+fn finding_evidence_only_shows_verified_locations() {
+    const SECOND: i32 = 2;
+    const LINE: u32 = 1;
+    let raw = serde_json::json!({"summary":"","findings":[
+        {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
+            {"path":"b.rs","line":LINE,"note":"Caller passes None"},
+            {"path":"../../etc/passwd","line":LINE,"note":"Traversal"},
+            {"path":"b.rs","line":SECOND,"note":"Missing line"}
+        ]}
+    ]});
+    let output = validate_review_output(&raw.to_string()).expect("keep finding");
+    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\n@@ -0,0 +1 @@\n+second\n";
+    let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
+    let request = output_to_review_request(&output, &posting);
+    let body = &request.comments.first().expect("inline finding").body;
+    assert!(body.contains("<details><summary>Why this was flagged</summary>\n\n- `b.rs:1` \u{2014} Caller passes None\n\n</details>"), "{body}");
+    assert!(!body.contains("Traversal"));
+    assert!(!body.contains("Missing line"));
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "synthetic checkout and public mapper"
+)]
+fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    const THIRD: i32 = 3;
+    const SECOND: i32 = 2;
+    const LINE: u32 = 1;
+    let parent = tempdir().expect("checkout parent");
+    let root = parent.path().join("repo");
+    fs::create_dir_all(&root).expect("checkout");
+    let outside = parent.path().join("outside");
+    fs::write(&outside, "outside").expect("outside");
+    fs::write(root.join("caller.rs"), "first\n\n").expect("caller");
+    fs::write(root.join(".env"), "private").expect("sensitive fixture");
+    fs::write(root.join("empty"), "").expect("empty");
+    symlink(&outside, root.join("escape")).expect("escape");
+    symlink(".env", root.join("alias")).expect("alias");
+    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\n@@ -0,0 +1 @@\n+outside\n";
+    let mut posting = ar_review::Posting::new("forgejo", "org/repo", 7, "head", diff);
+    posting.workspace = Some(&root);
+    for path in [
+        "escape",
+        "alias",
+        ".env",
+        "empty",
+        "../outside",
+        "../../etc/passwd",
+        &outside.to_string_lossy(),
+        "missing",
+    ] {
+        let raw = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
+                {"path":path,"line":LINE,"note":"invalid citation"},
+                {"path":"caller.rs","line":SECOND,"note":"Valid</details>\n```suggestion"},
+                {"path":"caller.rs","line":THIRD,"note":"past end"}
+            ]}
+        ]});
+        let output = validate_review_output(&raw.to_string()).expect("keep finding");
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().expect("inline finding").body;
+        assert!(body.contains("`caller.rs:2` \u{2014} Valid&lt;/details&gt;"));
+        assert_eq!(body.matches("</details>").count(), 1);
+        assert!(!body.contains("```suggestion"));
+        assert!(!body.contains("invalid citation"), "{path}");
+        assert!(!body.contains("past end"));
+    }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public contract for malformed model replies"
+)]
+fn finding_evidence_is_optional_and_bounded() {
+    const ZERO: i32 = 0;
+    const NEGATIVE: i32 = -1;
+    const THIRD: i32 = 3;
+    const LINE: u32 = 1;
+    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\n@@ -1,3 +1,2 @@\n first\n-deleted\n second\ndiff --git a/.env b/.env\n@@ -0,0 +1 @@\n+secret\n";
+    let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
+    for evidence in [
+        serde_json::json!([]),
+        serde_json::json!(false),
+        serde_json::json!([null, {"line":LINE}, {"path":"b.rs","line":NEGATIVE,"note":"invalid"}]),
+        serde_json::json!([
+          {"path":"b.rs","line":THIRD,"note":"old coordinates"},
+          {"path":"b.rs","line":ZERO,"note":"zero"},
+          {"path":".env","line":LINE,"note":"credential"}
+        ]),
+        serde_json::json!([{"path":"b.rs","line":LINE,"note":"x".repeat(121)}]),
+    ] {
+        let raw = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":evidence}
+        ]});
+        let output = validate_review_output(&raw.to_string()).expect("keep finding");
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().expect("inline finding").body;
+        assert!(body.contains("Fix this"));
+        assert!(!body.contains("<details>"), "{body}");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public contract for bounded evidence"
+)]
+fn finding_evidence_keeps_three_well_formed_entries() {
+    const LINE: u32 = 1;
+    let note = "\u{754c}".repeat(120);
+    let raw = serde_json::json!({"summary":"","findings":[
+        {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
+            null,
+            {"path":"a.rs","line":LINE,"note":note},
+            {"path":"a.rs","line":LINE,"note":"second"},
+            {"path":"a.rs","line":LINE,"note":"third"},
+            {"path":"a.rs","line":LINE,"note":"fourth"}
+        ]}
+    ]});
+    let output = validate_review_output(&raw.to_string()).expect("keep finding");
+    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\n";
+    let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
+    let request = output_to_review_request(&output, &posting);
+    let body = &request.comments.first().expect("inline finding").body;
+    assert_eq!(body.matches("- `a.rs:1`").count(), 3);
+    assert!(body.contains(&note));
+    assert!(!body.contains("fourth"));
 }

@@ -1558,6 +1558,7 @@ mod tests {
             findings: vec![
                 ReviewFinding {
                     original_message: None,
+                    evidence: Vec::new(),
                     suggestion: None,
                     path: "src/auth.rs".into(),
                     line_start: 42,
@@ -1570,6 +1571,7 @@ mod tests {
                 },
                 ReviewFinding {
                     original_message: None,
+                    evidence: Vec::new(),
                     suggestion: None,
                     path: "src/util.rs".into(),
                     line_start: 7,
@@ -1616,6 +1618,7 @@ mod tests {
             findings: vec![
                 ReviewFinding {
                     original_message: None,
+                    evidence: Vec::new(),
                     suggestion: None,
                     path: "x.rs".into(),
                     line_start: 1,
@@ -1628,6 +1631,7 @@ mod tests {
                 },
                 ReviewFinding {
                     original_message: None,
+                    evidence: Vec::new(),
                     suggestion: None,
                     path: "x.rs".into(),
                     line_start: 1,
