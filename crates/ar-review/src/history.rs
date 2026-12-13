@@ -381,36 +381,32 @@ pub(super) async fn load(
                     None => runs.len() == 1 && unique.get(marker.id) == Some(&true),
                 }),
             });
-        let outcome = stored.map(|row| row.outcome.as_str());
-        let stored_line = stored.map(|row| u64::from(row.finding.line_start));
-        let line = comment.line.or(stored_line).or(marker.line);
-        let end = comment.line_end.or_else(|| {
-            let original = stored_line.or(marker.line)?;
-            let last = stored
-                .and_then(|row| row.finding.line_end.map(u64::from))
-                .or(marker.end)?;
-            line?.checked_add(last.checked_sub(original)?)
-        });
-        let state = disposition(outcome, marker.content);
-        let report = Report {
-            end,
-            id: comment.id,
-            line,
-            state,
-        };
+        let report = positioned_report(comment, &marker, stored);
+        let line = report.line;
+        let end = report.end;
         let position = (marker.anchor, marker.text, line, end.or(line));
         by_id.insert(comment.id, position);
-        let siblings = positions.entry(position).or_insert_with(Vec::new);
-        record_occurrence(
-            siblings,
-            Occurrence {
-                marker,
-                report,
-                review: comment
-                    .review_id
-                    .or_else(|| stored.map(|row| row.review_id)),
-            },
-        );
+        let next = Occurrence {
+            marker,
+            report,
+            review: comment
+                .review_id
+                .or_else(|| stored.map(|row| row.review_id)),
+        };
+        let siblings = positions.entry(position).or_default();
+        if let Some(index) = repost_index(siblings, &next) {
+            siblings.remove(index);
+            siblings.push(next);
+            continue;
+        }
+        if next.marker.history_unavailable && next.marker.predecessor.is_none() && line.is_some() {
+            if let Some(unknown) =
+                positions.get_mut(&(next.marker.anchor, next.marker.text, None, None))
+            {
+                reconcile_positionless(unknown, &next);
+            }
+        }
+        positions.entry(position).or_default().push(next);
     }
     let mut current: Vec<_> = positions.into_values().flatten().collect();
     current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
@@ -483,9 +479,25 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
         .push(report);
 }
 
+/// Only a unique prose match can link an outage repost to an older
+/// report for which neither the host nor the store supplies a line.
+fn reconcile_positionless(unknown: &mut Vec<Occurrence<'_>>, next: &Occurrence<'_>) {
+    let message = message_text(next.marker.content);
+    let mut matches = unknown.iter().enumerate().filter(|&(_, prior)| {
+        (next.review.is_none() || prior.review != next.review)
+            && !message.is_empty()
+            && message_text(prior.marker.content) == message
+    });
+    if let Some((index, _)) = matches.next() {
+        if matches.next().is_none() {
+            unknown.remove(index);
+        }
+    }
+}
+
 /// Infer a legacy repost only for the same fingerprints and location.
 /// Distinct siblings can share an anchor even without host review IDs.
-fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
+fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<usize> {
     // Without any position evidence, count an unlinked legacy report
     // only once across reviews. Distinct siblings within one review
     // are known to represent separate occurrences.
@@ -513,8 +525,33 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
             })
             .max();
         if let Some((_, _, index)) = predecessor {
-            siblings.remove(index);
+            return Some(index);
         }
     }
-    siblings.push(next);
+    None
+}
+
+/// Retain the stored range when the host omits all or part of it.
+fn positioned_report(
+    comment: &ar_forge::InlineReviewComment,
+    marker: &Marker<'_>,
+    stored: Option<&StoredFinding>,
+) -> Report {
+    let outcome = stored.map(|row| row.outcome.as_str());
+    let stored_line = stored.map(|row| u64::from(row.finding.line_start));
+    let line = comment.line.or(stored_line).or(marker.line);
+    let end = comment.line_end.or_else(|| {
+        let original = stored_line.or(marker.line)?;
+        let last = stored
+            .and_then(|row| row.finding.line_end.map(u64::from))
+            .or(marker.end)?;
+        line?.checked_add(last.checked_sub(original)?)
+    });
+    let state = disposition(outcome, marker.content);
+    Report {
+        end,
+        id: comment.id,
+        line,
+        state,
+    }
 }
