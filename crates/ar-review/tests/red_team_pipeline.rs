@@ -1750,3 +1750,51 @@ fn deletion_suggestion_has_no_blank_content_line() {
         assert!(body.contains(block), "{body:?} should contain {block:?}");
     }
 }
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public review contract")]
+#[expect(clippy::unwrap_used, reason = "one valid inline finding per fixture")]
+fn suggestion_anchor_requires_an_edit() {
+    let posting = ar_review::Posting::new(
+        "github",
+        "org/repo",
+        7,
+        "abcdef",
+        "diff --git a/a.rs b/a.rs\n@@ -1 +1,2 @@\n existing();\n+debug();\n",
+    );
+    let start: u32 = 1;
+    for (end, expected) in [(start, false), (2, true)] {
+        let json = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":start,"line_end":end,"severity":"error","message":"Fix it","suggestion":"fixed();"}
+        ]});
+        let output = validate_review_output(&json.to_string()).unwrap();
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().unwrap().body;
+        assert_eq!(body.contains("```suggestion"), expected, "{body:?}");
+    }
+}
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public review contract")]
+#[expect(clippy::unwrap_used, reason = "one valid inline finding per fixture")]
+fn suggestion_anchor_preserves_example_fences() {
+    let posting = ar_review::Posting::new(
+        "github",
+        "org/repo",
+        7,
+        "abcdef",
+        "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+debug();\n",
+    );
+    let start: u32 = 1;
+    let example = "```rust\nlet x = *ptr;\n```";
+    for replacement in [None, Some("fixed();")] {
+        let json = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":start,"severity":"error","message":format!("Example\n{example}"),"suggestion":replacement}
+        ]});
+        let output = validate_review_output(&json.to_string()).unwrap();
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().unwrap().body;
+        assert!(body.contains(example), "{body:?}");
+        assert_eq!(body.contains("```suggestion"), replacement.is_some());
+    }
+}

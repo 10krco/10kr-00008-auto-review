@@ -37,9 +37,17 @@ pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, Vec<RightHunk<
 /// Actual postimage lines, preserving context and indentation.
 struct RightHunk<'diff> {
     /// Lines numbered by the hunk header.
-    lines: Vec<&'diff str>,
+    lines: Vec<RightLine<'diff>>,
     /// Inclusive file coordinates.
     range: RangeInclusive<u32>,
+}
+
+/// Keep surrounding context for comparison without making it an edit.
+struct RightLine<'diff> {
+    /// Whether the patch introduces this line.
+    added: bool,
+    /// Postimage content without the patch marker.
+    text: &'diff str,
 }
 
 impl RightSideRanges<'_> {
@@ -88,9 +96,11 @@ impl RightSideRanges<'_> {
                     let bytes = current
                         .iter()
                         .fold(current.len().saturating_sub(1), |size, line| {
-                            size.saturating_add(line.len())
+                            size.saturating_add(line.text.len())
                         });
-                    bytes <= 4096 && !current.iter().copied().eq(code.lines())
+                    bytes <= 4096
+                        && current.iter().any(|line| line.added)
+                        && !current.iter().map(|line| line.text).eq(code.lines())
                 })
         })
     }
@@ -130,9 +140,15 @@ fn right_hunk(hunk: &str) -> Option<RightHunk<'_>> {
         .take_while(|line| line.is_empty() || line.starts_with(['+', '-', ' ', '\\']))
         .filter_map(|line| {
             if line.is_empty() {
-                Some(line)
+                Some(RightLine {
+                    text: line,
+                    added: false,
+                })
             } else {
-                line.strip_prefix(['+', ' '])
+                line.strip_prefix(['+', ' ']).map(|text| RightLine {
+                    text,
+                    added: line.starts_with('+'),
+                })
             }
         })
         .take(usize::try_from(declared).ok()?)
@@ -357,6 +373,8 @@ mod tests {
         finding.line_end = Some(1);
         assert!(!ranges.suggestion_is_postable(&finding));
         finding.line_end = None;
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.line_start = 1;
         assert!(ranges.suggestion_is_postable(&finding));
         finding.side = ar_prompts::FindingSide::Old;
         assert!(!ranges.suggestion_is_postable(&finding));

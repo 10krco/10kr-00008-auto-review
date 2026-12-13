@@ -95,7 +95,8 @@ under **Non-blocking suggestions** in the review summary, so they do not
 create conversations that the repository requires you to resolve.
 
 An inline comment can include a suggested replacement for the highlighted
-lines. Review the code before applying it on GitHub or Forgejo v18 and later.
+lines when the range includes an added line. Review the code before
+applying it on GitHub or Forgejo v18 and later.
 Earlier Forgejo versions show a plain code block you can copy manually.
 If the bot cannot confirm the Forgejo version, multi-line replacements
 also appear as plain code so they cannot apply to just the first line.
