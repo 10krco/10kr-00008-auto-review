@@ -165,6 +165,8 @@ pub(super) struct Marker<'body> {
     pub content: &'body str,
     /// Run-specific identity.
     pub id: &'body str,
+    /// Earlier host comment superseded by this repost.
+    pub predecessor: Option<u64>,
     /// Normalized headline fingerprint.
     pub text: &'body str,
 }
@@ -286,9 +288,17 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
             .iter()
             .all(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
+        let prose = content.strip_suffix(&feedback_hint(id)).unwrap_or(content);
+        let link = prose
+            .rsplit_once("\n\n<!-- auto-review:replaces v1 comment=")
+            .and_then(|(text_body, value)| {
+                let previous = value.strip_suffix(" -->")?.parse::<u64>().ok()?;
+                Some((text_body, previous))
+            });
         return Some(Marker {
             anchor,
-            content: content.strip_suffix(&feedback_hint(id)).unwrap_or(content),
+            content: link.map_or(prose, |entry| entry.0),
+            predecessor: link.map(|entry| entry.1),
             id,
             text,
         });
@@ -504,6 +514,13 @@ fn inline_comments<'finding>(
         }
         if labels.uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
+        }
+        if let Some(entry) = labels.predecessors.iter().find(|entry| &entry.0 == finding) {
+            comment
+                .body
+                .push_str("\n\n<!-- auto-review:replaces v1 comment=");
+            comment.body.push_str(&entry.1.to_string());
+            comment.body.push_str(" -->");
         }
         mapped
             .posted

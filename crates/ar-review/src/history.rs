@@ -62,6 +62,8 @@ pub(super) struct History {
 pub(super) struct Annotations {
     /// Candidates already reported and still open.
     pub deduplicated: Vec<ReviewSeverity>,
+    /// Host comment replaced by each repost, including dismissed reports.
+    pub predecessors: Vec<(ReviewFinding, u64)>,
     /// Candidates matching addressed findings.
     pub reappeared: Vec<ReviewFinding>,
     /// Candidates the verifier could not confirm.
@@ -137,8 +139,11 @@ impl History {
 
 impl Annotations {
     /// Apply a single matched report without changing its fingerprint.
-    fn keep(&mut self, finding: &ReviewFinding, state: State) -> bool {
-        match state {
+    fn keep(&mut self, finding: &ReviewFinding, report: Report) -> bool {
+        if !matches!(report.state, State::Open) {
+            self.predecessors.push((finding.clone(), report.id));
+        }
+        match report.state {
             State::Open => {
                 self.deduplicated.push(finding.severity);
                 false
@@ -157,11 +162,11 @@ fn claim(
     reports: Option<&Vec<Report>>,
     line: Option<u64>,
     used: &mut HashSet<u64>,
-) -> Option<State> {
+) -> Option<Report> {
     reports?
         .iter()
         .find(|report| (line.is_none() || line == report.line) && used.insert(report.id))
-        .map(|report| report.state)
+        .copied()
 }
 
 /// Absent records fall back to visible marker state.
@@ -222,8 +227,15 @@ pub(super) async fn load(
             .or_insert(true);
         reports.push((comment, marker));
     }
+    let retired: HashSet<_> = reports
+        .iter()
+        .filter_map(|entry| entry.1.predecessor.filter(|id| *id < entry.0.id))
+        .collect();
     let mut positions = HashMap::new();
     for (comment, marker) in reports.into_iter().rev() {
+        if retired.contains(&comment.id) {
+            continue;
+        }
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
         let outcome = rows
@@ -300,6 +312,11 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
 /// Replace only the occurrence reposted by a later review. Prefer an
 /// unchanged title, then a previously retired finding at this location.
 fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
+    // A linked repost has already retired its exact predecessor.
+    if next.marker.predecessor.is_some() {
+        siblings.push(next);
+        return;
+    }
     let previous = siblings
         .iter()
         .enumerate()
