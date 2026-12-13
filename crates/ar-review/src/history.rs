@@ -1,16 +1,18 @@
 //! Match new candidates against the bot's earlier inline findings.
 
 use crate::mapping::{
-    finding_fingerprints, finding_to_comment, parse_marker, unique_findings, Marker,
-    EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
+    finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
+    REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
 };
 use crate::pipeline::ReviewArgs;
 use crate::scope::posted_range;
 use alloc::collections::VecDeque;
+use ar_forge::DiffSide;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
-use ar_prompts::{ReviewFinding, ReviewSeverity};
+use ar_prompts::{FindingSide, ReviewFinding, ReviewSeverity};
 use core::cmp::{Ordering, Reverse};
+use core::mem::take;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
@@ -47,6 +49,8 @@ struct Report {
     id: u64,
     /// One-based start line, when known.
     line: Option<u64>,
+    /// Coordinate side supplied by the host, absent for projected ranges.
+    side: Option<DiffSide>,
     /// Current disposition of the occurrence.
     state: State,
 }
@@ -97,7 +101,8 @@ impl History {
     /// Prefer the original position to a copy of the code elsewhere.
     fn choices(
         &self,
-        (line, end): (u64, u64),
+        projected: (u64, u64),
+        original: Option<(u64, u64)>,
         pair: &(String, String),
         message: &str,
     ) -> Vec<Choice> {
@@ -106,22 +111,29 @@ impl History {
         let title = self.texts.get(&pair.1);
         let mut choices = Vec::new();
         let mut seen = HashSet::new();
-        for (tier, (reports, position)) in [
-            (exact, Some(line)),
-            (anchor, Some(line)),
-            (exact, None),
-            (anchor, None),
-            (title, Some(line)),
-            (title, None),
+        for (tier, (reports, positioned)) in [
+            (exact, true),
+            (anchor, true),
+            (exact, false),
+            (anchor, false),
+            (title, true),
+            (title, false),
         ]
         .into_iter()
         .enumerate()
         {
             for report in reports.into_iter().flatten() {
-                if (position.is_none() || position == report.line) && seen.insert(report.id) {
+                let coordinates = match report.side {
+                    Some(DiffSide::Old) => original,
+                    Some(DiffSide::New) if original.is_some() => None,
+                    _ => Some(projected),
+                };
+                let on_line = coordinates.is_some_and(|(line, _)| report.line == Some(line));
+                if (!positioned || on_line) && seen.insert(report.id) {
                     choices.push(Choice {
-                        same_range: report.line == Some(line)
-                            && report.end.or(report.line) == Some(end),
+                        same_range: on_line
+                            && coordinates
+                                .is_some_and(|(_, end)| report.end.or(report.line) == Some(end)),
                         same_message: self
                             .messages
                             .get(&report.id)
@@ -150,8 +162,13 @@ impl History {
             findings.retain(fallback);
             return;
         }
-        // An occurrence that cannot be posted must never consume a report.
-        *findings = unique_findings(findings).cloned().collect();
+        // Suppress only exact copies here. The mapper can combine
+        // suggestions by prose after we know which ones are still new.
+        for finding in take(findings) {
+            if !findings.contains(&finding) {
+                findings.push(finding);
+            }
+        }
         labels.reserved_ids.clone_from(&self.ids);
         // Canonical order breaks otherwise equivalent ties independently
         // of the order in which the model returned candidates.
@@ -164,6 +181,10 @@ impl History {
                         let (line, end) = posted_range(diff, finding);
                         (u64::from(line), u64::from(end.unwrap_or(line)))
                     },
+                    (finding.side == FindingSide::Old).then_some((
+                        u64::from(finding.line_start),
+                        u64::from(finding.line_end.unwrap_or(finding.line_start)),
+                    )),
                     finding_fingerprints(diff, args.workspace_path, finding),
                     finding_to_comment(finding).body,
                     index,
@@ -172,8 +193,11 @@ impl History {
             .collect();
         candidates.sort_unstable();
         let mut matching = Matching::default();
-        for (line, pair, body, index) in candidates {
-            matching.claim(index, self.choices(line, &pair, message_text(&body)));
+        for (line, original, pair, body, index) in candidates {
+            matching.claim(
+                index,
+                self.choices(line, original, &pair, message_text(&body)),
+            );
         }
         let mut matches = (0..findings.len())
             .map(|index| matching.selected.get(&index).map(|choice| choice.report));
@@ -649,6 +673,7 @@ fn positioned_report(
         end,
         id: comment.id,
         line,
+        side: comment.line.and(comment.side),
         state,
     }
 }

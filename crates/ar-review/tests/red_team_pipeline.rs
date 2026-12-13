@@ -98,6 +98,14 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum DiffScenario {
+    #[default]
+    Standard,
+    TwoDeletions,
+    TwoFiles,
+}
+
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
@@ -109,6 +117,7 @@ struct RecordingHost {
     issue_comments: Mutex<usize>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    scenario: DiffScenario,
     stale: Option<bool>,
     unavailable_on_head: Option<&'static str>,
 }
@@ -174,6 +183,15 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<String, ar_forge::HostError> {
+        if self.scenario == DiffScenario::TwoDeletions {
+            return Ok(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1 @@\n-old\n-old\n+new\n"
+                    .to_owned(),
+            );
+        }
+        if self.scenario == DiffScenario::TwoFiles {
+            return Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/b.rs b/src/b.rs\n@@ -1 +1 @@\n-old\n+another\n".to_owned());
+        }
         if self.changed_code && self.duplicate_lines {
             return Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,3 @@\n-old\n+edited\n+edited\n+modified\n".to_owned());
         }
@@ -222,7 +240,7 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::ChangedFile>, ar_forge::HostError> {
-        Ok(vec![ar_forge::ChangedFile {
+        let primary = ar_forge::ChangedFile {
             filename: "src/lib.rs".to_owned(),
             status: "modified".to_owned(),
             additions: Some(1),
@@ -230,7 +248,15 @@ impl ar_review::ReviewHost for RecordingHost {
             changes: 2,
             patch: None,
             previous_filename: None,
-        }])
+        };
+        if self.scenario == DiffScenario::TwoFiles {
+            let other = ar_forge::ChangedFile {
+                filename: "src/b.rs".to_owned(),
+                ..primary.clone()
+            };
+            return Ok(vec![primary, other]);
+        }
+        Ok(vec![primary])
     }
 
     async fn list_inline_review_comments(
@@ -2326,6 +2352,92 @@ async fn repeated_findings_use_current_severity_even_for_resolved_conversations(
         assert_eq!(review.comments.len(), 0);
         assert_eq!(review.event, event);
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "a fresh warning shares prose with a prior blocker"
+)]
+async fn repeated_findings_keep_distinct_suggestions_in_either_order() {
+    let line: u32 = 1;
+    let candidate = |path: &str, severity: &str| serde_json::json!({"path":path,"line_start":line,"severity":severity,"category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate("src/lib.rs", "error")]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    for paths in [["src/lib.rs", "src/b.rs"], ["src/b.rs", "src/lib.rs"]] {
+        let mut prior = with_inline("bot", original.clone(), Some(1));
+        prior.scenario = DiffScenario::TwoFiles;
+        let (result, outcome, _, _) = submit_with_history(
+            "",
+            paths.map(|path| candidate(path, "warning")).to_vec(),
+            prior,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.deduplicated_count, 1, "{paths:?}");
+        let review = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0);
+        assert!(review.body.contains("src/b.rs:1"), "{}", review.body);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "old-side host coordinates distinguish adjacent deletions"
+)]
+async fn repeated_findings_distinguish_deleted_lines_at_the_same_gap() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"side":"old","severity":"error","category":"correctness","title":"Original","message":format!("Defect {line}")});
+    let host = RecordingHost {
+        scenario: DiffScenario::TwoDeletions,
+        ..RecordingHost::default()
+    };
+    let (mut recovered, _, _, _) =
+        submit_with_history("", vec![candidate(1), candidate(2)], host, None).await;
+    let comments = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 2);
+    for comment in comments {
+        let line = u64::from(comment.old_position.expect("old"));
+        let body = if line == 2 {
+            format!("\u{2705} **Addressed in abc1234**\n\n{}", comment.body)
+        } else {
+            comment.body
+        };
+        let mut entry = with_inline("bot", body, Some(1)).inline.remove(0);
+        entry.id = line;
+        entry.line = Some(line);
+        entry.side = Some(ar_forge::DiffSide::Old);
+        recovered.inline.push(entry);
+    }
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(2)], recovered, None).await;
+    assert_eq!(outcome.deduplicated_count, 0);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0);
+    assert_eq!(posted.old_position, Some(2));
+    assert!(posted.body.contains("reappeared"));
 }
 
 #[tokio::test]
