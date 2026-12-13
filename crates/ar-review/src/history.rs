@@ -2,12 +2,13 @@
 
 use crate::mapping::{finding_fingerprints, parse_marker, Marker};
 use crate::pipeline::ReviewArgs;
+use alloc::collections::VecDeque;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio::time::timeout;
 
 /// How to handle a repeat of a previous report.
@@ -90,46 +91,47 @@ impl History {
             findings.retain(fallback);
             return;
         }
-        let mut used = HashSet::new();
-        let mut candidates: Vec<_> = findings
+        let candidates: Vec<_> = findings
             .iter()
             .map(|finding| {
-                let pair = finding_fingerprints(diff, args.workspace_path, finding);
-                let line = u64::from(finding.line_start);
-                let matched = claim(self.pairs.get(&pair), Some(line), &mut used);
-                (pair, line, matched)
+                (
+                    finding_fingerprints(diff, args.workspace_path, finding),
+                    u64::from(finding.line_start),
+                )
             })
             .collect();
-        // A reworded finding at the known position takes precedence over
-        // a new copy of the original code and title on another line.
-        for candidate in &mut candidates {
-            let pair = &candidate.0;
-            if candidate.2.is_none() {
-                candidate.2 = claim(self.anchors.get(&pair.0), Some(candidate.1), &mut used);
-            }
-        }
-        for candidate in &mut candidates {
-            if candidate.2.is_none() {
-                candidate.2 = claim(self.pairs.get(&candidate.0), None, &mut used);
-            }
-        }
-        for (index, by_anchor, same_line) in [
-            (&self.anchors, true, false),
-            (&self.texts, false, true),
-            (&self.texts, false, false),
+        let mut matching = Matching::default();
+        // Prefer the original position to a copy of the code elsewhere.
+        // Keep equally strong alternatives available for later ties.
+        for tier in [
+            Tier::PairAtLine,
+            Tier::AnchorAtLine,
+            Tier::Pair,
+            Tier::Anchor,
+            Tier::TitleAtLine,
+            Tier::Title,
         ] {
-            for candidate in &mut candidates {
+            for (index, candidate) in candidates.iter().enumerate() {
                 let pair = &candidate.0;
-                let key = if by_anchor { &pair.0 } else { &pair.1 };
-                if candidate.2.is_none() {
-                    candidate.2 =
-                        claim(index.get(key), same_line.then_some(candidate.1), &mut used);
+                let line = candidate.1;
+                let (reports, position) = match tier {
+                    Tier::PairAtLine => (self.pairs.get(pair), Some(line)),
+                    Tier::AnchorAtLine => (self.anchors.get(&pair.0), Some(line)),
+                    Tier::Pair => (self.pairs.get(pair), None),
+                    Tier::Anchor => (self.anchors.get(&pair.0), None),
+                    Tier::TitleAtLine => (self.texts.get(&pair.1), Some(line)),
+                    Tier::Title => (self.texts.get(&pair.1), None),
+                };
+                if let Some(options) = reports {
+                    if !matching.selected.contains_key(&index) {
+                        matching.claim(index, options, position);
+                    }
                 }
             }
         }
-        let mut matches = candidates.into_iter();
+        let mut matches = (0..candidates.len()).map(|index| matching.selected.get(&index).copied());
         findings.retain(|finding| {
-            let Some((_, _, Some(state))) = matches.next() else {
+            let Some(Some(state)) = matches.next() else {
                 return fallback(finding);
             };
             labels.keep(finding, state)
@@ -157,16 +159,71 @@ impl Annotations {
     }
 }
 
-/// Take the newest unassigned report for this fingerprint.
-fn claim(
-    reports: Option<&Vec<Report>>,
-    line: Option<u64>,
-    used: &mut HashSet<u64>,
-) -> Option<Report> {
-    reports?
-        .iter()
-        .find(|report| (line.is_none() || line == report.line) && used.insert(report.id))
-        .copied()
+/// Match strength used to rank alternatives.
+enum Tier {
+    /// Same code.
+    Anchor,
+    /// Reworded at the same position.
+    AnchorAtLine,
+    /// Both fingerprints after moving.
+    Pair,
+    /// Both fingerprints at the original position.
+    PairAtLine,
+    /// Same title after moving.
+    Title,
+    /// Same title at the original position.
+    TitleAtLine,
+}
+
+/// One-to-one assignment with alternatives of equal strength.
+#[derive(Default)]
+struct Matching<'history> {
+    /// Equally strong choices for each candidate.
+    options: HashMap<usize, (&'history [Report], Option<u64>)>,
+    /// Report ID to assigned candidate index.
+    owners: HashMap<u64, usize>,
+    /// Candidate index to assigned report.
+    selected: HashMap<usize, Report>,
+}
+
+impl<'history> Matching<'history> {
+    /// Breadth-first search prefers free reports, then the fewest
+    /// reassignments. No existing match can drop to a weaker tier.
+    fn claim(&mut self, index: usize, reports: &'history [Report], line: Option<u64>) {
+        self.options.insert(index, (reports, line));
+        let mut pending = VecDeque::from([index]);
+        let mut parents = HashMap::new();
+        while let Some(current) = pending.pop_front() {
+            let Some(&(choices, position)) = self.options.get(&current) else {
+                continue;
+            };
+            for report in choices {
+                if position.is_some() && position != report.line {
+                    continue;
+                }
+                if let Some(&owner) = self.owners.get(&report.id) {
+                    parents.entry(owner).or_insert_with(|| {
+                        pending.push_back(owner);
+                        current
+                    });
+                    continue;
+                }
+                let mut candidate = current;
+                let mut next = *report;
+                loop {
+                    self.owners.insert(next.id, candidate);
+                    let Some(prior) = self.selected.insert(candidate, next) else {
+                        return;
+                    };
+                    let Some(&parent) = parents.get(&candidate) else {
+                        return;
+                    };
+                    candidate = parent;
+                    next = prior;
+                }
+            }
+        }
+    }
 }
 
 /// Absent records fall back to visible marker state.
@@ -320,7 +377,10 @@ fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurre
     if next.marker.predecessor.is_none() {
         if let Some(index) = siblings
             .iter()
-            .rposition(|prior| next.review.is_none() || prior.review != next.review)
+            .rposition(|prior| match (prior.review, next.review) {
+                (Some(before), Some(after)) => before != after,
+                _ => next.report.line.is_some(),
+            })
         {
             siblings.remove(index);
         }
