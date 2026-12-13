@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.10.0] - 2026-12-13
+
+### Added
+
+- *(forge)* sample finding reactions at close
+- *(cli)* report review volume, outcomes and costs from SQLite
+- *(index)* persist AgentCore findings and feedback in DynamoDB
+- *(agentcore)* evaluate findings on pull request close
+- *(cli)* adjudicate unlisted Martian findings
+- *(review)* filter findings by repository category settings
+- *(review)* cap inline comments and summarize overflow
+
+### Fixed
+
+- *(chat)* use host-neutral wording in chat prompts and replies
+
+### Other
+
+- Enable automatic approvals in auto_review 1.9 (#393)
+
 ## [1.9.0] - 2026-12-12
 
 ### Added
