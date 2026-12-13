@@ -36,7 +36,7 @@ pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, RightFile<'dif
 
 /// Git may present a symlink target or submodule object ID as a line.
 struct RightFile<'diff> {
-    /// Postimage lines are potential evidence unless Git indicates a non-file mode.
+    /// A mode-less patch cannot distinguish a regular file from a symlink.
     allows_evidence: bool,
     /// Keep the original ranges available for comment placement.
     hunks: Vec<RightHunk<'diff>>,
@@ -140,7 +140,7 @@ pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
                 .skip(1)
                 .filter_map(right_hunk)
                 .collect();
-            let allows_evidence = !section
+            let allows_evidence = section
                 .lines()
                 .take_while(|line| !line.starts_with("@@ "))
                 .any(|line| {
@@ -152,7 +152,7 @@ pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
                                 .split_once(' ')
                                 .map(|(_, mode)| mode)
                         });
-                    matches!(mode, Some("120000" | "160000"))
+                    matches!(mode, Some("100644" | "100755"))
                 });
             files.insert(
                 path,

@@ -1820,7 +1820,7 @@ fn finding_evidence_only_shows_verified_locations() {
         ]}
     ]});
     let output = validate_review_output(&raw.to_string()).expect("keep finding");
-    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\n@@ -0,0 +1 @@\n+second\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+second\n";
     let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
     let request = output_to_review_request(&output, &posting);
     let body = &request.comments.first().expect("inline finding").body;
@@ -1854,7 +1854,7 @@ fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
     fs::write(root.join("empty"), "").expect("empty");
     symlink(&outside, root.join("escape")).expect("escape");
     symlink(".env", root.join("alias")).expect("alias");
-    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\n@@ -0,0 +1 @@\n+outside\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\n@@ -0,0 +1 @@\n+outside\n";
     let mut posting = ar_review::Posting::new("forgejo", "org/repo", 7, "head", diff);
     posting.workspace = Some(&root);
     for path in [
@@ -1896,7 +1896,7 @@ fn finding_evidence_is_optional_and_bounded() {
     const NEGATIVE: i32 = -1;
     const THIRD: i32 = 3;
     const LINE: u32 = 1;
-    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\n@@ -1,3 +1,2 @@\n first\n-deleted\n second\ndiff --git a/.env b/.env\n@@ -0,0 +1 @@\n+secret\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/b.rs b/b.rs\nindex 0123456..789abcd 100644\n@@ -1,3 +1,2 @@\n first\n-deleted\n second\ndiff --git a/.env b/.env\nnew file mode 100644\n@@ -0,0 +1 @@\n+secret\n";
     let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
     for evidence in [
         serde_json::json!([]),
@@ -1939,7 +1939,7 @@ fn finding_evidence_keeps_three_well_formed_entries() {
         ]}
     ]});
     let output = validate_review_output(&raw.to_string()).expect("keep finding");
-    let diff = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\n";
     let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
     let request = output_to_review_request(&output, &posting);
     let body = &request.comments.first().expect("inline finding").body;
@@ -1968,14 +1968,22 @@ fn finding_evidence_requires_regular_postimage_lines() {
         ("new file mode 160000", false),
         ("old mode 100644\nnew mode 120000", false),
         ("new file mode 100644", true),
+        ("index 0123456..789abcd 100755", true),
+        ("old mode 100644\nnew mode 100755", true),
+        ("", false),
     ] {
+        let separator = if header.is_empty() { "" } else { "\n" };
         let diff = format!(
-            "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/caller b/caller\n{header}\n--- /dev/null\n+++ b/caller\n@@ -0,0 +1 @@\n+../../etc/passwd\n"
+            "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/caller b/caller\n{header}{separator}--- /dev/null\n+++ b/caller\n@@ -0,0 +1 @@\n+../../etc/passwd\n"
         );
         let posting = ar_review::Posting::new("github", "org/repo", 7, "head", &diff);
         let request = output_to_review_request(&output, &posting);
         let body = &request.comments.first().expect("inline finding").body;
         assert!(body.contains("Fix this"));
-        assert_eq!(body.contains("see caller"), valid, "{header}: {body}");
+        assert_eq!(
+            body.contains("see caller"),
+            valid,
+            "header {header:?}: {body}"
+        );
     }
 }
