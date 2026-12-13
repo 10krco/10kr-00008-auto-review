@@ -87,8 +87,9 @@ defer to a human while preserving the other repository settings.
 Each review gives the merge recommendation, lists failed pre-merge checks
 and links to **Review summary**. On GitHub and Forgejo the bot updates
 the same PR conversation comment after each run. Links in earlier reviews
-therefore show the latest summary. If the bot cannot edit its comment, it
-posts a replacement and links the new review to it. A pending notice means
+therefore show the latest summary. If an edit fails and the original comment
+is unchanged, the bot posts a replacement. If it cannot verify what was
+saved, it keeps the details in the review instead. A pending notice means
 the bot has yet to confirm submission. If the forge rejects the review, the bot tries
 to restore the previous summary or leave a failure notice. If the response
 is lost, the bot leaves the pending findings in place. Check the

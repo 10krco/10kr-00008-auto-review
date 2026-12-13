@@ -63,7 +63,7 @@ impl HostError {
         Self {
             message: message.into(),
             refused: false,
-            review_rejected: matches!(status, 400 | 401 | 403 | 404 | 409 | 422),
+            review_rejected: matches!(status, 400 | 401 | 403 | 404 | 409 | 413 | 422),
         }
     }
 }

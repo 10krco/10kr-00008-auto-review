@@ -972,52 +972,59 @@ fn review_verdict(
     body
 }
 
-/// Only an exact match for this attempt can confirm an ambiguous write.
-/// Edits must also match the original comment ID.
-async fn pending_summary_id(
+/// For edits, only the original bot-owned ID can confirm what was stored.
+/// For new comments, identify the attempt by its unique pending body.
+async fn read_summary(
     args: &ReviewArgs<'_>,
     bot: &str,
     expected: Option<u64>,
     pending: &str,
-) -> Option<u64> {
+) -> Option<PrReviewComment> {
     args.host
         .list_pr_review_comments(args.owner, args.repo, args.pr_number)
         .await
         .ok()?
         .into_iter()
         .find(|item| {
-            expected.is_none_or(|id| id == item.id)
-                && owns_summary(item, bot)
-                && item.body == pending
+            owns_summary(item, bot)
+                && expected.map_or_else(|| item.body == pending, |id| id == item.id)
         })
-        .map(|item| item.id)
 }
 
 /// Reuse the newest owned summary, including after a previous failed edit.
 async fn publish_summary(
     args: &ReviewArgs<'_>,
     bot: &str,
-    prior: Option<u64>,
+    prior: Option<&PrReviewComment>,
     body: &str,
 ) -> Option<u64> {
-    if let Some(id) = prior {
-        match args
+    if let Some(old) = prior {
+        let id = old.id;
+        let Err(error) = args
             .host
             .edit_issue_comment(args.owner, args.repo, id, body)
             .await
-        {
-            Ok(()) => return Some(id),
-            Err(error) => {
-                if pending_summary_id(args, bot, Some(id), body)
-                    .await
-                    .is_some()
-                {
-                    return Some(id);
-                }
-                tracing::warn!(%error, id, "summary edit failed, posting a replacement");
-            }
+        else {
+            return Some(id);
+        };
+        tracing::warn!(%error,id,"checking for an unconfirmed summary edit");
+        let current = read_summary(args, bot, Some(id), body).await?;
+        if current.body == body {
+            return Some(id);
         }
+        if current.body != old.body {
+            return None;
+        }
+        tracing::warn!(
+            id,
+            "summary unchanged after failed edit, posting a replacement"
+        );
     }
+    post_summary(args, bot, body).await
+}
+
+/// A lost POST response can still leave a visible comment on the forge.
+async fn post_summary(args: &ReviewArgs<'_>, bot: &str, body: &str) -> Option<u64> {
     match args
         .host
         .post_issue_comment(args.owner, args.repo, args.pr_number, body)
@@ -1026,7 +1033,9 @@ async fn publish_summary(
         Ok(id) => Some(id),
         Err(error) => {
             tracing::warn!(%error,"checking for an unconfirmed summary post");
-            pending_summary_id(args, bot, None, body).await
+            read_summary(args, bot, None, body)
+                .await
+                .map(|item| item.id)
         }
     }
 }
@@ -1052,9 +1061,9 @@ async fn reconcile_summary(
     pending: &str,
     replacement: &str,
 ) {
-    if pending_summary_id(args, bot, Some(id), pending)
+    if read_summary(args, bot, Some(id), pending)
         .await
-        .is_none()
+        .is_none_or(|item| item.body != pending)
     {
         tracing::warn!(
             id,
@@ -1083,7 +1092,7 @@ async fn submit_with_summary(
 ) -> Result<CreatedReview, ReviewError> {
     let publication = match target {
         SummaryTarget::Conversation(previous) => {
-            publish_summary(args, bot, previous.as_ref().map(|old| old.id), pending)
+            publish_summary(args, bot, previous.as_ref(), pending)
                 .await
                 .map(|id| (id, previous))
         }

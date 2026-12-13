@@ -111,7 +111,7 @@ enum DiffScenario {
 /// Whether a concurrent write supersedes the rejected review.
 enum Rejection {
     Concurrent,
-    Isolated,
+    Isolated(u16),
     LostResponse,
 }
 
@@ -173,12 +173,14 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         request: &ar_forge::CreateReviewRequest,
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
-        if matches!(
-            self.rejection,
-            Some(Rejection::Concurrent | Rejection::Isolated)
-        ) {
+        let rejection = match self.rejection {
+            Some(Rejection::Isolated(status)) => Some(status),
+            Some(Rejection::Concurrent) => Some(422),
+            Some(Rejection::LostResponse) | None => None,
+        };
+        if let Some(status) = rejection {
             return Err(ar_forge::HostError::review_response_error(
-                422,
+                status,
                 "review rejected",
             ));
         }
@@ -388,7 +390,16 @@ impl ar_review::ReviewHost for RecordingHost {
                 .cloned()
                 .or_else(|| posts.last().map(|body| (1, body.clone())))
             {
+                if self.edit_error == Some("unavailable") {
+                    return Err(ar_forge::HostError::new("failed readback"));
+                }
                 comments.retain(|comment| comment.id != id);
+                if self.edit_error == Some("missing") {
+                    return Ok(comments);
+                }
+                if self.edit_error == Some("other") {
+                    "<!-- auto-review:summary v1 --> another attempt".clone_into(&mut body);
+                }
                 if matches!(self.rejection, Some(Rejection::Concurrent)) {
                     body = "<!-- auto-review:summary v1 --> newer".into();
                 }
@@ -2392,6 +2403,35 @@ async fn summary_omits_entire_over_budget_findings() {
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
+    reason = "inspect the review after a lost PATCH and failed GET"
+)]
+async fn persistent_summary_inconclusive_edit_keeps_review_self_contained() {
+    const ID: u64 = 8;
+    const LINE: u32 = 1;
+    for error in ["unavailable", "missing", "other"] {
+        let fixture=RecordingHost{
+            edit_error:Some(error),
+            prior:vec![serde_json::from_value(serde_json::json!({"id":ID,"user":{"login":"bot"},"body":"<!-- auto-review:summary v1 --> previous"})).expect("prior")],
+            ..RecordingHost::default()
+        };
+        let findings = vec![
+            serde_json::json!({"message":"Keep this advice","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+        ];
+        let (host, _, _, _) = submit_to(fixture, "", findings).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        assert_eq!(host.edits.lock().expect("edits").len(), 1);
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("review").body;
+        assert!(body.contains("Keep this advice"));
+        assert!(!body.contains("Pending until"));
+        assert!(!body.contains("#issuecomment-"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
     reason = "inspect accepted review after response loss"
 )]
 async fn persistent_summary_lost_response_preserves_findings() {
@@ -2428,12 +2468,17 @@ async fn persistent_summary_lost_response_preserves_findings() {
 async fn persistent_summary_rejected_submission() {
     const OLD: &str = "<!-- auto-review:summary v1 --> previous";
     const ID: u64 = 8;
-    for (reuse, concurrent) in [(true, false), (false, false), (true, true)] {
+    for (reuse, concurrent, status) in [
+        (true, false, 422),
+        (false, false, 422),
+        (true, true, 422),
+        (true, false, 413),
+    ] {
         let mut fixture = RecordingHost {
             rejection: Some(if concurrent {
                 Rejection::Concurrent
             } else {
-                Rejection::Isolated
+                Rejection::Isolated(status)
             }),
             ..RecordingHost::default()
         };
