@@ -8,6 +8,7 @@
 
 use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
+use ar_prompts::FindingCategory;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ignored_paths",
     "pr_metadata_check",
     "override_approvers",
+    "review",
 ];
 
 /// Supported fields of the merge recommendation policy.
@@ -41,6 +43,44 @@ const KNOWN_APPROVAL_KEYS: &[&str] = &[
 const KNOWN_PR_METADATA_CHECK_KEYS: &[&str] = &["enabled", "checks", "additional_rules"];
 /// Allow-list of the keys inside `pr_metadata_check.checks`.
 const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
+
+/// Keys in the category policy.
+const KNOWN_REVIEW_KEYS: &[&str] = &["allow_categories", "suppress_categories"];
+
+/// Review categories selected by the repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ReviewSettings {
+    /// Explicit opt-ins, including default exclusions.
+    allow_categories: Vec<FindingCategory>,
+    /// Additional exclusions.
+    suppress_categories: Vec<FindingCategory>,
+}
+
+impl ReviewSettings {
+    /// Protected categories take precedence over all repository choices.
+    fn protected(category: FindingCategory) -> bool {
+        matches!(
+            category,
+            FindingCategory::Security | FindingCategory::Correctness
+        )
+    }
+
+    /// Explicit allowances override both defaults and additional exclusions.
+    pub(crate) fn suppresses(&self, category: FindingCategory) -> bool {
+        !Self::protected(category)
+            && !self.allow_categories.contains(&category)
+            && (matches!(
+                category,
+                FindingCategory::Tests
+                    | FindingCategory::Documentation
+                    | FindingCategory::Refactor
+                    | FindingCategory::Naming
+                    | FindingCategory::Style
+            ) || self.suppress_categories.contains(&category))
+    }
+}
 
 /// Parsed `.auto_review.yaml` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +138,10 @@ pub struct RepoConfig {
     /// An empty list disables chat approvals. Matching is case-insensitive.
     #[serde(default)]
     pub override_approvers: Vec<String>,
+
+    /// Decode separately so invalid categories cannot reset admission controls.
+    #[serde(default)]
+    review: serde_yaml::Value,
 }
 
 impl RepoConfig {
@@ -129,6 +173,17 @@ impl RepoConfig {
     #[inline]
     pub fn automatic_review(&self) -> Result<AutomaticReview, serde_yaml::Error> {
         decode_automatic_review(&self.automatic_review, "automatic_review")
+    }
+
+    /// Decode only mappings, avoiding serde's positional struct representation.
+    fn decode_review(&self) -> Result<ReviewSettings, serde_yaml::Error> {
+        if self.review.is_null() {
+            return Ok(ReviewSettings::default());
+        }
+        if !self.review.is_mapping() {
+            return Err(serde_yaml::Error::custom("review must be a mapping"));
+        }
+        serde_yaml::from_value(self.review.clone())
     }
 
     /// Whether the trusted config explicitly selected webhook admission for Forgejo.
@@ -167,6 +222,27 @@ impl RepoConfig {
             .iter()
             .any(|approver| approver.eq_ignore_ascii_case(login))
     }
+
+    /// Resolve the runtime policy independently of other base-branch settings.
+    #[inline]
+    #[must_use = "the caller applies the policy during review"]
+    pub fn review(&self) -> ReviewSettings {
+        let mut settings = self.decode_review().unwrap_or_else(|_invalid| {
+            tracing::warn!("invalid review settings, using default categories");
+            ReviewSettings::default()
+        });
+        settings.suppress_categories.retain(|category| {
+            if ReviewSettings::protected(*category) {
+                tracing::warn!(
+                    category = category.as_str(),
+                    "ignoring protected category in review.suppress_categories"
+                );
+                return false;
+            }
+            true
+        });
+        settings
+    }
 }
 
 impl Default for RepoConfig {
@@ -181,6 +257,7 @@ impl Default for RepoConfig {
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
             override_approvers: Vec::new(),
+            review: serde_yaml::Value::Null,
         }
     }
 }
@@ -355,6 +432,7 @@ fn default_true() -> bool {
 pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
     config.approval()?;
+    config.decode_review()?;
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)
@@ -386,6 +464,17 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
             if let Some(key_str) = key.as_str() {
                 if !KNOWN_KEYS.contains(&key_str) {
                     unknown.push(key_str.to_owned());
+                }
+            }
+        }
+
+        if let Some(review) = map.get("review").and_then(serde_yaml::Value::as_mapping) {
+            for key in review.keys() {
+                let name = key
+                    .as_str()
+                    .ok_or_else(|| serde_yaml::Error::custom("review keys must be strings"))?;
+                if !KNOWN_REVIEW_KEYS.contains(&name) {
+                    unknown.push(format!("review.{name}"));
                 }
             }
         }
@@ -431,7 +520,17 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
         }
     }
     // Then: defer to the permissive parser for value-level errors.
-    parse_repo_config(yaml).map_err(RepoConfigStrictError::Parse)
+    let config = parse_repo_config(yaml)?;
+    for category in config.decode_review()?.suppress_categories {
+        if ReviewSettings::protected(category) {
+            return Err(serde_yaml::Error::custom(format!(
+                "review.suppress_categories cannot suppress {}",
+                category.as_str()
+            ))
+            .into());
+        }
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -676,6 +775,14 @@ ignored_paths:
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
     fn strict_metadata_allowlists_match_struct_fields() {
+        let review = serde_yaml::to_value(ReviewSettings::default()).unwrap();
+        let fields: alloc::collections::BTreeSet<_> = review
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(fields, KNOWN_REVIEW_KEYS.iter().copied().collect());
         let approval = serde_yaml::to_value(ApprovalPolicy::default()).unwrap();
         let keys: alloc::collections::BTreeSet<_> = approval
             .as_mapping()

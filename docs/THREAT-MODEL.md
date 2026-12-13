@@ -242,7 +242,11 @@ design — same framing. (e) The outcome judge fences each title, message
 excerpt, path, line range and file’s hunks separately. Trusted indexes
 stay outside the fences. The decoder rejects malformed or extra fields
 and discards duplicate or out-of-range indexes. A valid in-range answer
-can still be wrong.
+can still be wrong. (f) The base branch controls category suppression.
+Only known category names reach the prompt. Strict validation rejects
+attempts to suppress `security` or `correctness`, and the runtime filter
+warns and ignores those entries. A missing category defaults to
+`correctness`. The model can still misclassify a finding.
 _Residual risk:_ a sufficiently capable injection could nudge the
 model into spurious-but-passing-verification findings (false
 positives, not RCE). Bounded by review-comment surface; cannot

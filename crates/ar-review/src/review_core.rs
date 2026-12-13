@@ -1,14 +1,16 @@
 //! Host-free review core.
 //!
-//! Runs the generate -> severity floor -> verify -> severity floor ->
+//! Runs the generate -> category and severity filters -> verify -> filters ->
 //! changed-path guard sequence over an already-fetched diff without a
 //! repository host. [`crate::pipeline::review_pull_request`] delegates to
 //! it after fetching the diff and prior discussion; the bench and local
 //! review surfaces can call it directly.
 
 use crate::agentic_verify::verify_agentic_with_evidence;
+use crate::config::ReviewSettings;
 use crate::error::ReviewError;
 use crate::heal::{generate_with_self_heal, HealConfig};
+use crate::noise::{append_instructions, apply_category_filter, Suppressed};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
 use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
@@ -73,6 +75,8 @@ pub struct ReviewCoreArgs<'args> {
     pub repo_context: &'args str,
     /// Repository label rendered into the prompt (e.g. `owner/repo`).
     pub repo_full_name: &'args str,
+    /// Category policy for generation and both filter passes.
+    pub review: ReviewSettings,
     /// Verifier strategy. `Agentic` without `workspace_path` falls back
     /// to `Simple`.
     pub verify_mode: VerifyMode,
@@ -90,6 +94,8 @@ pub struct ReviewDraft {
     pub post_verify_count: usize,
     /// Findings after the first severity floor, before the verifier.
     pub pre_verify_count: usize,
+    /// Candidate counts for the posted review summary.
+    pub suppressed: Suppressed,
     /// Kept blockers the verifier could not corroborate.
     pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
@@ -167,15 +173,19 @@ async fn run_stages(
     };
     let diff = args.diff;
 
+    let mut suppressed = Suppressed::default();
     let mut output = if let FindingInput::Replay(findings) = input {
-        ReviewOutput {
+        let mut replay = ReviewOutput {
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
             findings,
-        }
+        };
+        apply_category_filter(&mut replay, &args.review, &mut suppressed);
+        replay
     } else {
         let mut generated = generate_review(&args, &llm, increment).await?;
+        apply_category_filter(&mut generated, &args.review, &mut suppressed);
         apply_severity_floor(&mut generated, args.min_severity);
         if let FindingInput::Record(recorded) = input {
             recorded.clone_from(&generated.findings);
@@ -197,6 +207,7 @@ async fn run_stages(
     let post_verify_count = output.findings.len();
     // Idempotent second pass after verification in case verifier rewrites
     // severity in future implementations.
+    apply_category_filter(&mut output, &args.review, &mut suppressed);
     apply_severity_floor(&mut output, args.min_severity);
 
     // Last-mile path guard: the LLM may have emitted a finding
@@ -208,6 +219,7 @@ async fn run_stages(
 
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     Ok(ReviewDraft {
+        suppressed,
         output,
         uncertain: verification.uncertain,
         verification_complete: verification.complete,
@@ -224,7 +236,7 @@ async fn generate_review(
     llm: &LlmRouter,
     increment: Option<&str>,
 ) -> Result<ReviewOutput, ReviewError> {
-    let prompt = render_review_prompt_with_increment(
+    let mut prompt = render_review_prompt_with_increment(
         &ReviewPromptInputs {
             repo_full_name: args.repo_full_name,
             pr_number: args.pr_number,
@@ -241,6 +253,7 @@ async fn generate_review(
         increment,
     );
 
+    append_instructions(&mut prompt, &args.review);
     generate_with_self_heal(llm, system_prompt(), &prompt, HealConfig::default()).await
 }
 
@@ -321,6 +334,7 @@ mod tests {
         let changed_files = vec!["src/a.rs".to_owned()];
 
         let draft = run_review_core(ReviewCoreArgs {
+            review: ReviewSettings::default(),
             llm: &router,
             repo_full_name: "owner/repo",
             pr_number: 1,

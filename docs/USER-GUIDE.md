@@ -336,6 +336,29 @@ pre-commit hooks where a typo would silently disable a setting:
 auto-review config validate --strict .auto_review.yaml
 ```
 
+### Choose finding categories
+
+By default the reviewer skips `tests`, `documentation`, `refactor`,
+`naming` and `style`. To include test findings and skip performance
+findings, add this to the base branch's `.auto_review.yaml`.
+
+```yaml
+review:
+  suppress_categories: [performance]
+  allow_categories: [tests]
+```
+
+`suppress_categories` adds to the defaults. You can also suppress
+`reliability`, `compatibility` and `ci_coverage`. `allow_categories` wins
+if a category appears in both lists. Allowed findings still have to pass
+verification and the severity threshold. Strict validation rejects unknown
+keys, unknown category names and attempts to suppress `security` or
+`correctness`. At runtime the reviewer warns and ignores protected entries.
+
+The reviewer tells the model which categories to skip. If the model still
+returns those findings, the reviewer counts them by category in the review
+body and removes them before verification.
+
 ### How guidelines reach the model
 
 The bot cannot tell guidelines a maintainer wrote from text someone else

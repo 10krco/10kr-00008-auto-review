@@ -1059,6 +1059,7 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
+            review: config.review(),
             provider: forgejo.provider(),
             finding_feedback_hint,
             approval,
@@ -5679,6 +5680,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            suppressed_count: 0,
             posted: Vec::new(),
             category_counts: [0; FindingCategory::ALL.len()],
             findings_count: errors.saturating_add(warnings).saturating_add(notes),
