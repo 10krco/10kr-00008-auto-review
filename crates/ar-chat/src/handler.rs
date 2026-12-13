@@ -452,8 +452,8 @@ impl ChatHandler<'_> {
         };
         let inserted = store
             .record_feedback(
-                &row.pr,
                 &FindingKey {
+                    pr: row.pr.clone(),
                     finding_id: row.finding.finding_id.clone(),
                     review_id: row.review_id,
                 },
@@ -2086,6 +2086,7 @@ mod tests {
             store
                 .set_comment_id(
                     &FindingKey {
+                        pr: run.pr.clone(),
                         finding_id: format!("{id:0<32}"),
                         review_id,
                     },

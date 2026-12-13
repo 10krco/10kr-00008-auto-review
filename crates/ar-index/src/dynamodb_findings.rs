@@ -146,23 +146,6 @@ impl DynamoDbFindingStore {
             table: table.into(),
         }
     }
-    /// Review IDs are provider-local. Match the marker too and fail closed
-    /// if more than one repository claims the same posting.
-    async fn locate(&self, key: &FindingKey) -> Result<Option<FindingPr>, Error> {
-        let mut found = None;
-        let candidates = self
-            .client
-            .query(&self.table, &format!("REVIEW#{}", key.review_id), "REPO#")
-            .await?;
-        for value in candidates.into_values() {
-            let pr = serde_json::from_str(&value).map_err(invalid)?;
-            let mut rows = decode(&self.read_posting(&pr, key).await?)?;
-            if posting(&mut rows, &pr, key).is_some() && found.replace(pr).is_some() {
-                return Err(Error::Protocol("ambiguous finding identity".into()));
-            }
-        }
-        Ok(found)
-    }
     /// Use the runtime's configured AWS client.
     #[inline]
     pub fn new(client: aws_sdk_dynamodb::Client, table: impl Into<String>) -> Self {
@@ -274,12 +257,8 @@ impl FindingStore for DynamoDbFindingStore {
         Ok(total)
     }
     #[inline]
-    async fn record_feedback(
-        &self,
-        pr: &FindingPr,
-        key: &FindingKey,
-        feedback: &Feedback,
-    ) -> Result<bool, Error> {
+    async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
+        let pr = &key.pr;
         let sk = format!(
             "{}FEEDBACK#{}#{}#{}",
             prefix(pr),
@@ -390,16 +369,14 @@ impl FindingStore for DynamoDbFindingStore {
         final_head_sha: &str,
         limit: usize,
     ) -> Result<bool, Error> {
-        let Some(pr) = self.locate(key).await? else {
-            return Ok(false);
-        };
-        self.edit(&pr, None, |rows| {
+        let pr = &key.pr;
+        self.edit(pr, None, |rows| {
             if spent(rows) >= limit {
                 return Ok(false);
             }
             let current =
-                observation(rows, &pr, key.review_id).map(|observed| observed.head.clone());
-            let Some(entry) = posting(rows, &pr, key) else {
+                observation(rows, pr, key.review_id).map(|observed| observed.head.clone());
+            let Some(entry) = posting(rows, pr, key) else {
                 return Ok(false);
             };
             if entry.winner.is_some()
@@ -415,11 +392,9 @@ impl FindingStore for DynamoDbFindingStore {
     }
     #[inline]
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), Error> {
-        let Some(pr) = self.locate(key).await? else {
-            return Ok(());
-        };
-        self.edit(&pr, Some(key), |rows| {
-            if let Some(entry) = posting(rows, &pr, key) {
+        let pr = &key.pr;
+        self.edit(pr, Some(key), |rows| {
+            if let Some(entry) = posting(rows, pr, key) {
                 entry.row.comment_id = Some(comment_id);
             }
             Ok(())
@@ -434,6 +409,7 @@ impl FindingStore for DynamoDbFindingStore {
         resolved: Option<bool>,
     ) -> Result<(), Error> {
         let key = FindingKey {
+            pr: row.pr.clone(),
             finding_id: row.finding.finding_id.clone(),
             review_id: row.review_id,
         };
@@ -468,17 +444,15 @@ impl FindingStore for DynamoDbFindingStore {
         evaluation: &Evaluation,
         observed_final_head: Option<&str>,
     ) -> Result<(), Error> {
-        let Some(pr) = self.locate(key).await? else {
-            return Ok(());
-        };
-        self.edit(&pr, Some(key), |rows| {
-            let current = observation(rows, &pr, key.review_id).cloned();
-            if let Some(entry) = posting(rows, &pr, key) {
+        let pr = &key.pr;
+        self.edit(pr, Some(key), |rows| {
+            let current = observation(rows, pr, key.review_id).cloned();
+            if let Some(entry) = posting(rows, pr, key) {
                 // Visible verdicts must conflict with even the first head
                 // registration. A late reserved result only populates the
                 // private cache and needs just the marker comparison.
                 if evaluate(entry, evaluation, observed_final_head, current.as_ref()) {
-                    advance(rows, &pr);
+                    advance(rows, pr);
                 }
             }
             Ok(())
@@ -589,17 +563,12 @@ fn spent(rows: &Rows) -> usize {
         .sum()
 }
 
-/// Run indexes let the key-only methods and global retention use Query.
-/// They are created and removed in the same transaction as their run.
-fn indexes(run: &ReviewRun) -> Result<[(String, String, String); 2], Error> {
+/// Keep a retention index in the same transaction as its run.
+fn retention_index(run: &ReviewRun) -> Result<(String, String), Error> {
     let pr = &run.pr;
-    let id = run.review_id;
     let scope = format!("{}#{}", partition(pr), prefix(pr));
     let data = serde_json::to_string(pr).map_err(invalid)?;
-    Ok([
-        (format!("REVIEW#{id}"), scope.clone(), data.clone()),
-        ("RUNS".into(), format!("{scope}RUN#{id}"), data),
-    ])
+    Ok((format!("{scope}RUN#{}", run.review_id), data))
 }
 
 /// Diff individual items. Compare the entire previous value on every write,
@@ -619,14 +588,13 @@ fn diff(
             continue;
         }
         if let (None, Item::Run(run, _)) = (before.as_ref(), value) {
-            for (index_pk, index_sk, data) in indexes(run)? {
-                changes.push(Change {
-                    pk: index_pk,
-                    sk: index_sk,
-                    before: None,
-                    after: Some(data),
-                });
-            }
+            let (index_sk, data) = retention_index(run)?;
+            changes.push(Change {
+                pk: "RUNS".into(),
+                sk: index_sk,
+                before: None,
+                after: Some(data),
+            });
         }
         changes.push(Change {
             pk: pk.clone(),
@@ -637,14 +605,13 @@ fn diff(
     }
     for (sk, before) in old {
         if let Item::Run(run, _) = serde_json::from_str(&before).map_err(invalid)? {
-            for (index_pk, index_sk, data) in indexes(&run)? {
-                changes.push(Change {
-                    pk: index_pk,
-                    sk: index_sk,
-                    before: Some(data),
-                    after: None,
-                });
-            }
+            let (index_sk, data) = retention_index(&run)?;
+            changes.push(Change {
+                pk: "RUNS".into(),
+                sk: index_sk,
+                before: Some(data),
+                after: None,
+            });
         }
         changes.push(Change {
             pk: pk.clone(),
@@ -820,7 +787,7 @@ fn observe(rows: &mut Rows, pr: &FindingPr, requested_head: &str, requested_stat
     );
 }
 
-/// Hide a run in the first transaction. Retain its indexes until the last
+/// Hide a run in the first transaction. Retain its index until the last
 /// batch so a later purge resumes even after an interrupted invocation.
 fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, Error> {
     let Some(Item::Run(run, phase)) = rows.get_mut(sk) else {

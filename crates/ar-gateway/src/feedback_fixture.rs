@@ -44,6 +44,7 @@ pub async fn posted_finding(
     store
         .set_comment_id(
             &FindingKey {
+                pr: run.pr.clone(),
                 finding_id: "abcdef01".repeat(4),
                 review_id: run.review_id,
             },

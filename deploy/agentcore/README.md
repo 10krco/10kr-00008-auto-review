@@ -38,8 +38,8 @@ Repository items use `REPO#{provider}#{owner}/{repo}` and a sort key starting
 with `PR#{pr:010}#` (decimal, zero padded to ten digits). The suffix is
 `RUN#{review_id}`, `FINDING#{finding_id}`, `FEEDBACK#{finding_id}#{actor}#{verb}`,
 or `STATE` for concurrency control. Repeated markers keep distinct postings
-and replies by review ID. The same table holds `REVIEW#{review_id}` and
-`RUNS` lookup partitions for automatic updates and retention. No secondary index or
+and replies by review ID. The same table holds a
+`RUNS` lookup partition for retention. No secondary index or
 table scan is needed. Large uploads publish only after the final batch.
 Each marker including all its reruns must fit within DynamoDB’s 400 KiB
 item limit.

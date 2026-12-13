@@ -63,6 +63,7 @@ pub async fn record(
             continue;
         };
         let key = FindingKey {
+            pr: run.pr.clone(),
             finding_id: item.id.clone(),
             review_id: run.review_id,
         };
