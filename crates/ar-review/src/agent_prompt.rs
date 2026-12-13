@@ -3,7 +3,6 @@
 use ar_prompts::markdown::pick_fence;
 use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingSide, ReviewFinding};
-use core::fmt::Write as _;
 
 /// The trusted finding marker immediately precedes this optional suffix.
 pub const INLINE: &str = "\n\n<details><summary>\u{1f916} Prompt for AI agents</summary>";
@@ -51,34 +50,41 @@ pub fn append_inline(body: &mut String, finding: &ReviewFinding, head: &str, sug
     body.push_str(&block(INLINE, &entry(finding, head, suggestion)));
 }
 
-/// Keep the ranked prefix that fits, including any growth in fence length.
-pub fn combined<'finding>(
+/// Keep only entries that could fit before the final body budget is known.
+pub fn numbered<'finding>(
     findings: impl Iterator<Item = (&'finding ReviewFinding, bool)>,
     head: &str,
-) -> String {
-    let mut text = String::new();
-    let mut result = String::new();
+) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut bytes: usize = 0;
     for (index, (finding, suggestion)) in findings.enumerate() {
         let number = index.saturating_add(1);
-        if index > 0 {
-            text.push_str("\n\n");
-        }
         let prompt = entry(finding, head, suggestion);
-        if write!(text, "{number}. {prompt}").is_err() {
+        let item = format!("{number}. {prompt}");
+        bytes = bytes.saturating_add(item.len());
+        if bytes > LIMIT {
             break;
         }
-        let candidate = block(ALL, &text);
-        if candidate.len() > LIMIT {
-            break;
-        }
-        result = candidate;
+        entries.push(item);
     }
-    result
+    entries
+}
+
+/// Use the longest complete prefix that fits with its wrapper and fences.
+pub fn combined(mut entries: Vec<String>, budget: usize) -> String {
+    while !entries.is_empty() {
+        let candidate = block(ALL, &entries.join("\n\n"));
+        if candidate.len() <= budget.min(LIMIT) {
+            return candidate;
+        }
+        entries.pop();
+    }
+    String::new()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{append_inline, combined, LIMIT};
+    use super::{append_inline, combined, numbered, LIMIT};
     use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewSeverity};
     use core::iter::repeat_n;
 
@@ -93,7 +99,10 @@ mod tests {
     fn combined_keeps_whole_numbered_prompts_within_eight_kib() {
         let mut finding = sample();
         finding.message = "\u{754c}".repeat(600);
-        let body = combined(repeat_n((&finding, false), 20), "abcdef0");
+        let body = combined(
+            numbered(repeat_n((&finding, false), 20), "abcdef0"),
+            usize::MAX,
+        );
         assert!(body.len() <= LIMIT);
         assert!(body.contains("4. lib.rs:9"));
         assert!(!body.contains("5. lib.rs:9"));

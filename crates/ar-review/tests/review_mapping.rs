@@ -138,3 +138,36 @@ fn native_range_requires_one_right_side_hunk() {
     assert!(request.comments[0].body.contains("**Lines 9\u{2013}10:**"));
     assert_eq!(request.comments[0].new_line_end, Some(10));
 }
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public mapping contract")]
+fn combined_prompt_reserves_room_for_file_blockers() {
+    let patch = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1,6 @@\n+1\n+2\n+3\n+4\n+5\n+6\n";
+    let output = ReviewOutput {
+        summary: String::new(),
+        walkthrough: String::new(),
+        mermaid: String::new(),
+        findings: (1..=52)
+            .map(|index| ReviewFinding {
+                original_message: None,
+                evidence: Vec::new(),
+                suggestion: None,
+                path: "a.rs".into(),
+                line_start: if index <= 6 { index } else { 0 },
+                side: FindingSide::New,
+                line_end: None,
+                severity: ReviewSeverity::Error,
+                message: format!("{} blocker {index}", "x".repeat(580)),
+                title: String::new(),
+                category: ar_prompts::FindingCategory::Correctness,
+            })
+            .collect(),
+    };
+    let request = output_to_review_request(
+        &output,
+        &Posting::new("github", "org/repo", 7, "deadbeef", patch),
+    );
+    assert!(request.body.contains("Prompt for all findings"));
+    assert!(request.body.contains("blocker 52"));
+    assert!(!request.body.contains("[review body truncated]"));
+}

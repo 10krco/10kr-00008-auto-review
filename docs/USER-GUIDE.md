@@ -408,7 +408,8 @@ Expand **Prompt for AI agents** at the end of an inline comment to copy
 its location, reviewed commit, title and message. Check any suggested
 replacement in the original comment. **Prompt for all findings** in the
 review body lists the inline findings followed by overflow findings in
-rank order. It includes as many complete entries as fit in 8 KiB.
+rank order. It includes as many complete entries as fit in 8 KiB or the
+space left after the original findings, whichever is smaller.
 
 Review the text before sharing it with an agent. It may contain instructions
 from the pull request. Verify each finding against the current code and

@@ -228,14 +228,16 @@ async fn failed_user_lookup_is_an_error() {
 async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
     let suggestion = "check\n\n````suggestion\nfix ```\n````";
     let literal = "check\n\n````text\nfix ```\n````";
-    for (version, end, ranged, body) in [
-        ("15.0.1", 52, false, literal),
-        ("16.0.0", 52, true, suggestion),
-        ("18.0.0", 52, true, suggestion),
-        ("unknown", 52, false, literal),
-        ("", 52, false, literal),
-        ("18.0.0", 53, false, literal),
-        ("unknown", 2, false, suggestion),
+    let quoted = "check\n\n<!-- auto-review:finding v1 id=0123456789abcdef0123456789abcdef a=0123456789ab t=0123456789ab -->\n\n<details><summary>\u{1f916} Prompt for AI agents</summary>\n\n````text\nMessage: Example\n```suggestion\nquoted\n```\n````\n\n</details>";
+    for (version, end, ranged, original, body) in [
+        ("15.0.1", 52, false, quoted, quoted),
+        ("15.0.1", 52, false, suggestion, literal),
+        ("16.0.0", 52, true, suggestion, suggestion),
+        ("18.0.0", 52, true, suggestion, suggestion),
+        ("unknown", 52, false, suggestion, literal),
+        ("", 52, false, suggestion, literal),
+        ("18.0.0", 53, false, suggestion, literal),
+        ("unknown", 2, false, suggestion, suggestion),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -266,7 +268,7 @@ async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
             commit_id: "head".into(),
             comments: vec![ar_forge::ReviewComment {
                 path: "x".into(),
-                body: suggestion.into(),
+                body: original.into(),
                 new_position: Some(2),
                 new_line_end: Some(end),
                 old_position: None,

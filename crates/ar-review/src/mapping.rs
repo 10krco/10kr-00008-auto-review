@@ -136,8 +136,8 @@ pub struct MappedFindings {
     overflow_end: usize,
     /// Inline comments do not share the review body budget.
     posted: Vec<PostedFinding>,
-    /// Complete prompt block before the truncatable sections.
-    prompt: String,
+    /// Numbered entries awaiting the final review body budget.
+    prompts: Vec<String>,
     /// Escaped body sections, with offsets relative to their start.
     sections: String,
     /// Byte position of the first character of each finding's content.
@@ -438,7 +438,7 @@ fn inline_comments<'finding>(
             .iter()
             .map(|finding| (*finding, ranges.suggestion_is_postable(finding)));
         let remaining = overflow.iter().map(|finding| (*finding, false));
-        mapped.prompt = agent_prompt::combined(posted.chain(remaining), posting.head_sha);
+        mapped.prompts = agent_prompt::numbered(posted.chain(remaining), posting.head_sha);
     }
     let mut comments = Vec::new();
     for finding in selected {
@@ -636,11 +636,11 @@ pub(super) fn render_body(
 ) -> (String, PublishedFindings) {
     const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
     let mut body = preamble.replace("<!--", r"<\!--");
-    if body.len().saturating_add(mapped.prompt.len())
-        <= REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len())
-    {
-        body.push_str(&mapped.prompt);
-    }
+    let prompt_budget = REVIEW_BODY_MAX_BYTES
+        .saturating_sub(TRUNCATION_NOTE.len())
+        .saturating_sub(body.len())
+        .saturating_sub(mapped.sections.len());
+    body.push_str(&agent_prompt::combined(mapped.prompts, prompt_budget));
     let start = body.len();
     body.push_str(&mapped.sections);
     if !out.walkthrough.is_empty() {
