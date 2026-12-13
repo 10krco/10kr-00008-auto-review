@@ -7,6 +7,7 @@ use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
+use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
@@ -70,6 +71,8 @@ pub enum VerifyMode {
 pub struct ReviewOutcome {
     /// Unique inline and body findings in [`FindingCategory::ALL`] order.
     pub category_counts: [usize; FindingCategory::ALL.len()],
+    /// Candidates matching open inline findings from prior reviews.
+    pub deduplicated_count: usize,
     /// Per-severity breakdown of the findings actually posted.
     /// Sums to `findings_count`. Used to enrich the commit-status
     /// description with "1 error, 3 warnings, 1 note" rather than
@@ -826,7 +829,11 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
-async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>) {
+async fn prior_discussion(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> (String, Option<u64>, History) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -862,7 +869,10 @@ async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u
         .filter(|_| complete)
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
         .map(|review| review.id);
-    (render_prior_pr_discussion(&comments), prior)
+    let history = history::load(args, bot, store).await;
+    let mut discussion = render_prior_pr_discussion(&comments);
+    history.add_titles(&mut discussion);
+    (discussion, prior, history)
 }
 
 /// Append the cost footer to `body` unless `AR_REVIEW_COST_FOOTER`
@@ -940,12 +950,16 @@ async fn reconcile_findings(
     llm: &LlmRouter,
     diff: &str,
     nonce: &str,
-    output: &mut ReviewOutput,
+    candidates: (&mut ReviewOutput, &History, &mut Annotations),
     metadata_blocks: bool,
     workspace: Option<&PreparedWorkspace>,
 ) -> ThreadStatus {
+    let (output, history, labels) = candidates;
     let mut status = reconcile(args, llm, diff, nonce, workspace).await;
     output.findings.retain(|finding| {
+        if let Some(keep) = history.keep(args, diff, finding, labels) {
+            return keep;
+        }
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
             || !status.already_posted(args, &finding_to_comment(finding))
@@ -1090,6 +1104,21 @@ pub async fn review_pull_request_with_workspace(
     increment: Option<&str>,
     workspace: Option<&PreparedWorkspace>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    review_pull_request_with_history(args, increment, workspace, None).await
+}
+
+/// Review the PR using persisted finding outcomes when available.
+///
+/// # Errors
+///
+/// Returns the same errors as [`review_pull_request`].
+#[inline]
+pub async fn review_pull_request_with_history(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> Result<ReviewOutcome, ReviewError> {
     log_review_target(&args);
     let (llm, usage) = router_with_usage_log(args.llm);
 
@@ -1105,7 +1134,7 @@ pub async fn review_pull_request_with_workspace(
     let repo_full = format!("{}/{}", args.owner, args.repo);
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = args.host.bot_login().await.unwrap_or_default();
-    let (prior_discussion, prior) = prior_discussion(&args, &bot_login).await;
+    let (prior_discussion, prior, history) = prior_discussion(&args, &bot_login, store).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
         ReviewCoreArgs {
@@ -1135,12 +1164,16 @@ pub async fn review_pull_request_with_workspace(
         .await
         .filter(|validation| metadata_failure_blocks(&args, validation));
 
+    let labels = &mut Annotations {
+        uncertain: draft.uncertain,
+        ..Annotations::default()
+    };
     let thread_status = reconcile_findings(
         &args,
         &llm,
         &diff,
         &fence_nonce,
-        &mut output,
+        (&mut output, &history, labels),
         metadata_blocker.is_some(),
         workspace,
     )
@@ -1154,7 +1187,7 @@ pub async fn review_pull_request_with_workspace(
         &output,
         &posting_context(&args, &repo_full, &diff, cap, workspace),
         metadata_blocker.is_some(),
-        &draft.uncertain,
+        labels,
         &thread_status,
         withheld_paths,
         (&config_advisory, inputs, policy),
@@ -1177,15 +1210,11 @@ pub async fn review_pull_request_with_workspace(
         append_pre_merge_checks(&mut req.body, &validation);
     }
 
-    let created = args
-        .host
-        .create_review(args.owner, args.repo, args.pr_number, &req)
-        .await?;
-    bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
-    strip_override_marker_after_clean_review(&args, &req.event).await;
+    let review_id = publish(&args, &bot_login, &req, &mut findings.posted).await?;
 
     Ok(review_outcome(
-        created.id,
+        review_id,
+        labels.deduplicated,
         findings,
         draft.suppressed.total(),
         draft.truncated_count,
@@ -1203,6 +1232,23 @@ fn log_review_target(args: &ReviewArgs<'_>) {
         base_sha = %args.base_ref.sha,
         "reviewing pull request against base branch"
     );
+}
+
+/// Publish, bind inline identifiers and clear obsolete overrides.
+async fn publish(
+    args: &ReviewArgs<'_>,
+    bot_login: &str,
+    req: &CreateReviewRequest,
+    posted: &mut [PostedFinding],
+) -> Result<u64, ReviewError> {
+    let created = args
+        .host
+        .create_review(args.owner, args.repo, args.pr_number, req)
+        .await?;
+    bind_comment_ids(args, bot_login, created.id, posted).await;
+    strip_override_marker_after_clean_review(args, &req.event).await;
+
+    Ok(created.id)
 }
 
 /// Readback is best effort. A host may fold all inline comments into the review body.
@@ -1253,6 +1299,7 @@ async fn bind_comment_ids(
 /// Carry the submitted review counts and usage to the orchestrator.
 fn review_outcome(
     review_id: u64,
+    deduplicated_count: usize,
     findings: PublishedFindings,
     suppressed_count: usize,
     truncated_count: usize,
@@ -1260,6 +1307,7 @@ fn review_outcome(
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     ReviewOutcome {
+        deduplicated_count,
         truncated_count,
         suppressed_count,
         category_counts: findings.category_counts,
