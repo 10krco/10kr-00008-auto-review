@@ -335,6 +335,7 @@ pub struct InvocationPayload {
     pub owner: String,
     pub repo: String,
     pub pr_number: u64,
+    #[serde(default)]
     pub head_sha: String,
     #[serde(default)]
     pub installation_id: Option<u64>,
@@ -375,6 +376,7 @@ pub enum Provider {
 #[serde(rename_all = "snake_case")]
 pub enum InvocationKind {
     ChatCommand,
+    OutcomeEvaluation,
     SemanticReview,
 }
 
@@ -432,6 +434,7 @@ pub struct InvocationError {
 pub enum InvocationErrorKind {
     ExecutionFailed,
     InvalidPayload,
+    PullRequestOpen,
     StaleHead,
 }
 
@@ -441,6 +444,7 @@ impl InvocationErrorKind {
         match self {
             Self::ExecutionFailed => "execution_failed",
             Self::InvalidPayload => "invalid_payload",
+            Self::PullRequestOpen => "pull_request_open",
             Self::StaleHead => "stale_head",
         }
     }
@@ -529,15 +533,37 @@ pub fn build_router_with_handler_and_idempotency(
         })
 }
 
-/// Accepts a valid invocation without executing it (no handler configured).
-async fn invocations(
+/// Only close events derive their head entirely from the host.
+fn parse_invocation(
     body: Result<Json<InvocationPayload>, JsonRejection>,
-) -> Result<impl IntoResponse, InvocationErrorResponse> {
+) -> Result<InvocationPayload, InvocationErrorResponse> {
     let Json(payload) = body.map_err(|rejection| InvocationErrorResponse {
         status: StatusCode::BAD_REQUEST,
         error: "invalid_payload",
         message: rejection.body_text(),
     })?;
+    if payload.kind != InvocationKind::OutcomeEvaluation && payload.head_sha.is_empty() {
+        return Err(InvocationErrorResponse {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_payload",
+            message: "missing head_sha".to_owned(),
+        });
+    }
+    Ok(payload)
+}
+
+/// A runtime without a handler cannot evaluate outcomes.
+async fn invocations(
+    body: Result<Json<InvocationPayload>, JsonRejection>,
+) -> Result<Response, InvocationErrorResponse> {
+    let payload = parse_invocation(body)?;
+    if payload.kind == InvocationKind::OutcomeEvaluation {
+        return Ok(Json(InvocationOutcome {
+            status: "not_configured".to_owned(),
+            message: "configure a review host and findings table to evaluate outcomes".to_owned(),
+        })
+        .into_response());
+    }
 
     Ok((
         StatusCode::ACCEPTED,
@@ -551,7 +577,8 @@ async fn invocations(
             head_sha: payload.head_sha,
             force: payload.force.unwrap_or(false),
         }),
-    ))
+    )
+        .into_response())
 }
 
 /// Executes every valid invocation through the configured handler.
@@ -559,15 +586,21 @@ async fn invocations_with_handler(
     State(handler): State<SharedInvocationHandler>,
     body: Result<Json<InvocationPayload>, JsonRejection>,
 ) -> Result<impl IntoResponse, InvocationErrorResponse> {
-    let Json(payload) = body.map_err(|rejection| InvocationErrorResponse {
-        status: StatusCode::BAD_REQUEST,
-        error: "invalid_payload",
-        message: rejection.body_text(),
-    })?;
+    let payload = parse_invocation(body)?;
+    execute_invocation(handler.as_ref(), payload).await
+}
+
+/// Map handler errors consistently for both runtime configurations.
+async fn execute_invocation(
+    handler: &dyn InvocationHandler,
+    payload: InvocationPayload,
+) -> Result<(StatusCode, Json<InvocationOutcome>), InvocationErrorResponse> {
     let outcome = handler.handle(payload).await.map_err(|error| {
         let status = match error.kind {
             InvocationErrorKind::InvalidPayload => StatusCode::BAD_REQUEST,
-            InvocationErrorKind::StaleHead => StatusCode::CONFLICT,
+            InvocationErrorKind::PullRequestOpen | InvocationErrorKind::StaleHead => {
+                StatusCode::CONFLICT
+            }
             InvocationErrorKind::ExecutionFailed => StatusCode::INTERNAL_SERVER_ERROR,
         };
         InvocationErrorResponse {
@@ -584,11 +617,12 @@ async fn invocations_with_idempotency(
     State(state): State<InvocationState>,
     body: Result<Json<InvocationPayload>, JsonRejection>,
 ) -> Result<impl IntoResponse, InvocationErrorResponse> {
-    let Json(payload) = body.map_err(|rejection| InvocationErrorResponse {
-        status: StatusCode::BAD_REQUEST,
-        error: "invalid_payload",
-        message: rejection.body_text(),
-    })?;
+    let payload = parse_invocation(body)?;
+    // A PR can reopen and close again. The store reconciles each observed
+    // final head, and failed or premature requests must remain retryable.
+    if payload.kind == InvocationKind::OutcomeEvaluation {
+        return execute_invocation(state.handler.as_ref(), payload).await;
+    }
     let key = payload.idempotency_key();
     if !state
         .idempotency
@@ -609,19 +643,7 @@ async fn invocations_with_idempotency(
         ));
     }
 
-    let outcome = state.handler.handle(payload).await.map_err(|error| {
-        let status = match error.kind {
-            InvocationErrorKind::InvalidPayload => StatusCode::BAD_REQUEST,
-            InvocationErrorKind::StaleHead => StatusCode::CONFLICT,
-            InvocationErrorKind::ExecutionFailed => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        InvocationErrorResponse {
-            status,
-            error: error.kind.as_str(),
-            message: error.message,
-        }
-    })?;
-    Ok((StatusCode::OK, Json(outcome)))
+    execute_invocation(state.handler.as_ref(), payload).await
 }
 
 /// Answers the `AgentCore` runtime health check.

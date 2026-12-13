@@ -4,7 +4,7 @@ use core::error::Error;
 use serde_json::json;
 use std::env;
 use std::process::Command;
-use tokio::process::Command as ChildCommand;
+use tokio::process::{Child, Command as ChildCommand};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -97,26 +97,26 @@ async fn services() -> MockServer {
     server
 }
 
-#[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible runtime setup with assertions"
-)]
-async fn semantic_review_sends_posted_findings_to_the_configured_table(
-) -> Result<(), Box<dyn Error>> {
+/// Start a runtime backed by the loopback services.
+async fn runtime(
+    server: &MockServer,
+    configured: bool,
+) -> Result<(Child, reqwest::Client, String), Box<dyn Error>> {
     use core::time::Duration;
     use std::net::TcpListener;
     use tokio::time::{sleep, timeout};
-    let server = services().await;
+
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let mut process = ChildCommand::new(env!("CARGO_BIN_EXE_auto-review"))
+    let mut command = ChildCommand::new(env!("CARGO_BIN_EXE_auto-review"));
+
+    let process = command
         .env_clear()
+        .envs(configured.then_some(("AGENTCORE_FINDINGS_DYNAMODB_TABLE", "findings")))
         .envs(env::var_os("SSL_CERT_FILE").map(|path| ("SSL_CERT_FILE", path)))
         .env("AWS_ENDPOINT_URL_DYNAMODB", server.uri())
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "fixture")
         .env("AWS_SECRET_ACCESS_KEY", "fixture")
-        .env("AGENTCORE_FINDINGS_DYNAMODB_TABLE", "findings")
         .args([
             "agentcore",
             "serve",
@@ -146,8 +146,104 @@ async fn semantic_review_sends_posted_findings_to_the_configured_table(
         }
     })
     .await?;
+    Ok((process, client, format!("http://{address}/invocations")))
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fallible runtime setup with assertions"
+)]
+async fn outcome_evaluation_uses_host_state_and_allows_close_after_open(
+) -> Result<(), Box<dyn Error>> {
+    let server = services().await;
+    let payload = json!({"provider":"forgejo","kind":"outcome_evaluation","owner":"o","repo":"r","pr_number":NUMBER});
+    let (mut process, client, url) = runtime(&server, true).await?;
+    let open = client.post(&url).json(&payload).send().await?;
+    assert_eq!(open.status(), reqwest::StatusCode::CONFLICT);
+    let body = open.json::<serde_json::Value>().await?;
+    assert_eq!(
+        body.get("error").ok_or("error")?,
+        "pull_request_open",
+        "{body}"
+    );
+    for merged in [false, true] {
+        Mock::given(path("/api/v1/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number":NUMBER,"title":"review","body":"","draft":false,"state":"closed","merged":merged,
+                "head":{"ref":"topic","sha":"final"},"base":{"ref":"main","sha":"cafef00d"}
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        let response = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(
+            response.get("status").ok_or("status")?,
+            "completed",
+            "{response}"
+        );
+        assert_eq!(
+            response.get("message").ok_or("message")?,
+            if merged {
+                "evaluated merged pull request"
+            } else {
+                "evaluated closed pull request"
+            }
+        );
+    }
+    process.kill().await?;
+    let requests = server.received_requests().await.ok_or("requests")?;
+    assert!(requests
+        .iter()
+        .any(|request| String::from_utf8_lossy(&request.body).contains("REPO#forgejo#o/r")));
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fallible runtime setup with assertions"
+)]
+async fn unconfigured_close_skips_host_and_review_still_requires_head() -> Result<(), Box<dyn Error>>
+{
+    let server = services().await;
+    let (mut process, client, url) = runtime(&server, false).await?;
+    let mut payload = json!({"provider":"forgejo","kind":"semantic_review","owner":"o","repo":"r","pr_number":NUMBER});
+    let review = client.post(&url).json(&payload).send().await?;
+    assert_eq!(review.status(), reqwest::StatusCode::BAD_REQUEST);
+    *payload.get_mut("kind").ok_or("kind")? = json!("outcome_evaluation");
+    let response = client
+        .post(url)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(response.get("status").ok_or("status")?, "not_configured");
+    assert!(server
+        .received_requests()
+        .await
+        .ok_or("requests")?
+        .is_empty());
+    process.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fallible runtime setup with assertions"
+)]
+async fn semantic_review_sends_posted_findings_to_the_configured_table(
+) -> Result<(), Box<dyn Error>> {
+    let server = services().await;
+    let (mut process, client, url) = runtime(&server, true).await?;
     client
-        .post(format!("http://{address}/invocations"))
+        .post(url)
         .json(&json!({
             "provider":"forgejo","kind":"semantic_review","owner":"o","repo":"r",
             "pr_number":NUMBER,"head_sha":"deadbeef","force":true
