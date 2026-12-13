@@ -5183,16 +5183,16 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     fn priced_review_with_capped_suggestions() -> CannedProvider {
-        // Eight distinct security suggestions fill the review body. A duplicate and
+        // Fourteen distinct security suggestions fill the review body. A duplicate and
         // the reliability suggestion beyond the cap must not inflate posted counts.
         let line: u32 = 2;
         let mut findings = vec![serde_json::json!({
             "path":"src/lib.rs", "line_start":line, "severity":"error", "message":"LOCAL-FINDING"
         })];
-        for index in [0].into_iter().chain(u8::MIN..8) {
+        for index in [0].into_iter().chain(u8::MIN..14) {
             findings.push(serde_json::json!({
                 "path":"src/lib.rs", "line_start":line, "severity":"warning",
-                "category":"security", "message":format!("{index}{}", "x".repeat(4096))
+                "category":"security", "message":format!("{index}{}", "\u{1f40d}".repeat(599))
             }));
         }
         findings.push(serde_json::json!({
@@ -5214,7 +5214,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     fn assert_posted_observation(observer: &RecordingObserver, cost: f64) {
         let expected = FindingCategory::ALL.map(|category| {
             if category == FindingCategory::Security {
-                8
+                14
             } else {
                 usize::from(category == FindingCategory::Correctness)
             }
@@ -5227,7 +5227,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    category_counts, errors: 1, notes: 0, warnings: 8, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 9
+                    category_counts, errors: 1, notes: 0, warnings: 14, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 15
                 } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -5680,6 +5680,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            truncated_count: 0,
             suppressed_count: 0,
             posted: Vec::new(),
             category_counts: [0; FindingCategory::ALL.len()],

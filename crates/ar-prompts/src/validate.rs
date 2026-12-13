@@ -31,10 +31,68 @@ pub enum ValidationError {
               renaming it changes the crate API"
 )]
 pub fn validate_review_output(json: &str) -> Result<ReviewOutput, ValidationError> {
+    with_truncation_count(json).map(|(output, _)| output)
+}
+
+/// Validate and count findings shortened in either or both fields.
+///
+/// # Errors
+///
+/// Returns the same parse and schema errors as [`validate_review_output`].
+#[inline]
+pub fn with_truncation_count(json: &str) -> Result<(ReviewOutput, usize), ValidationError> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| ValidationError::NotJson(err.to_string()))?;
-    serde_json::from_value::<ReviewOutput>(value)
-        .map_err(|err| ValidationError::SchemaMismatch(err.to_string()))
+    let mut output = serde_json::from_value::<ReviewOutput>(value)
+        .map_err(|err| ValidationError::SchemaMismatch(err.to_string()))?;
+    let mut count: usize = 0;
+    for finding in &mut output.findings {
+        let title = shorten_title(&mut finding.title);
+        let message = shorten_message(&mut finding.message);
+        if title || message {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok((output, count))
+}
+
+/// Shorten an oversized title in place and report whether it changed.
+#[inline]
+pub fn shorten_title(text: &mut String) -> bool {
+    shorten(text, 100)
+}
+
+/// Shorten an oversized message in place and report whether it changed.
+#[inline]
+pub fn shorten_message(text: &mut String) -> bool {
+    shorten(text, 600)
+}
+
+/// Cap Unicode scalar values at a whitespace boundary, including the ellipsis.
+fn shorten(text: &mut String, limit: usize) -> bool {
+    // Reserve the final character for the ellipsis only on overflow.
+    let mut chars = text.char_indices();
+    let Some((end, next)) = chars.nth(limit.saturating_sub(1)) else {
+        return false;
+    };
+    if chars.next().is_none() {
+        return false;
+    }
+    text.truncate(end);
+    // Keep a complete last word when the first omitted character is
+    // whitespace. Fall back to a character cut for a single long token.
+    let prefix = if next.is_whitespace() {
+        text.as_str()
+    } else {
+        text.rsplit_once(char::is_whitespace)
+            .map_or(text.as_str(), |(words, _)| words)
+    };
+    let words = prefix.trim_end();
+    if !words.is_empty() {
+        text.truncate(words.len());
+    }
+    text.push('\u{2026}');
+    true
 }
 
 #[cfg(test)]

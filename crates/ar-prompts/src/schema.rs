@@ -171,6 +171,11 @@ mod tests {
         assert!(required.contains(&"title"));
         assert!(required.contains(&"category"));
         assert_eq!(item["properties"]["title"]["type"], "string");
+        assert_eq!(item["properties"]["title"]["maxLength"].as_u64(), Some(100));
+        assert_eq!(
+            item["properties"]["message"]["maxLength"].as_u64(),
+            Some(600)
+        );
         assert_eq!(item["additionalProperties"], false);
     }
 

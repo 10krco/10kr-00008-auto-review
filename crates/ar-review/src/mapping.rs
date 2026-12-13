@@ -9,6 +9,7 @@ use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
+use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
 use std::path::Path;
@@ -24,20 +25,6 @@ const REVIEW_BODY_MAX_BYTES: usize = 32 * 1024;
 
 /// Leave room in the rendered body for the verdict and findings.
 const WITHHELD_PATH_NOTICE_MAX_BYTES: usize = 4_096;
-
-/// Cap on the `message` text inlined into each review comment's
-/// body. The review JSON schema enforces minLength=1 but no max,
-/// so a misbehaving LLM could emit multi-KB-per-finding messages.
-/// With many findings × huge messages, the `create_review` payload
-/// would either 422 (size limit) or render an unreadable wall of
-/// text. 4 KiB per message comfortably holds any actionable
-/// reviewer comment.
-const FINDING_MESSAGE_MAX_BYTES: usize = 4_096;
-
-/// Cap on the rendered finding title. The schema asks for 8 words or
-/// fewer but does not bound the length, so the model's title is not
-/// trusted to stay short.
-const FINDING_TITLE_MAX_BYTES: usize = 120;
 
 /// Presentation suffix, not part of the concern's identity.
 #[expect(
@@ -494,7 +481,7 @@ fn append_summary_findings(
         if summary.len() >= REVIEW_BODY_MAX_BYTES {
             break;
         }
-        let path = sanitize_title(&finding.path).replace("<!--", r"<\!--");
+        let path = single_line(&finding.path).replace("<!--", r"<\!--");
         let line = finding.line_start;
         let location = if line == 0 {
             path
@@ -621,15 +608,9 @@ pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
 
 /// Render the content shared by inline and summary findings.
 fn finding_body(finding: &ReviewFinding) -> String {
-    let escaped = finding.message.replace("<!--", r"<\!--");
-    let message = if escaped.len() > FINDING_MESSAGE_MAX_BYTES {
-        format!(
-            "{}… [truncated]",
-            char_boundary_prefix(&escaped, FINDING_MESSAGE_MAX_BYTES)
-        )
-    } else {
-        escaped
-    };
+    let mut message = finding.message.clone();
+    shorten_message(&mut message);
+    message = message.replace("<!--", r"<\!--");
     let label = severity_label(finding.severity);
     let title = sanitize_title(&finding.title);
     let disposition = if finding.severity == ReviewSeverity::Error {
@@ -653,19 +634,16 @@ fn finding_body(finding: &ReviewFinding) -> String {
     }
 }
 
-/// Make a model-supplied title safe to inline after the severity label:
-/// trim it, collapse every run of whitespace or control characters
-/// (newlines included) to a single space so it stays on one line, and cap
-/// it at [`FINDING_TITLE_MAX_BYTES`] on a char boundary with `…` appended
-/// when cut.
-#[expect(
-    clippy::non_ascii_literal,
-    reason = "the ellipsis is the exact character appended to cut titles in posted comments; \
-              a \\u{2026} escape would hide what reviewers see"
-)]
+/// Collapse whitespace and controls to keep the bounded headline on one line.
 fn sanitize_title(raw: &str) -> String {
-    let mut collapsed =
-        String::with_capacity(raw.len().min(FINDING_TITLE_MAX_BYTES.saturating_add(4)));
+    let mut title = single_line(raw);
+    shorten_title(&mut title);
+    title
+}
+
+/// Keep paths and headlines on one line in the review body.
+fn single_line(raw: &str) -> String {
+    let mut collapsed = String::new();
     let mut pending_space = false;
     for ch in raw.chars() {
         if ch.is_whitespace() || ch.is_control() {
@@ -678,16 +656,7 @@ fn sanitize_title(raw: &str) -> String {
             collapsed.push(ch);
         }
     }
-    if collapsed.len() <= FINDING_TITLE_MAX_BYTES {
-        return collapsed;
-    }
-    // Leave room for the ellipsis so the rendered title stays within the cap.
-    let budget = FINDING_TITLE_MAX_BYTES.saturating_sub('…'.len_utf8());
-    let mut truncated = char_boundary_prefix(&collapsed, budget)
-        .trim_end()
-        .to_owned();
-    truncated.push('…');
-    truncated
+    collapsed
 }
 
 /// Label that opens each inline comment, by severity.
@@ -986,16 +955,7 @@ mod tests {
             .and_then(|rest| rest.split_once("** — "))
             .map(|(title, _)| title)
             .expect("title segment");
-        assert!(
-            title.starts_with("Unchecked index y"),
-            "title was {title:?}"
-        );
-        assert!(title.ends_with('…'));
-        assert!(
-            title.len() <= FINDING_TITLE_MAX_BYTES,
-            "len {}",
-            title.len()
-        );
+        assert_eq!(title, "Unchecked index…");
         assert!(body.ends_with("do the thing"));
     }
 
@@ -1210,9 +1170,6 @@ mod tests {
         reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
     )]
     fn oversized_finding_message_is_truncated() {
-        // Per-finding message length isn't bounded by the schema.
-        // A misbehaving LLM emitting 50 findings × 100 KiB message
-        // each would 422 the create_review payload.
         let huge = "x".repeat(20_000);
         let finding = ReviewFinding {
             path: "src/x.rs".into(),
@@ -1226,12 +1183,7 @@ mod tests {
         };
         let req = request_for_head(&output("ok", vec![finding]), "x");
         let comment_body = strip_marker(&req.comments[0].body);
-        assert!(comment_body.contains("[truncated]"));
-        assert!(
-            comment_body.len() < FINDING_MESSAGE_MAX_BYTES + 64,
-            "expected ≤ cap + framing, got {}",
-            comment_body.len()
-        );
+        assert!(comment_body.ends_with(&format!("{}\u{2026}", "x".repeat(599))));
     }
 
     #[test]
