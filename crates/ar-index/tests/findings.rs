@@ -283,7 +283,7 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
                 json!({"ExpressionAttributeValues":{":prefix":{"S":prefix}}}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":items})))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
     }
@@ -484,5 +484,49 @@ async fn retention_skips_recent_runs_without_reading_the_pr() -> Result<(), Box<
         .iter()
         .all(|read| read.1 != "PR#0000000001#"));
     assert_eq!(*fake.items.lock().await, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, [finding]) = fixture();
+    let mut other = run.clone();
+    other.pr.provider = "forgejo".into();
+    other.findings_posted = 9;
+    let mut findings = vec![finding.clone()];
+    findings.extend((1..other.findings_posted).map(|n| Finding {
+        finding_id: format!("other-{n}"),
+        ..finding.clone()
+    }));
+    store.record_findings(&run, &[finding]).await?;
+    *fake.interrupt.lock().await = Some(1);
+    assert!(store.record_findings(&other, &findings).await.is_err());
+    let key = FindingKey {
+        review_id: run.review_id,
+        finding_id: "id".into(),
+    };
+    let feedback = Feedback {
+        actor_is_author: true,
+        actor_login: "alice".into(),
+        created_at: 12,
+        verb: FeedbackVerb::Incorrect,
+        reason: None,
+        source_comment_id: 7,
+    };
+    store.record_feedback(&key, &feedback).await?;
+    assert!(store
+        .findings_for_pr(&run.pr)
+        .await?
+        .iter()
+        .any(|row| row.outcome_source.as_deref() == Some("feedback")));
+    store.record_findings(&other, &findings).await?;
+    assert!(
+        matches!(store.record_feedback(&key,&feedback).await,Err(sqlx::Error::Protocol(message)) if message=="ambiguous finding identity")
+    );
     Ok(())
 }

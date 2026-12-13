@@ -156,14 +156,8 @@ impl DynamoDbFindingStore {
             .await?;
         for value in candidates.into_values() {
             let pr = serde_json::from_str(&value).map_err(invalid)?;
-            let marker = format!("{}FINDING#{}", prefix(&pr), key.finding_id);
-            let mut rows = decode(
-                &self
-                    .client
-                    .query(&self.table, &partition(&pr), &marker)
-                    .await?,
-            )?;
-            if marker_entry(&mut rows, &pr, key).is_some() && found.replace(pr).is_some() {
+            let mut rows = decode(&self.read_posting(&pr, key).await?)?;
+            if posting(&mut rows, &pr, key).is_some() && found.replace(pr).is_some() {
                 return Err(Error::Protocol("ambiguous finding identity".into()));
             }
         }
@@ -567,15 +561,6 @@ fn posting<'rows>(
     if !published(rows, pr, key.review_id) {
         return None;
     }
-    marker_entry(rows, pr, key)
-}
-
-/// Marker lookup before checking run visibility.
-fn marker_entry<'rows>(
-    rows: &'rows mut Rows,
-    pr: &FindingPr,
-    key: &FindingKey,
-) -> Option<&'rows mut Posting> {
     let Item::Findings(group) =
         rows.get_mut(&format!("{}FINDING#{}", prefix(pr), key.finding_id))?
     else {
