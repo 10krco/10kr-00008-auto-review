@@ -449,37 +449,46 @@ async fn collect_reactions(
     }
     for row in rows {
         let Some(id) = row.comment_id else { continue };
-        let mut positive: u32 = 0;
-        let mut negative: u32 = 0;
-        if let Some(login) = bot.as_deref() {
-            for reaction in host
-                .list_comment_reactions(&key.owner, &key.repo, id)
+        let counts = if let Some(login) = bot.as_deref() {
+            host.list_comment_reactions(&key.owner, &key.repo, id)
                 .await
-                .unwrap_or_default()
-            {
-                if reaction.user_login.is_empty() || reaction.user_login.eq_ignore_ascii_case(login)
-                {
-                    continue;
-                }
-                match reaction.content.as_str() {
-                    "+1" | "heart" | "hooray" | "rocket" => positive = positive.saturating_add(1),
-                    "-1" | "confused" => negative = negative.saturating_add(1),
-                    _ => {}
-                }
-            }
-        }
+                .ok()
+                .map(|reactions| reaction_counts(login, reactions))
+        } else {
+            None
+        };
         let resolved = resolutions.get(&id).copied().flatten();
+        if counts.is_none() && resolved.is_none() {
+            continue;
+        }
         if store
-            .set_comment_signals(row, positive, negative, resolved)
+            .set_comment_signals(row, counts, resolved)
             .await
             .is_err()
         {
             tracing::warn!("could not store finding reactions");
         }
-        if let Some(metrics) = observer {
+        if let (Some(metrics), Some((positive, negative))) = (observer, counts) {
             metrics.reactions(positive, negative);
         }
     }
+}
+
+/// Count only reactions from identified users other than the reviewer.
+fn reaction_counts(login: &str, reactions: Vec<ar_forge::Reaction>) -> (u32, u32) {
+    let mut positive: u32 = 0;
+    let mut negative: u32 = 0;
+    for reaction in reactions {
+        if reaction.user_login.is_empty() || reaction.user_login.eq_ignore_ascii_case(login) {
+            continue;
+        }
+        match reaction.content.as_str() {
+            "+1" | "heart" | "hooray" | "rocket" => positive = positive.saturating_add(1),
+            "-1" | "confused" => negative = negative.saturating_add(1),
+            _ => {}
+        }
+    }
+    (positive, negative)
 }
 
 /// Decode only known values from the final snapshot. A human dismissal

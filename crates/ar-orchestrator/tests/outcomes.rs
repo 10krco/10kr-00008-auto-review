@@ -1260,6 +1260,20 @@ async fn finding_reactions_storage_failure_preserves_evaluation() -> Result<(), 
             45,
         )
         .await?;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"slug":"reviewer","id":u64::MIN})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/comments/45/reactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
     let pool = sqlx::SqlitePool::connect(db.to_str().ok_or("path")?).await?;
     sqlx::query(
         "CREATE TRIGGER reject_sample BEFORE UPDATE OF reactions_positive ON review_findings

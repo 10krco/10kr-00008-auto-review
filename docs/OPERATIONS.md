@@ -575,8 +575,10 @@ reviewer's own reactions. The gateway adds `+1`, `heart`, `hooray` and
 `rocket` to `auto_review_finding_reactions_total{polarity="positive"}`
 and `-1` and `confused` to the `negative` series. Repeated close events
 can count the same reactions again. Sampling gets at most 15 seconds per
-PR and stops 10 seconds before the gateway deadline. Host errors yield
-zero counts. Timeouts or storage errors can leave samples missing or stale.
+PR and stops 10 seconds before the gateway deadline. Each failed read leaves
+the previous value intact, initially zero for counts and unknown for
+resolution. A successful empty reaction list resets counts to zero.
+Timeouts or storage errors can leave samples missing or stale.
 These signals never change a verdict.
 
 `AR_LLM_MAX_INFLIGHT` caps simultaneous LLM provider calls

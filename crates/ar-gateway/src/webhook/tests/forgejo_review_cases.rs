@@ -1884,6 +1884,7 @@ async fn forgejo_finding_reactions_and_resolution_at_close() {
                     .insert_header("x-total-count", "1")
                     .set_body_json(body),
             )
+            .up_to_n_times(1)
             .mount(&fixture.server)
             .await;
     }
@@ -1910,6 +1911,39 @@ async fn forgejo_finding_reactions_and_resolution_at_close() {
         assert!(text.contains(&format!(
             "auto_review_finding_reactions_total{{polarity=\"{polarity}\"}} {count}\n"
         )));
+    }
+    for (response, expected) in [
+        (ResponseTemplate::new(403), (2, 1)),
+        (ResponseTemplate::new(200).set_body_json(json!([])), (0, 0)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/comments/44/reactions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&fixture.server)
+            .await;
+        outcome_judge(&llm)
+            .with_observer(&observer)
+            .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", "merged")
+            .await
+            .unwrap();
+        let refreshed = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (refreshed.reactions_positive, refreshed.reactions_negative),
+            expected
+        );
+        assert_eq!(refreshed.thread_resolved, Some(true));
+        for line in text
+            .lines()
+            .filter(|line| line.starts_with("auto_review_finding_reactions_total{"))
+        {
+            assert!(fixture
+                .state
+                .metrics
+                .render()
+                .lines()
+                .any(|new| new == line));
+        }
     }
 }
 
