@@ -1558,6 +1558,7 @@ mod tests {
             findings: vec![
                 ReviewFinding {
                     original_message: None,
+                    suggestion: None,
                     path: "src/auth.rs".into(),
                     line_start: 42,
                     side: FindingSide::New,
@@ -1569,6 +1570,7 @@ mod tests {
                 },
                 ReviewFinding {
                     original_message: None,
+                    suggestion: None,
                     path: "src/util.rs".into(),
                     line_start: 7,
                     side: FindingSide::New,
@@ -1614,6 +1616,7 @@ mod tests {
             findings: vec![
                 ReviewFinding {
                     original_message: None,
+                    suggestion: None,
                     path: "x.rs".into(),
                     line_start: 1,
                     side: FindingSide::New,
@@ -1625,6 +1628,7 @@ mod tests {
                 },
                 ReviewFinding {
                     original_message: None,
+                    suggestion: None,
                     path: "x.rs".into(),
                     line_start: 1,
                     side: FindingSide::New,

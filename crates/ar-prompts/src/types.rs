@@ -117,6 +117,8 @@ pub struct ReviewFinding {
     pub line_end: Option<u32>,
     pub severity: ReviewSeverity,
     pub message: String,
+    /// Complete new-side replacement, without Markdown fences.
+    pub suggestion: Option<String>,
     /// Short headline (8 words or fewer). Empty when the model omitted it.
     #[serde(default)]
     pub title: String,

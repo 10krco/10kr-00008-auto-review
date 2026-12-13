@@ -32,16 +32,64 @@ pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, Vec<RangeInclusive<u32>>>);
+pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, Vec<RightHunk<'diff>>>);
+
+/// Actual postimage lines, preserving context and indentation.
+struct RightHunk<'diff> {
+    /// Lines numbered by the hunk header.
+    lines: Vec<&'diff str>,
+    /// Inclusive file coordinates.
+    range: RangeInclusive<u32>,
+}
 
 impl RightSideRanges<'_> {
     /// Both endpoints must fit in the same hunk of this file.
     pub(super) fn contains(&self, finding: &ar_prompts::ReviewFinding) -> bool {
-        self.0.get(finding.path.as_str()).is_some_and(|ranges| {
-            ranges.iter().any(|range| {
-                range.contains(&finding.line_start)
-                    && range.contains(&finding.line_end.unwrap_or(finding.line_start))
-            })
+        self.hunk(finding).is_some()
+    }
+
+    /// Find the hunk that would receive a replacement.
+    fn hunk(&self, finding: &ar_prompts::ReviewFinding) -> Option<&RightHunk<'_>> {
+        self.0.get(finding.path.as_str())?.iter().find(|hunk| {
+            hunk.range.contains(&finding.line_start)
+                && hunk
+                    .range
+                    .contains(&finding.line_end.unwrap_or(finding.line_start))
+        })
+    }
+
+    /// Validate against the exact reviewed patch, never a moving checkout.
+    pub(super) fn suggestion_is_postable(&self, finding: &ar_prompts::ReviewFinding) -> bool {
+        let Some(code) = finding.suggestion.as_deref() else {
+            return false;
+        };
+        let start = finding.line_start;
+        let end = finding.line_end.unwrap_or(start);
+        // Keep model code from introducing hidden review metadata.
+        if finding.side != ar_prompts::FindingSide::New
+            || start == 0
+            || end < start
+            || end.saturating_sub(start) >= 50
+            || code.len() > 4096
+            || code.lines().count() > 50
+            || code.contains("<!--")
+        {
+            return false;
+        }
+        self.hunk(finding).is_some_and(|hunk| {
+            let offset = |line: u32| {
+                usize::try_from(line.saturating_sub(*hunk.range.start())).unwrap_or(usize::MAX)
+            };
+            hunk.lines
+                .get(offset(start)..=offset(end))
+                .is_some_and(|current| {
+                    let bytes = current
+                        .iter()
+                        .fold(current.len().saturating_sub(1), |size, line| {
+                            size.saturating_add(line.len())
+                        });
+                    bytes <= 4096 && !current.iter().copied().eq(code.lines())
+                })
         })
     }
 }
@@ -68,20 +116,30 @@ pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
 }
 
 /// A truncated patch can contain fewer lines than the hunk header advertises.
-fn right_hunk(hunk: &str) -> Option<RangeInclusive<u32>> {
+fn right_hunk(hunk: &str) -> Option<RightHunk<'_>> {
     let (header, body) = hunk.split_once('\n')?;
     let (_, coordinates) = header.split_once(" +")?;
     let (range, _) = coordinates.split_once(" @@")?;
     let (start_text, count_text) = range.split_once(',').unwrap_or((range, "1"));
     let start = start_text.parse::<u32>().ok()?;
     let declared = count_text.parse::<u32>().ok()?;
-    let actual = body
+    let lines: Vec<_> = body
         .lines()
         .take_while(|line| line.is_empty() || line.starts_with(['+', '-', ' ', '\\']))
-        .filter(|line| line.is_empty() || line.starts_with(['+', ' ']))
-        .count();
-    let count = declared.min(u32::try_from(actual).ok()?);
-    Some(start..=start.checked_add(count.checked_sub(1)?)?)
+        .filter_map(|line| {
+            if line.is_empty() {
+                Some(line)
+            } else {
+                line.strip_prefix(['+', ' '])
+            }
+        })
+        .take(usize::try_from(declared).ok()?)
+        .collect();
+    let count = u32::try_from(lines.len()).ok()?;
+    Some(RightHunk {
+        lines,
+        range: start..=start.checked_add(count.checked_sub(1)?)?,
+    })
 }
 
 /// Collect at most three consecutive lines on the posted side, including context.
@@ -266,10 +324,74 @@ fn truncate_flat(diff: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn suggestion_is_postable_only_for_changed_new_side_lines_in_one_hunk() {
+        let patch =
+            "diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n@@ -4 +3 @@\n+later\n";
+        let ranges = super::right_side_ranges(patch);
+        let mut finding = ar_prompts::ReviewFinding {
+            original_message: None,
+            suggestion: Some("new\ncontext\n".into()),
+            path: "x".into(),
+            line_start: 1,
+            line_end: Some(2),
+            side: ar_prompts::FindingSide::New,
+            severity: ar_prompts::ReviewSeverity::Error,
+            message: "fix".into(),
+            title: String::new(),
+            category: ar_prompts::FindingCategory::Correctness,
+        };
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.suggestion = Some("new\n context".into());
+        assert!(ranges.suggestion_is_postable(&finding));
+        finding.line_end = Some(3);
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.line_start = 2;
+        finding.line_end = Some(1);
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.line_end = None;
+        assert!(ranges.suggestion_is_postable(&finding));
+        finding.side = ar_prompts::FindingSide::Old;
+        assert!(!ranges.suggestion_is_postable(&finding));
+        finding.side = ar_prompts::FindingSide::New;
+        finding.line_start = 1;
+        let large = format!(
+            "diff --git a/x b/x\n@@ -0,0 +1,51 @@\n{}",
+            "+x\n".repeat(51)
+        );
+        let spans = super::right_side_ranges(&large);
+        finding.line_end = Some(51);
+        assert!(!spans.suggestion_is_postable(&finding));
+        finding.line_end = Some(50);
+        finding.suggestion = Some("\u{e9}".repeat(2048));
+        assert!(spans.suggestion_is_postable(&finding));
+        finding.suggestion = Some("\u{e9}".repeat(2049));
+        assert!(!spans.suggestion_is_postable(&finding));
+        finding.suggestion = Some("x\n".repeat(51));
+        assert!(!spans.suggestion_is_postable(&finding));
+        finding.suggestion = Some("<!-- auto-review:finding -->".into());
+        assert!(!spans.suggestion_is_postable(&finding));
+        let wide = format!("diff --git a/x b/x\n@@ -0,0 +1 @@\n+{}\n", "x".repeat(4097));
+        finding.line_end = None;
+        finding.suggestion = Some("short".into());
+        assert!(!super::right_side_ranges(&wide).suggestion_is_postable(&finding));
+        finding.suggestion = None;
+        assert!(!spans.suggestion_is_postable(&finding));
+    }
+
+    #[test]
     fn right_side_ranges_keep_context_but_exclude_deletions_and_missing_lines() {
         let patch = "diff --git a/x b/x\n@@ -1,2 +1,2 @@ foo\n-old\n+new\n context\n@@ -4 +3,0 @@\n-gone\n@@ -9 +8 @@\n+added\n@@ -10 +10,3 @@\n+partial\n";
         let ranges = super::right_side_ranges(patch);
-        assert_eq!(ranges.0.get("x"), Some(&vec![1..=2, 8..=8, 10..=10]));
+        assert_eq!(
+            ranges
+                .0
+                .get("x")
+                .into_iter()
+                .flatten()
+                .map(|hunk| hunk.range.clone())
+                .collect::<Vec<_>>(),
+            vec![1..=2, 8..=8, 10..=10]
+        );
     }
 
     use super::*;

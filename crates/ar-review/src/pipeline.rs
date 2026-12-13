@@ -2102,7 +2102,7 @@ mod tests {
         let body = if addressed {
             concern.to_owned()
         } else {
-            format!("{concern}\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.")
+            format!("{concern}\n\n````suggestion\nhandle()?;\n````\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.")
         };
         let mut thread = ar_forge::OwnedReviewThread::new(
             "thread".to_owned(),
@@ -2216,6 +2216,7 @@ mod tests {
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
             original_message: None,
+            suggestion: None,
             path: path.into(),
             line_start: 1,
             side: FindingSide::New,

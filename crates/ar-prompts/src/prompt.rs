@@ -70,6 +70,10 @@ Rules:
   fallback for an unknown line. Unchanged code can be evidence, but is not \
   itself the anchor. Explain how the edit causes the problem. \
   If you have nothing useful to say, return `findings: []`.
+- Set `suggestion` only for a local, concrete fix entirely inside the cited \
+  new-file range. Supply the complete replacement for `line_start` through \
+  `line_end` inclusive (one line when null), preserving indentation without \
+  Markdown fences. Otherwise use null. Never put suggestions in the message.
 - Do not flag style/formatting unless the codebase has explicit conventions \
   in the diff. Do not invent issues to look thorough.
 - Severity: `error` = bug or security issue; `warning` = likely bug or risky \

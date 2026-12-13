@@ -34,6 +34,7 @@ use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmR
 use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
+use ar_prompts::markdown::{append_suggestion, escape_fences, pick_fence};
 use ar_review::config::RepoConfig;
 use ar_review::ignored::{
     extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
@@ -1145,8 +1146,8 @@ impl ChatHandler<'_> {
             })
             .collect();
         let body = format!(
-            "{} posted {} suggested {}. Each is applicable inline; \
-             review and click 'Apply suggestion' on the ones you want.",
+            "{} posted {} suggested {}. Review before applying on GitHub or Forgejo v18 and later. \
+             On older Forgejo versions, copy the code manually.",
             kind.label(),
             comments.len(),
             kind.unit_plural(comments.len()),
@@ -1633,50 +1634,11 @@ fn format_suggestion_body(patch: &AutofixPatch) -> String {
             .saturating_add(64),
     );
     if !reason.trim().is_empty() {
-        out.push_str(reason.trim());
+        out.push_str(&escape_fences(reason.trim()));
         out.push_str("\n\n");
     }
-    // Pick a fence longer than any backtick run inside the
-    // replacement, so a replacement that contains ```...``` (e.g. a
-    // markdown file diff or a bash heredoc) doesn't prematurely
-    // close the suggestion block. CommonMark requires the opening
-    // and closing fences to use the same length, and the closing
-    // fence's length must be >= the longest internal run.
-    let fence = pick_fence(&replacement);
-    out.push_str(&fence);
-    out.push_str("suggestion\n");
-    out.push_str(&replacement);
-    if !replacement.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&fence);
+    append_suggestion(&mut out, &replacement);
     out
-}
-
-/// Return a backtick fence (≥ 3 backticks) that's strictly longer
-/// than the longest backtick run inside `body`. CommonMark fenced
-/// code blocks require the closing fence's length to match the
-/// opening fence and exceed any internal backtick run.
-fn pick_fence(body: &str) -> String {
-    let max_internal = longest_backtick_run(body);
-    "`".repeat(max_internal.max(2).saturating_add(1))
-}
-
-/// Length of the longest run of consecutive backticks in `body`.
-fn longest_backtick_run(body: &str) -> usize {
-    let mut max: usize = 0;
-    let mut current: usize = 0;
-    for ch in body.chars() {
-        if ch == '`' {
-            current = current.saturating_add(1);
-            if current > max {
-                max = current;
-            }
-        } else {
-            current = 0;
-        }
-    }
-    max
 }
 
 /// Extract paths for inline suggestions from visible sections of the diff.
@@ -3929,31 +3891,6 @@ incorrect",
         );
         // The closing fence must match.
         assert!(body.trim_end().ends_with("````"));
-    }
-
-    #[test]
-    fn pick_fence_default_is_three_backticks() {
-        // Plain replacement with no internal backticks → standard
-        // 3-backtick fence (preserves prior behaviour for the
-        // common case).
-        assert_eq!(pick_fence("plain code"), "```");
-        assert_eq!(pick_fence("code with `single` backticks"), "```");
-    }
-
-    #[test]
-    fn pick_fence_grows_one_longer_than_internal_run() {
-        assert_eq!(pick_fence("a ``` b"), "````");
-        assert_eq!(pick_fence("a ```` b"), "`````");
-    }
-
-    #[test]
-    fn longest_backtick_run_counts_consecutive_only() {
-        assert_eq!(longest_backtick_run("no backticks"), 0);
-        assert_eq!(longest_backtick_run("`a`"), 1);
-        assert_eq!(longest_backtick_run("``code``"), 2);
-        assert_eq!(longest_backtick_run("```hi``` and ``"), 3);
-        // Non-consecutive runs don't merge.
-        assert_eq!(longest_backtick_run("`` x ``"), 2);
     }
 
     /// Contract: every user-facing `ChatCommand` variant must appear as a

@@ -52,8 +52,15 @@ impl ThreadStatus {
                 })
                 && thread.findings().any(|posted| {
                     let (finding, _) = split_comparison(posted);
-                    finding == comment.body
-                        || finding.strip_suffix(UNCERTAINTY_FOOTER) == Some(comment.body.as_str())
+                    // A different or omitted fix still describes the same concern.
+                    let prose = finding.strip_suffix(UNCERTAINTY_FOOTER).unwrap_or(finding);
+                    prose == comment.body
+                        || prose
+                            .strip_prefix(&comment.body)
+                            .and_then(|tail| tail.strip_prefix("\n\n```"))
+                            .is_some_and(|tail| {
+                                tail.trim_start_matches('`').starts_with("suggestion\n")
+                            })
                 })
         })
     }

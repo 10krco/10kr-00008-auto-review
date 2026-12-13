@@ -94,6 +94,11 @@ Only blocking findings open inline review threads. Warnings and notes are listed
 under **Non-blocking suggestions** in the review summary, so they do not
 create conversations that the repository requires you to resolve.
 
+An inline comment can include a suggested replacement for the highlighted
+lines. Review the code before applying it on GitHub or Forgejo v18 and later.
+Earlier Forgejo versions show a plain code block you can copy manually.
+The bot never applies a suggestion.
+
 Reply in a blocking thread with a technical explanation if the finding does
 not apply, or push a fix. On the next review, the bot checks its own open
 blocking threads against the current diff and replies. When a push reverts the
@@ -379,7 +384,8 @@ to lowest.
 `security`, `correctness`, `reliability`, `compatibility`, `performance`,
 `ci_coverage`, `tests`, `documentation`, `refactor`, `naming`, `style`.
 
-Ties keep their original order. Expand **more findings not posted inline**
+Within a category and severity, findings with a postable suggestion come first.
+Remaining ties keep their original order. Expand **more findings not posted inline**
 to see the remaining blockers. They still count toward the verdict and
 merge recommendation. File-level blockers, warnings and notes keep their
 own sections and use no inline slots.

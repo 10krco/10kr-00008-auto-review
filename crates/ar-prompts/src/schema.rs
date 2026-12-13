@@ -170,6 +170,11 @@ mod tests {
             .collect();
         assert!(required.contains(&"title"));
         assert!(required.contains(&"category"));
+        assert!(required.contains(&"suggestion"));
+        assert_eq!(
+            item["properties"]["suggestion"]["type"],
+            serde_json::json!(["string", "null"])
+        );
         assert_eq!(item["properties"]["title"]["type"], "string");
         assert_eq!(item["properties"]["title"]["maxLength"].as_u64(), Some(100));
         assert_eq!(

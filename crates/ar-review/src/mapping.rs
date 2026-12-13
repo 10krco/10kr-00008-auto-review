@@ -2,13 +2,14 @@
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::config::ReviewSettings;
-use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges};
+use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSideRanges};
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
+use ar_prompts::markdown::{append_suggestion, escape_fences};
 use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
@@ -341,16 +342,7 @@ pub(super) fn map_review_with_evidence(
         .len()
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
-    let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments);
-    let mut comments = Vec::new();
-    for finding in selected {
-        let mut comment = finding_to_comment(finding);
-        if uncertain.contains(finding) {
-            comment.body.push_str(UNCERTAINTY_FOOTER);
-        }
-        posted.push(stamp(&mut comment, finding, posting, &posted));
-        comments.push(comment);
-    }
+    let (comments, overflow) = inline_comments(inline, posting, &ranges, uncertain, &mut posted);
     let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
@@ -408,6 +400,37 @@ pub(super) fn map_review_with_evidence(
         recommendation,
         findings,
     )
+}
+
+/// Rank and render validated inline comments before stamping trusted metadata.
+fn inline_comments<'finding>(
+    inline: Vec<&'finding ReviewFinding>,
+    posting: &Posting<'_>,
+    ranges: &RightSideRanges<'_>,
+    uncertain: &[ReviewFinding],
+    posted: &mut Vec<PostedFinding>,
+) -> (Vec<ReviewComment>, Vec<&'finding ReviewFinding>) {
+    let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments, |finding| {
+        ranges.suggestion_is_postable(finding)
+    });
+    let mut comments = Vec::new();
+    for finding in selected {
+        let mut comment = finding_to_comment(finding);
+        if let Some(code) = finding
+            .suggestion
+            .as_deref()
+            .filter(|_| ranges.suggestion_is_postable(finding))
+        {
+            comment.body.push_str("\n\n");
+            append_suggestion(&mut comment.body, code);
+        }
+        if uncertain.contains(finding) {
+            comment.body.push_str(UNCERTAINTY_FOOTER);
+        }
+        posted.push(stamp(&mut comment, finding, posting, posted));
+        comments.push(comment);
+    }
+    (comments, overflow)
 }
 
 /// Keep model text on one row and outside the surrounding HTML.
@@ -611,7 +634,7 @@ fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
 pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
     ReviewComment {
         path: finding.path.clone(),
-        body: finding_body(finding).replace("<!--", r"<\!--"),
+        body: escape_fences(&finding_body(finding)).replace("<!--", r"<\!--"),
         old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
         new_line_end: finding
             .line_end
@@ -884,6 +907,7 @@ mod tests {
     fn finding(severity: ReviewSeverity, line_start: u32, line_end: Option<u32>) -> ReviewFinding {
         ReviewFinding {
             original_message: None,
+            suggestion: None,
             path: "src/x.rs".into(),
             line_start,
             side: FindingSide::New,
@@ -1208,6 +1232,7 @@ mod tests {
         let huge = "x".repeat(20_000);
         let finding = ReviewFinding {
             original_message: None,
+            suggestion: None,
             path: "src/x.rs".into(),
             line_start: 1,
             side: FindingSide::New,
