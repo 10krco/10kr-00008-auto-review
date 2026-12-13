@@ -114,7 +114,6 @@ impl DynamoDbFindingStore {
         apply: impl Fn(&mut Rows) -> Result<T, Error> + Send + Sync,
     ) -> Result<T, Error> {
         const ATTEMPTS: usize = 8;
-        let cursor = format!("{}STATE", prefix(pr));
         for _ in 0..ATTEMPTS {
             let old = if let Some(key) = target {
                 self.read_posting(pr, key).await?
@@ -123,12 +122,8 @@ impl DynamoDbFindingStore {
             };
             let mut rows = decode(&old)?;
             let result = apply(&mut rows)?;
-            let (version, head) = revision(&rows, pr);
-            if target.is_none() || head.is_some() {
-                rows.insert(
-                    cursor.clone(),
-                    Item::Revision(version.saturating_add(1), head.cloned()),
-                );
+            if target.is_none() {
+                advance(&mut rows, pr);
             }
             let changes = diff(pr, old, &rows)?;
             if changes.is_empty() || self.client.write(&self.table, changes).await? {
@@ -256,6 +251,22 @@ impl FindingStore for DynamoDbFindingStore {
             let sk = sort
                 .strip_prefix(&format!("{}#", partition(&pr)))
                 .ok_or_else(|| invalid(()))?;
+            // Skip recent runs before taking a full snapshot. purge_batch
+            // repeats this check inside the conditional edit.
+            let Some(payload) = self
+                .client
+                .query(&self.table, &partition(&pr), sk)
+                .await?
+                .remove(sk)
+            else {
+                continue;
+            };
+            let Item::Run(run, phase) = serde_json::from_str(&payload).map_err(invalid)? else {
+                return Err(invalid(()));
+            };
+            if run.posted_at >= cutoff && phase != Phase::Deleting {
+                continue;
+            }
             loop {
                 if let Some(deleted) = self
                     .edit(&pr, None, |rows| purge_batch(rows, sk, cutoff))
@@ -449,6 +460,7 @@ impl FindingStore for DynamoDbFindingStore {
             if resolved.is_some() {
                 entry.row.thread_resolved = resolved;
             }
+            advance(rows, &row.pr);
             Ok(())
         })
         .await
@@ -466,7 +478,12 @@ impl FindingStore for DynamoDbFindingStore {
         self.edit(&pr, Some(key), |rows| {
             let current = observation(rows, &pr, key.review_id).cloned();
             if let Some(entry) = posting(rows, &pr, key) {
-                evaluate(entry, evaluation, observed_final_head, current.as_ref());
+                // Visible verdicts must conflict with even the first head
+                // registration. A late reserved result only populates the
+                // private cache and needs just the marker comparison.
+                if evaluate(entry, evaluation, observed_final_head, current.as_ref()) {
+                    advance(rows, &pr);
+                }
             }
             Ok(())
         })
@@ -685,7 +702,7 @@ fn evaluate(
     evaluation: &Evaluation,
     observed: Option<&str>,
     current: Option<&Observation>,
-) {
+) -> bool {
     let head = evaluation.final_head_sha.as_str();
     if matches!(evaluation.outcome_source, EvaluationSource::LlmJudge) {
         if let Some(slot) = entry.slots.get_mut(head) {
@@ -705,7 +722,7 @@ fn evaluate(
                     && (row.outcome_source.as_deref() == Some("skipped")
                         || matches!(row.outcome.as_str(), "pending" | "not_addressed")))))
     {
-        return;
+        return false;
     }
     if let Some(value) = current {
         row.pr_state_at_eval = Some(value.state.clone());
@@ -736,6 +753,16 @@ fn evaluate(
     row.outcome_at = Some(result.outcome_at);
     row.outcome_reason.clone_from(&result.outcome_reason);
     row.final_head_sha = Some(head.into());
+    true
+}
+
+/// Include the PR snapshot in this atomic write.
+fn advance(rows: &mut Rows, pr: &FindingPr) {
+    let (version, head) = revision(rows, pr);
+    rows.insert(
+        format!("{}STATE", prefix(pr)),
+        Item::Revision(version.saturating_add(1), head.cloned()),
+    );
 }
 
 /// Revision serializing cross-marker changes.

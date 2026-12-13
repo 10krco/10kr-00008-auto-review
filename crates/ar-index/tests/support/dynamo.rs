@@ -2,6 +2,7 @@
 use alloc::collections::BTreeMap;
 use ar_index::dynamodb_findings::{Change, DynamoDbFindingStoreClient};
 use async_trait::async_trait;
+use core::mem::take;
 use tokio::sync::{Mutex, Notify};
 
 /// Items and observed reads, shared by independent store instances.
@@ -13,6 +14,8 @@ pub struct Fake {
     pub items: Mutex<BTreeMap<(String, String), String>>,
     /// Pause a writer once the requested number of transactions commits.
     pub pause_after: Mutex<Option<usize>>,
+    /// Hold the next write before checking conditions.
+    pub pause_before: Mutex<bool>,
     /// Let a concurrent client run while the first writer is waiting.
     pub paused: Notify,
     /// Key conditions sent to the fake.
@@ -55,6 +58,10 @@ impl DynamoDbFindingStoreClient for Fake {
                     return Err(sqlx::Error::Protocol("offline".into()));
                 }
             }
+        }
+        if take(&mut *self.pause_before.lock().await) {
+            self.paused.notify_one();
+            self.resume.notified().await;
         }
         let mut items = self.items.lock().await;
         if changes.iter().any(|change| {

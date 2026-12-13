@@ -224,6 +224,17 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
         finding_id: "id".into(),
     };
     seed.record_findings(&run, &findings).await?;
+    seed.begin_evaluation(&run.pr, "last", "open").await?;
+    seed.reserve_judgment(&key, "last", 1).await?;
+    seed.begin_evaluation(&run.pr, "next", "open").await?;
+    let verdict = Evaluation {
+        final_head_sha: "last".into(),
+        outcome: Verdict::Addressed,
+        outcome_at: 15,
+        outcome_source: EvaluationSource::LlmJudge,
+        outcome_reason: None,
+        pr_state_at_eval: "open".into(),
+    };
     let marker = "PR#0000000001#FINDING#id";
     let pk = "REPO#github#o/r";
     let item_key = (pk.to_owned(), marker.to_owned());
@@ -231,6 +242,11 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
     let run_key = "PR#0000000001#RUN#2";
     let run_payload = seeded.get(&(pk.to_owned(), run_key.into())).ok_or("run")?;
     let run_item = attribute(run_key, run_payload);
+    let state = "PR#0000000001#STATE";
+    let state_item = attribute(
+        state,
+        seeded.get(&(pk.to_owned(), state.into())).ok_or("state")?,
+    );
     let pending = seeded.get(&item_key).cloned().ok_or("missing pending")?;
     drop(seeded);
     seed.record_feedback(
@@ -245,6 +261,7 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
         },
     )
     .await?;
+    seed.set_outcome(&key, &verdict).await?;
     let decided = fake
         .items
         .lock()
@@ -259,7 +276,7 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
         .expect(1).mount(&server).await;
     for (prefix, items) in [
         ("PR#0000000001#RUN#2", vec![run_item]),
-        ("PR#0000000001#STATE", Vec::new()),
+        (state, vec![state_item]),
     ] {
         Mock::given(query())
             .and(body_partial_json(
@@ -288,19 +305,7 @@ async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dy
         .endpoint_url(server.uri())
         .build();
     let store = DynamoDbFindingStore::new(aws_sdk_dynamodb::Client::from_conf(config), "findings");
-    store
-        .set_outcome(
-            &key,
-            &Evaluation {
-                final_head_sha: "last".into(),
-                outcome: Verdict::Addressed,
-                outcome_source: EvaluationSource::Deterministic,
-                outcome_at: 15,
-                outcome_reason: None,
-                pr_state_at_eval: "merged".into(),
-            },
-        )
-        .await?;
+    store.set_outcome(&key, &verdict).await?;
     Ok(())
 }
 
@@ -399,5 +404,85 @@ async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<d
     tokio::try_join!(store.record_findings(&run, &findings), replacement)?;
     store.record_findings(&run, &findings).await?;
     assert_eq!(store.findings_for_pr(&run.pr).await?.len(), 17);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
+    for existing in [false, true] {
+        let fake = Arc::new(dynamo::Fake::default());
+        let store = ar_index::DynamoDbFindingStore::from_parts(
+            Arc::<dynamo::Fake>::clone(&fake),
+            "findings",
+        );
+        let (run, findings) = fixture();
+        store.record_findings(&run, &findings).await?;
+        let key = FindingKey {
+            review_id: run.review_id,
+            finding_id: "id".into(),
+        };
+        let mut evaluation = Evaluation {
+            final_head_sha: "old".into(),
+            outcome: Verdict::Addressed,
+            outcome_source: EvaluationSource::Deterministic,
+            outcome_at: 12,
+            outcome_reason: None,
+            pr_state_at_eval: "open".into(),
+        };
+        if existing {
+            evaluation.outcome_at = 10;
+            store.set_outcome(&key, &evaluation).await?;
+            evaluation.outcome_at = 12;
+        }
+        *fake.pause_before.lock().await = true;
+        let register = async {
+            fake.paused.notified().await;
+            store.begin_evaluation(&run.pr, "current", "open").await?;
+            fake.resume.notify_one();
+            Ok::<_, sqlx::Error>(())
+        };
+        tokio::try_join!(store.set_outcome(&key, &evaluation), register)?;
+        if existing {
+            assert_eq!(
+                store
+                    .findings_for_pr(&run.pr)
+                    .await?
+                    .first()
+                    .and_then(|row| row.outcome_at),
+                Some(10)
+            );
+            continue;
+        }
+        evaluation.final_head_sha = "current".into();
+        store.set_outcome(&key, &evaluation).await?;
+        let rows = store.findings_for_pr(&run.pr).await?;
+        assert_eq!(
+            rows.first().and_then(|row| row.final_head_sha.as_deref()),
+            Some("current")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn retention_skips_recent_runs_without_reading_the_pr() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    fake.reads.lock().await.clear();
+    let before = fake.items.lock().await.clone();
+    assert_eq!(store.purge_older_than(run.posted_at).await?, 0);
+    assert!(fake
+        .reads
+        .lock()
+        .await
+        .iter()
+        .all(|read| read.1 != "PR#0000000001#"));
+    assert_eq!(*fake.items.lock().await, before);
     Ok(())
 }
