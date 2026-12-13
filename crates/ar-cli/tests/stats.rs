@@ -205,3 +205,59 @@ async fn stats_uses_both_middle_counts_and_nearest_rank_cost() -> Result<(), Box
     );
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "separate assertions from fixture setup"
+)]
+async fn stats_checks_legacy_verdicts_against_older_sibling_merge_evidence(
+) -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    SqliteFindingStore::open(&path).await?;
+    seed(&path).await?;
+    let mut conn = SqliteConnection::connect(path.to_str().ok_or("path")?).await?;
+    // The run outside the date window proves that PR 3 merged at a different head.
+    sqlx::raw_sql(
+        "INSERT INTO review_runs VALUES ('github','O','R',3,6,'base',1,0,1,1,0,0,0,99.0);
+         INSERT INTO review_findings(finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
+            review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at,
+            outcome,pr_state_at_eval,final_head_sha)
+         VALUES ('legacy','a','t','github','O','R',3,6,'base','p',1,'error','bug','t','m',1,
+                 'addressed','merged','new')",
+    )
+    .execute(&mut conn)
+    .await?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+    cmd.env_clear().env("AR_FINDINGS_DB", &path).args([
+        "stats",
+        "--json",
+        "--since",
+        "30d",
+        "--provider",
+        "github",
+        "--repo",
+        "O/R",
+    ]);
+    let output = cmd.output()?;
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        report.pointer("/addressed_rate/overall").ok_or("rate")?,
+        0.5
+    );
+    sqlx::query("UPDATE review_findings SET outcome_source='feedback' WHERE finding_id='f'")
+        .execute(&mut conn)
+        .await?;
+    let feedback_output = cmd.output()?;
+    assert!(feedback_output.status.success());
+    let feedback_report: Value = serde_json::from_slice(&feedback_output.stdout)?;
+    assert_eq!(
+        feedback_report
+            .pointer("/addressed_rate/overall")
+            .ok_or("rate")?,
+        2.0 / 3.0
+    );
+    Ok(())
+}

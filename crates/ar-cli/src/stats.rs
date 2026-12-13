@@ -92,20 +92,27 @@ impl Selection<'_> {
     /// that only have a merge observation on another run of the same PR.
     async fn groups(&self, db: &mut SqliteConnection) -> Result<Vec<Group>> {
         Ok(sqlx::query_as(
-            "WITH merged_prs AS (
-                SELECT DISTINCT provider, owner, repo, pr_number
-                FROM review_findings WHERE observed_state='merged' OR pr_state_at_eval='merged'
+            "WITH runs AS (
+                SELECT provider,owner,repo,pr_number,review_id FROM review_runs
+                WHERE posted_at >= ?1 AND (?2 IS NULL OR provider=?2)
+                  AND (?3 IS NULL OR (owner=?3 COLLATE NOCASE AND repo=?4 COLLATE NOCASE))
+             ), prs AS (
+                SELECT DISTINCT provider,owner,repo,pr_number FROM runs
+             ), merged_prs AS (
+                SELECT provider,owner,repo,pr_number,
+                       COALESCE(MAX(CASE WHEN observed_state='merged' THEN observed_head END),
+                                MAX(CASE WHEN pr_state_at_eval='merged' THEN final_head_sha END)) AS head
+                FROM prs JOIN review_findings USING(provider,owner,repo,pr_number)
+                WHERE observed_state='merged' OR pr_state_at_eval='merged'
+                GROUP BY provider,owner,repo,pr_number
              ), selected AS (
                 SELECT f.finding_id, f.review_id, f.outcome, f.severity, f.category,
                        m.pr_number IS NOT NULL AND (
-                           f.outcome_source IS 'feedback' OR f.observed_head IS NULL
-                           OR f.final_head_sha IS f.observed_head
+                           f.outcome_source IS 'feedback' OR m.head IS NULL OR f.final_head_sha IS m.head
                        ) AS merged,
                        f.reactions_positive, f.reactions_negative
-                FROM review_runs r JOIN review_findings f USING(provider,owner,repo,pr_number,review_id)
+                FROM runs JOIN review_findings f USING(provider,owner,repo,pr_number,review_id)
                 LEFT JOIN merged_prs m USING(provider,owner,repo,pr_number)
-                WHERE r.posted_at >= ?1 AND (?2 IS NULL OR r.provider=?2)
-                  AND (?3 IS NULL OR (r.owner=?3 COLLATE NOCASE AND r.repo=?4 COLLATE NOCASE))
              )
              SELECT NULL AS verb, outcome, severity, category, merged, COUNT(*) AS quantity,
                     SUM(reactions_positive) AS positive,SUM(reactions_negative) AS negative
