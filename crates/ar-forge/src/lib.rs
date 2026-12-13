@@ -393,7 +393,7 @@ pub trait ReviewHost: Send + Sync {
 
     #[inline]
     /// Whether pagination may have hidden a newer conversation comment.
-    fn issue_comments_may_be_capped(&self, _count: usize) -> bool {
+    async fn issue_comments_may_be_capped(&self, _count: usize) -> bool {
         false
     }
 

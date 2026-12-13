@@ -311,7 +311,7 @@ impl ar_review::ReviewHost for RecordingHost {
         })
     }
 
-    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         self.cap.is_some_and(|limit| count >= limit)
     }
 
@@ -479,6 +479,9 @@ impl ar_review::ReviewHost for RecordingHost {
             log.lock().unwrap().push("posting");
         }
         if let Some(message) = self.post_failure {
+            if message == "lost" {
+                self.issue_comments.lock().unwrap().push(body.to_owned());
+            }
             return Err(ar_forge::HostError::new(message));
         }
         self.issue_comments.lock().unwrap().push(body.to_owned());
@@ -2260,9 +2263,10 @@ async fn agent_prompts_can_be_disabled_in_repo_policy() {
 )]
 async fn persistent_summary_preserves_verdict_when_post_is_denied() {
     const LINE: u32 = 1;
-    for denied in [true, false] {
+    for post_failure in [Some("forbidden"), None, Some("lost")] {
+        let denied = post_failure == Some("forbidden");
         let fixture = RecordingHost {
-            post_failure: denied.then_some("forbidden"),
+            post_failure,
             title: Some("x".repeat(40_000)),
             ..RecordingHost::default()
         };
@@ -2279,6 +2283,14 @@ async fn persistent_summary_preserves_verdict_when_post_is_denied() {
         assert!(review.body.contains("Merge recommendation:"));
         assert!(review.body.contains("PR metadata quality: failed"));
         assert_eq!(review.body.contains("#issuecomment-1"), !denied);
+        if !denied {
+            assert!(host
+                .edits
+                .lock()
+                .expect("edits")
+                .last()
+                .is_some_and(|entry| !entry.1.contains("Pending until")));
+        }
         assert_eq!(review.body.contains("Summary advice"), denied);
         assert!(!review.body.contains("Pending until"));
         assert!(!review.body.contains("auto-review:summary"));

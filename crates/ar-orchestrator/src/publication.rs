@@ -134,8 +134,8 @@ impl ReviewHost for PublicationHost<'_> {
     }
 
     #[inline]
-    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
-        self.host.issue_comments_may_be_capped(count)
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        self.host.issue_comments_may_be_capped(count).await
     }
 
     async fn list_changed_files(

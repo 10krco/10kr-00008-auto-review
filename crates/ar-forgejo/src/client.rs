@@ -1320,9 +1320,9 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
-    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
-        usize::try_from(PAGINATION_MAX_PAGES)
-            .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
+    async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        // Both lists use the same requested page size and server clamp.
+        self.file_list_may_be_capped(count).await
     }
 
     #[inline]
@@ -1891,6 +1891,8 @@ mod tests {
             .await;
         assert!(!client.file_list_may_be_capped(24).await);
         assert!(client.file_list_may_be_capped(25).await);
+        assert!(!client.issue_comments_may_be_capped(24).await);
+        assert!(client.issue_comments_may_be_capped(25).await);
         assert!(client.file_list_may_be_capped(5000).await);
     }
 

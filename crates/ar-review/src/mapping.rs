@@ -764,9 +764,7 @@ pub(super) fn render_body(
         let note = format!("\n\nDuplicate findings removed: {duplicates}.");
         body.push_str(&note);
     }
-    // Long provider labels must never displace the ownership marker.
-    let reserved = char_boundary_prefix(footer, 8 * 1024);
-    let limit = REVIEW_BODY_MAX_BYTES.saturating_sub(reserved.len());
+    let limit = REVIEW_BODY_MAX_BYTES.saturating_sub(footer.len());
     let prompt_budget = limit
         .saturating_sub(body.len())
         .saturating_sub(mapped.sections.len())
@@ -791,7 +789,7 @@ pub(super) fn render_body(
         mapped.overflow_end,
         mapped.ends.iter().map(|entry| entry.0),
     );
-    body.push_str(reserved);
+    body.push_str(footer);
     let mut counts = PublishedFindings::default();
     for finding in &mapped.posted {
         counts.count(finding.severity, finding.category);

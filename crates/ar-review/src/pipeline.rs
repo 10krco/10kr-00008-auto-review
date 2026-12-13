@@ -462,9 +462,6 @@ fn append_llm_usage_cost_footer(body: &mut String, usage: &[UsageEntry]) -> f64 
         body.push_str("\n\n");
     }
     body.push_str("## LLM usage and cost\n\n");
-    body.push_str(&lines.join("\n"));
-    body.push('\n');
-
     // "a", "a and b", "a, b and c".
     let via = match footer_base_urls.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -472,13 +469,27 @@ fn append_llm_usage_cost_footer(body: &mut String, usage: &[UsageEntry]) -> f64 
         None => String::new(),
     };
 
-    if !via.is_empty() {
-        #[expect(
-            clippy::format_push_string,
-            reason = "a single closing line per review; write! into a String returns an \
-                      infallible fmt::Result that would have to be discarded"
-        )]
-        body.push_str(&format!("Estimated total USD: ${total_cost:.6} via {via}"));
+    let total = format!("Estimated total USD: ${total_cost:.6}");
+    let details = format!("{}\n{total} via {via}", lines.join("\n"));
+    // Reserve the separator inserted before the footer as well.
+    let budget: usize = 8 * 1024 - 2;
+    if body.len().saturating_add(details.len()) <= budget {
+        body.push_str(&details);
+    } else {
+        let omitted = format!("[usage details omitted]\n{total}");
+        for line in lines {
+            if body
+                .len()
+                .saturating_add(line.len())
+                .saturating_add(1)
+                .saturating_add(omitted.len())
+                <= budget
+            {
+                body.push_str(&line);
+                body.push('\n');
+            }
+        }
+        body.push_str(&omitted);
     }
 
     total_cost
@@ -721,7 +732,7 @@ async fn summary_target(args: &ReviewArgs<'_>, bot: &str) -> SummaryTarget {
     else {
         return SummaryTarget::Review;
     };
-    if bot.is_empty() || args.host.issue_comments_may_be_capped(comments.len()) {
+    if bot.is_empty() || args.host.issue_comments_may_be_capped(comments.len()).await {
         return SummaryTarget::Review;
     }
     SummaryTarget::Conversation(
@@ -1045,8 +1056,17 @@ async fn submit_with_summary(
             match publish_summary(args, previous.as_ref().map(|old| old.id), pending).await {
                 Ok(id) => Some((id, previous)),
                 Err(error) => {
-                    tracing::warn!(%error, "summary unavailable, submitting self-contained review");
-                    None
+                    tracing::warn!(%error, "checking for an unconfirmed summary post");
+                    args.host
+                        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
+                        .await
+                        .ok()
+                        .and_then(|comments| {
+                            comments
+                                .into_iter()
+                                .find(|item| owns_summary(item, bot) && item.body == pending)
+                        })
+                        .map(|item| (item.id, previous))
                 }
             }
         }
@@ -6498,9 +6518,11 @@ mod tests {
                 .expect("clock should be after unix epoch")
                 .as_nanos()
         ));
+        let model = "long-model".repeat(1024);
         std::fs::write(
             &override_path,
-            r#"{"gpt-4o-mini":{"input":100.0,"output":200.0,"embedding":0.0}}"#,
+            serde_json::json!({(model.clone()):{"input":100.0,"output":200.0,"embedding":0.0}})
+                .to_string(),
         )
         .expect("write price override json");
         let _override_env = EnvVarRestoreGuard::set(
@@ -6524,7 +6546,7 @@ mod tests {
                     80,
                 ),
             ],
-            "gpt-4o-mini",
+            &model,
         ));
 
         let llm = Router::new()
@@ -6567,15 +6589,32 @@ mod tests {
         .await
         .expect("review ok");
 
-        // Both Reasoning and Cheap tiers use gpt-4o-mini in this test.
+        // Both tiers share the same long model name.
         // Total tokens: input=760, output=114.
         let expected_override_total =
             (760.0_f64 * 100.0_f64 + 114.0_f64 * 200.0_f64) / 1_000_000.0_f64;
         let _ = std::fs::remove_file(&override_path);
-        assert_eq!(
-            outcome.estimated_total_cost_usd, expected_override_total,
-            "review outcome should use AR_PRICE_TABLE_PATH override pricing instead of defaults"
-        );
+        assert_eq!(outcome.estimated_total_cost_usd, expected_override_total);
+        check_omitted_usage(&server).await;
+    }
+
+    #[expect(clippy::expect_used, reason = "inspect the mock server request")]
+    async fn check_omitted_usage(server: &MockServer) {
+        let received = server.received_requests().await.expect("requests");
+        let posted_review = received
+            .iter()
+            .find(|request| request.method.as_str() == "POST")
+            .expect("posted review");
+        let body: serde_json::Value =
+            serde_json::from_slice(&posted_review.body).expect("review body json");
+        let review_body = body
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .expect("posted summary body");
+
+        assert!(review_body.contains("Estimated total USD:"));
+        assert!(review_body.contains("usage details omitted"));
+        assert!(!review_body.contains("long-model"));
     }
 
     #[test]
