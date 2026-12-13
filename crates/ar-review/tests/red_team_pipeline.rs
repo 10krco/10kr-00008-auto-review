@@ -101,6 +101,7 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 /// to post.
 #[derive(Default)]
 struct RecordingHost {
+    concurrent: bool,
     dismissed: Mutex<bool>,
     edits: Mutex<Vec<(u64, String)>>,
     issue_comments: Mutex<Vec<String>>,
@@ -108,6 +109,7 @@ struct RecordingHost {
     posted_statuses: Mutex<usize>,
     prior: Vec<ar_forge::PrReviewComment>,
     refuse_edit: bool,
+    reject: bool,
     stale: Option<bool>,
 }
 
@@ -143,6 +145,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         request: &ar_forge::CreateReviewRequest,
     ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+        if self.reject {
+            return Err(ar_forge::HostError::new("review rejected"));
+        }
         self.posted_reviews.lock().unwrap().push(request.clone());
         Ok(ar_forge::CreatedReview {
             id: 1,
@@ -255,7 +260,34 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
-        Ok(self.prior.clone())
+        let mut comments = self.prior.clone();
+        if !self.refuse_edit {
+            let edits = self
+                .edits
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            let posts = self
+                .issue_comments
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?;
+            if let Some((id, mut body)) = edits
+                .last()
+                .cloned()
+                .or_else(|| posts.last().map(|body| (1, body.clone())))
+            {
+                comments.retain(|comment| comment.id != id);
+                if self.concurrent {
+                    body = "<!-- auto-review:summary v1 --> newer".into();
+                }
+                comments.push(
+                    serde_json::from_value(
+                        serde_json::json!({"id":id,"user":{"login":"bot"},"body":body}),
+                    )
+                    .map_err(|error| ar_forge::HostError::new(error.to_string()))?,
+                );
+            }
+        }
+        Ok(comments)
     }
 
     async fn list_pull_review_comments(
@@ -1538,17 +1570,36 @@ async fn submit_candidates(
 
 /// Exercise normalization, filtering and posting with one scripted response.
 #[expect(
-    clippy::absolute_paths,
     clippy::expect_used,
     reason = "public review with recording host and scripted verifier"
 )]
 async fn submit_to(
-    host: RecordingHost,
+    fixture: RecordingHost,
     yaml: &str,
     findings: Vec<serde_json::Value>,
 ) -> (
     RecordingHost,
     ar_review::ReviewOutcome,
+    Arc<ScriptedProvider>,
+    Arc<ScriptedProvider>,
+) {
+    let (host, outcome, model, verifier) = try_submit(fixture, yaml, findings).await;
+    (host, outcome.expect("review should post"), model, verifier)
+}
+
+/// Exercise failed submissions through the public API.
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "scripted review"
+)]
+async fn try_submit(
+    host: RecordingHost,
+    yaml: &str,
+    findings: Vec<serde_json::Value>,
+) -> (
+    RecordingHost,
+    Result<ar_review::ReviewOutcome, ar_review::ReviewError>,
     Arc<ScriptedProvider>,
     Arc<ScriptedProvider>,
 ) {
@@ -1596,8 +1647,7 @@ async fn submit_to(
             ..Default::default()
         },
     })
-    .await
-    .expect("review should post");
+    .await;
 
     (host, outcome, model, verifier)
 }
@@ -2086,13 +2136,19 @@ async fn persistent_summary() {
         let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
         let posts = host.issue_comments.lock().expect("posts");
         let edits = host.edits.lock().expect("edits");
-        assert_eq!(edits.len(), usize::from(reuse));
+        assert_eq!(edits.len(), usize::from(reuse) + usize::from(!refuse_edit));
+        if !refuse_edit {
+            let finalized = &edits.last().expect("confirmed").1;
+            assert!(!finalized.contains("Pending"));
+            assert!(finalized.contains("Review profile:"));
+        }
         assert_eq!(
             posts.len(),
             usize::from(!reuse || refuse_edit),
             "expected a new summary"
         );
-        if let Some(edit) = edits.first() {
+        if reuse {
+            let edit = edits.first().expect("edit");
             assert_eq!(edit.0, 8);
             assert!(edit.1.starts_with(MARKER));
         }
@@ -2133,4 +2189,50 @@ async fn summary_omits_entire_over_budget_findings() {
     assert!(outcome.warnings > 0 && outcome.warnings < 16);
     assert_eq!(summary.matches("Begin ").count(), outcome.warnings);
     assert_eq!(summary.matches(" End").count(), outcome.warnings);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "recorded host writes"
+)]
+async fn persistent_summary_rejected_submission() {
+    const OLD: &str = "<!-- auto-review:summary v1 --> previous";
+    const ID: u64 = 8;
+    for (reuse, concurrent) in [(true, false), (false, false), (true, true)] {
+        let mut fixture = RecordingHost {
+            reject: true,
+            concurrent,
+            ..RecordingHost::default()
+        };
+        if reuse {
+            fixture.prior.push(
+                serde_json::from_value(
+                    serde_json::json!({"id":ID,"user":{"login":"bot"},"body":OLD}),
+                )
+                .expect("summary"),
+            );
+        }
+        let (host, outcome, _, _) = try_submit(fixture, "", Vec::new()).await;
+        outcome.expect_err("rejected");
+        let edits = host.edits.lock().expect("edits");
+        if concurrent {
+            assert_eq!(edits.len(), 1);
+            continue;
+        }
+        let last = edits.last().expect("reconcile provisional write");
+        if reuse {
+            assert_eq!(last.1, OLD);
+        } else {
+            assert_eq!(last.0, 1);
+            assert!(!last.1.contains("Merge recommendation:"));
+        }
+        let pending = if reuse {
+            edits.first().expect("first").1.clone()
+        } else {
+            host.summary()
+        };
+        assert!(pending.contains("Pending"));
+    }
 }

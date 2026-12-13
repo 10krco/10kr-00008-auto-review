@@ -85,6 +85,7 @@ pub(crate) fn render(
     suppressed: &Suppressed,
     mapped: MappedFindings,
     footer: &str,
+    notice: &str,
 ) -> (String, PublishedFindings) {
     let mut preamble = format!("{verdict}\n\nReview profile: {profile}");
     suppressed.append_summary(&mut preamble);
@@ -92,7 +93,7 @@ pub(crate) fn render(
         output,
         &preamble,
         mapped,
-        &format!("{SUMMARY_MARKER}\n\n"),
+        &format!("{SUMMARY_MARKER}\n\n{notice}"),
         footer,
     )
 }

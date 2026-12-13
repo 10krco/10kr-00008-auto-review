@@ -25,7 +25,10 @@ use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
-use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
+use ar_forge::{
+    ChangedFile, CreateReviewRequest, CreatedReview, PrReviewComment, PullReviewSummary,
+    ReviewEvent,
+};
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -678,7 +681,7 @@ async fn load_prior_pr_discussion(
     pr_number: u64,
     reviews: &[PullReviewSummary],
     bot: &str,
-    summary_id: &mut Option<u64>,
+    summary_id: &mut Option<PrReviewComment>,
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
     comments.retain(|comment| {
@@ -686,7 +689,9 @@ async fn load_prior_pr_discussion(
             && comment.user.login.eq_ignore_ascii_case(bot)
             && comment.body.starts_with(SUMMARY_MARKER)
         {
-            *summary_id = (*summary_id).max(Some(comment.id));
+            if summary_id.as_ref().is_none_or(|old| old.id < comment.id) {
+                *summary_id = Some(comment.clone());
+            }
             return false;
         }
         true
@@ -838,7 +843,10 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
-async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>, Option<u64>) {
+async fn prior_discussion(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+) -> (String, Option<u64>, Option<PrReviewComment>) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -911,6 +919,79 @@ async fn publish_summary(
         .host
         .post_issue_comment(args.owner, args.repo, args.pr_number, body)
         .await?)
+}
+
+/// Distinguish concurrent attempts even when they review the same commit.
+fn pending_notice() -> String {
+    format!(
+        "**Pending until the matching review is submitted.** <!-- attempt {:016x} -->\n\n",
+        process_nonce_salt()
+    )
+}
+
+/// Only finish our own provisional write. A concurrent review may have
+/// replaced it, and the snapshot guard may already have stopped writes.
+async fn reconcile_summary(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+    id: u64,
+    pending: &str,
+    replacement: &str,
+) {
+    let comments = args
+        .host
+        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
+        .await;
+    if bot.is_empty()
+        || !comments.is_ok_and(|items| {
+            items.iter().any(|item| {
+                item.id == id && item.body == pending && item.user.login.eq_ignore_ascii_case(bot)
+            })
+        })
+    {
+        tracing::warn!(
+            id,
+            "cannot confirm ownership of pending summary, skipping reconciliation"
+        );
+        return;
+    }
+    if let Err(error) = args
+        .host
+        .edit_issue_comment(args.owner, args.repo, id, replacement)
+        .await
+    {
+        tracing::warn!(%error,id,"summary reconciliation failed");
+    }
+}
+
+/// Keep provisional findings distinguishable until the forge accepts the review.
+async fn submit_with_summary(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+    previous: Option<PrReviewComment>,
+    req: &mut CreateReviewRequest,
+    blocker: Option<&PrMetadataValidation>,
+    pending: &str,
+    notice: &str,
+) -> Result<CreatedReview, ReviewError> {
+    let id = publish_summary(args, previous.as_ref().map(|old| old.id), pending).await?;
+    req.body = linked_verdict(&req.body, id, blocker);
+    let result = args
+        .host
+        .create_review(args.owner, args.repo, args.pr_number, req)
+        .await;
+    let replacement = if result.is_ok() {
+        pending.replacen(notice, "", 1)
+    } else {
+        previous
+            .filter(|old| old.id == id && old.body.len() <= summary::REVIEW_BODY_MAX_BYTES)
+            .map_or_else(
+                || format!("{SUMMARY_MARKER}\n\nReview submission was not confirmed."),
+                |old| old.body,
+            )
+    };
+    reconcile_summary(args, bot, id, pending, &replacement).await;
+    Ok(result?)
 }
 
 /// Build the cost footer unless `AR_REVIEW_COST_FOOTER`
@@ -1220,15 +1301,15 @@ pub async fn review_pull_request_with_workspace(
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
-    let (body, mut findings) =
-        summary::render(&output, &req.body, profile, suppressed, mapped, &footer);
-    let id = publish_summary(&args, summary_id, &body).await?;
-    req.body = linked_verdict(&req.body, id, metadata_blocker.as_ref());
-
-    let created = args
-        .host
-        .create_review(args.owner, args.repo, args.pr_number, &req)
-        .await?;
+    let notice = pending_notice();
+    let (body, mut findings) = summary::render(
+        &output, &req.body, profile, suppressed, mapped, &footer, &notice,
+    );
+    let blocker = metadata_blocker.as_ref();
+    let created = submit_with_summary(
+        &args, &bot_login, summary_id, &mut req, blocker, &body, &notice,
+    )
+    .await?;
     bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
 
