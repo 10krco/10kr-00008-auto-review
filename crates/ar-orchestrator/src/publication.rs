@@ -133,6 +133,11 @@ impl ReviewHost for PublicationHost<'_> {
         self.host.get_pull_request(owner, repo, pr_number).await
     }
 
+    #[inline]
+    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        self.host.issue_comments_may_be_capped(count)
+    }
+
     async fn list_changed_files(
         &self,
         owner: &str,

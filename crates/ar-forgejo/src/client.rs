@@ -1312,6 +1312,12 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        usize::try_from(PAGINATION_MAX_PAGES)
+            .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
+    }
+
+    #[inline]
     async fn list_changed_files(
         &self,
         owner: &str,

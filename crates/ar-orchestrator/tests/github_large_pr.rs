@@ -114,6 +114,15 @@ async fn mount_github(server: &MockServer, too_large_body: &str) {
         .mount(server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"login":"review-bot","slug":"review-bot","id":42}),
+            ),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/repos/o/r/issues/7/comments"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
         .mount(server)

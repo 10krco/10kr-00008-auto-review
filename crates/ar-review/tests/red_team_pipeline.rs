@@ -36,6 +36,7 @@ use ar_prompts::{
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
+use tokio::task::yield_now;
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -101,9 +102,12 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 /// to post.
 #[derive(Default)]
 struct RecordingHost {
+    cap: Option<usize>,
     concurrent: bool,
     dismissed: Mutex<bool>,
     edits: Mutex<Vec<(u64, String)>>,
+    history_failure: Option<&'static str>,
+    interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
@@ -183,6 +187,15 @@ impl ar_review::ReviewHost for RecordingHost {
         comment_id: u64,
         body: &str,
     ) -> Result<(), ar_forge::HostError> {
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("checked");
+            yield_now().await;
+            log.lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .push("finished");
+        }
         self.edits
             .lock()
             .map_err(|error| ar_forge::HostError::new(error.to_string()))?
@@ -237,6 +250,10 @@ impl ar_review::ReviewHost for RecordingHost {
         })
     }
 
+    fn issue_comments_may_be_capped(&self, count: usize) -> bool {
+        self.cap.is_some_and(|limit| count >= limit)
+    }
+
     async fn list_changed_files(
         &self,
         _owner: &str,
@@ -260,6 +277,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
+        if let Some(message) = self.history_failure {
+            return Err(ar_forge::HostError::new(message));
+        }
         let mut comments = self.prior.clone();
         if !self.refuse_edit {
             let edits = self
@@ -366,6 +386,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _issue_number: u64,
         body: &str,
     ) -> Result<u64, ar_forge::HostError> {
+        if let Some(log) = self.interleave.as_ref() {
+            log.lock().unwrap().push("posting");
+        }
         self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
     }
@@ -2234,5 +2257,47 @@ async fn persistent_summary_rejected_submission() {
             host.summary()
         };
         assert!(pending.contains("Pending"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe second publication during guarded edit"
+)]
+async fn persistent_summary_serializes_after_ownership_check() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let fixture = || RecordingHost {
+        interleave: Some(Arc::clone(&log)),
+        ..Default::default()
+    };
+    let _results =
+        tokio::join!(biased;submit_to(fixture(),"",Vec::new()),submit_to(fixture(),"",Vec::new()));
+    assert_eq!(
+        *log.lock().expect("log"),
+        ["posting", "checked", "finished", "posting", "checked", "finished"]
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "check fallback review"
+)]
+async fn persistent_summary_incomplete_history_keeps_review_self_contained() {
+    for capped in [false, true] {
+        let fixture = RecordingHost {
+            cap: capped.then_some(0),
+            history_failure: (!capped).then_some("incomplete listing"),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+        assert!(host.issue_comments.lock().expect("posts").is_empty());
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        let body = &reviews.first().expect("published").body;
+        assert!(body.contains("Review profile:"));
+        assert!(!body.contains("#issuecomment-"));
     }
 }

@@ -24,7 +24,7 @@ use crate::threads::{reconcile, ThreadStatus};
 use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use ar_forge::{
     ChangedFile, CreateReviewRequest, CreatedReview, PrReviewComment, PullReviewSummary,
     ReviewEvent,
@@ -38,16 +38,25 @@ use ar_prompts::{
 use globset::GlobSet;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use tokio::sync::Mutex as AsyncMutex;
 
 /// One LLM call's usage: tier, provider base URL, model, input tokens,
 /// output tokens.
 type UsageEntry = (ModelTier, String, String, u32, u32);
 /// Shared sink the usage collector closure appends to.
 type UsageLog = Arc<Mutex<Vec<UsageEntry>>>;
+
+/// Only a complete issue listing establishes that no summary exists.
+enum SummaryTarget {
+    /// Create or edit the newest owned comment.
+    Conversation(Option<PrReviewComment>),
+    /// Keep the review self-contained on incomplete history.
+    Review,
+}
 
 /// Which verifier the pipeline runs after the reasoning model emits
 /// candidate findings. The `Simple` verifier is one cheap-tier call
@@ -673,6 +682,26 @@ fn render_prior_pr_discussion(comments: &[PrReviewComment]) -> String {
     out
 }
 
+/// Scope the lock to each PR across all callers in this process. The
+/// dispatcher also queues PRs, but library callers can submit directly.
+fn publication_lock(args: &ReviewArgs<'_>) -> Arc<AsyncMutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let key = format!(
+        "{}/{}/{}/{}",
+        args.provider, args.owner, args.repo, args.pr_number
+    )
+    .to_ascii_lowercase();
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, entry| entry.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(AsyncMutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// Fetch the PR's top-level comments and every review's inline comments.
 async fn load_prior_pr_discussion(
     host: &dyn ReviewHost,
@@ -681,21 +710,26 @@ async fn load_prior_pr_discussion(
     pr_number: u64,
     reviews: &[PullReviewSummary],
     bot: &str,
-    summary_id: &mut Option<PrReviewComment>,
+    target: &mut SummaryTarget,
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
+    let mut previous: Option<PrReviewComment> = None;
+    let capped = host.issue_comments_may_be_capped(comments.len());
     comments.retain(|comment| {
         if !bot.is_empty()
             && comment.user.login.eq_ignore_ascii_case(bot)
             && comment.body.starts_with(SUMMARY_MARKER)
         {
-            if summary_id.as_ref().is_none_or(|old| old.id < comment.id) {
-                *summary_id = Some(comment.clone());
+            if previous.as_ref().is_none_or(|old| old.id < comment.id) {
+                previous = Some(comment.clone());
             }
             return false;
         }
         true
     });
+    if !capped && !bot.is_empty() {
+        *target = SummaryTarget::Conversation(previous);
+    }
     for review in reviews {
         if review.comments_count == Some(0) {
             continue;
@@ -846,7 +880,7 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 async fn prior_discussion(
     args: &ReviewArgs<'_>,
     bot: &str,
-) -> (String, Option<u64>, Option<PrReviewComment>) {
+) -> (String, Option<u64>, SummaryTarget) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -863,7 +897,7 @@ async fn prior_discussion(
             (reviews, false)
         }
     };
-    let mut summary_id = None;
+    let mut summary_id = SummaryTarget::Review;
     let comments = match load_prior_pr_discussion(
         args.host,
         args.owner,
@@ -922,7 +956,18 @@ async fn publish_summary(
 }
 
 /// Distinguish concurrent attempts even when they review the same commit.
-fn pending_notice() -> String {
+fn pending_notice(
+    target: &SummaryTarget,
+    req: &mut CreateReviewRequest,
+    blocker: Option<&PrMetadataValidation>,
+) -> String {
+    if matches!(target, SummaryTarget::Review) {
+        tracing::warn!("summary history unconfirmed, keeping review self-contained");
+        if let Some(validation) = blocker {
+            append_pre_merge_checks(&mut req.body, validation);
+        }
+        return String::new();
+    }
     format!(
         "**Pending until the matching review is submitted.** <!-- attempt {:016x} -->\n\n",
         process_nonce_salt()
@@ -968,12 +1013,19 @@ async fn reconcile_summary(
 async fn submit_with_summary(
     args: &ReviewArgs<'_>,
     bot: &str,
-    previous: Option<PrReviewComment>,
+    target: SummaryTarget,
     req: &mut CreateReviewRequest,
     blocker: Option<&PrMetadataValidation>,
     pending: &str,
     notice: &str,
 ) -> Result<CreatedReview, ReviewError> {
+    let SummaryTarget::Conversation(previous) = target else {
+        pending.clone_into(&mut req.body);
+        return Ok(args
+            .host
+            .create_review(args.owner, args.repo, args.pr_number, req)
+            .await?);
+    };
     let id = publish_summary(args, previous.as_ref().map(|old| old.id), pending).await?;
     req.body = linked_verdict(&req.body, id, blocker);
     let result = args
@@ -1236,6 +1288,7 @@ pub async fn review_pull_request_with_workspace(
     let repo_full = format!("{}/{}", args.owner, args.repo);
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = args.host.bot_login().await.unwrap_or_default();
+    let guard = publication_lock(&args).lock_owned().await;
     let (prior_discussion, prior, summary_id) = prior_discussion(&args, &bot_login).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
@@ -1281,7 +1334,7 @@ pub async fn review_pull_request_with_workspace(
     let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
     let noise = effective_policy(&args.review, args.min_severity);
     let cap = noise.max_inline_comments;
-    let (mut req, recommendation, mapped) = map_review_with_evidence(
+    let (mut req, rec, mapped) = map_review_with_evidence(
         &output,
         &posting_context(&args, &repo_full, &diff, cap, workspace),
         metadata_blocker.is_some(),
@@ -1290,26 +1343,20 @@ pub async fn review_pull_request_with_workspace(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
-    apply_approval(
-        &args,
-        (&bot_login, prior),
-        policy.mode,
-        recommendation,
-        &mut req,
-    )
-    .await;
+    apply_approval(&args, (&bot_login, prior), policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
-    let notice = pending_notice();
+    let blocker = metadata_blocker.as_ref();
+    let notice = pending_notice(&summary_id, &mut req, blocker);
     let (body, mut findings) = summary::render(
         &output, &req.body, profile, suppressed, mapped, &footer, &notice,
     );
-    let blocker = metadata_blocker.as_ref();
     let created = submit_with_summary(
         &args, &bot_login, summary_id, &mut req, blocker, &body, &notice,
     )
     .await?;
+    drop(guard);
     bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
 
@@ -5934,6 +5981,19 @@ mod tests {
         let _env_lock = COST_FOOTER_ENV_LOCK.lock().await;
         let server = review_server().await;
         Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login":"review-bot","id":42})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -6148,6 +6208,19 @@ mod tests {
         let _footer_env = EnvVarRestoreGuard::set("AR_REVIEW_COST_FOOTER", "false");
 
         let server = review_server().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login":"review-bot","id":42})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(

@@ -92,6 +92,8 @@ posts a replacement and links the new review to it. A pending notice means
 the bot has yet to confirm submission. If submission fails, the bot tries
 to restore the previous summary or leave a failure notice. Check the
 linked review for the actual decision if the pending notice remains.
+If the bot cannot confirm its identity or read the full conversation,
+it keeps the details in the review to avoid posting a duplicate summary.
 
 The summary counts blocking and non-blocking findings and reports suppressed
 and duplicate findings when present. It also includes the walkthrough,

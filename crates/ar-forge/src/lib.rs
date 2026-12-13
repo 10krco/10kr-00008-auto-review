@@ -369,6 +369,12 @@ pub trait ReviewHost: Send + Sync {
         pr_number: u64,
     ) -> Result<PullRequestSummary, HostError>;
 
+    #[inline]
+    /// Whether pagination may have hidden a newer conversation comment.
+    fn issue_comments_may_be_capped(&self, _count: usize) -> bool {
+        false
+    }
+
     async fn list_changed_files(
         &self,
         owner: &str,

@@ -89,11 +89,10 @@ pub(crate) fn render(
 ) -> (String, PublishedFindings) {
     let mut preamble = format!("{verdict}\n\nReview profile: {profile}");
     suppressed.append_summary(&mut preamble);
-    render_body(
-        output,
-        &preamble,
-        mapped,
-        &format!("{SUMMARY_MARKER}\n\n{notice}"),
-        footer,
-    )
+    let prefix = if notice.is_empty() {
+        String::new()
+    } else {
+        format!("{SUMMARY_MARKER}\n\n{notice}")
+    };
+    render_body(output, &preamble, mapped, &prefix, footer)
 }
