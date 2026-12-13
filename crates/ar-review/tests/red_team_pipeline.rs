@@ -3399,31 +3399,43 @@ async fn repeated_findings_reconcile_reposts_after_an_outage() {
 )]
 async fn repeated_findings_preserve_anonymous_outage_siblings() {
     let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
-    for lines in [[1, 2], [2, 1]] {
-        let findings = lines.map(candidate).to_vec();
-        let host = RecordingHost {
-            unavailable_on_head: Some("outage"),
-            duplicate_lines: true,
-            ..RecordingHost::default()
-        };
-        let (mut recovered, _, _, _) = submit_with_history("", findings.clone(), host, None).await;
-        recovered.unavailable_on_head = None;
-        let comments = recovered
-            .posted_reviews
-            .get_mut()
-            .expect("review")
-            .remove(0)
-            .comments;
-        assert_eq!(comments.len(), 2, "{lines:?}");
-        for (posted, id) in comments.into_iter().zip([1, 2]) {
-            let mut entry = with_inline("bot", posted.body, None).inline.remove(0);
-            entry.id = id;
-            entry.line = None;
-            recovered.inline.push(entry);
+    for legacy in [true, false] {
+        for lines in [[1, 2], [2, 1]] {
+            let findings = lines.map(candidate).to_vec();
+            let host = RecordingHost {
+                unavailable_on_head: Some("outage"),
+                duplicate_lines: true,
+                ..RecordingHost::default()
+            };
+            let (mut recovered, outage, _, _) =
+                submit_with_history("", findings.clone(), host, None).await;
+            recovered.unavailable_on_head = None;
+            let comments = recovered
+                .posted_reviews
+                .get_mut()
+                .expect("review")
+                .remove(0)
+                .comments;
+            assert_eq!(comments.len(), 2, "{lines:?}");
+            for ((posted, id), reference) in comments.into_iter().zip([1, 2]).zip(outage.posted) {
+                let body = if legacy {
+                    format!(
+                        "A defect\n\n<!-- auto-review:finding v1 id={} a={} t={} -->",
+                        reference.id, reference.fp_anchor, reference.fp_text
+                    )
+                } else {
+                    posted.body
+                };
+                let mut entry = with_inline("bot", body, None).inline.remove(0);
+                entry.id = id;
+                entry.line = None;
+                recovered.inline.push(entry);
+            }
+            let (_, outcome, _, _) =
+                submit_with_history("", findings.into_iter().rev().collect(), recovered, None)
+                    .await;
+            assert_eq!(outcome.deduplicated_count, 2);
         }
-        let (_, outcome, _, _) =
-            submit_with_history("", findings.into_iter().rev().collect(), recovered, None).await;
-        assert_eq!(outcome.deduplicated_count, 2);
     }
 }
 
@@ -3487,4 +3499,66 @@ async fn repeated_findings_reconcile_outage_after_code_or_title_change() {
             Some(2)
         );
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rewording on a forced same-head rerun"
+)]
+async fn repeated_findings_reconcile_reworded_outage() {
+    let candidate = |line: u32, message: &str| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":message});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate(1, "Original prose")]).await;
+    let mut host = with_inline(
+        "bot",
+        initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .body,
+        Some(1),
+    );
+    host.unavailable_on_head = Some("head");
+    let (mut recovered, second, _, _) =
+        submit_with_history("", vec![candidate(1, "Reworded")], host, None).await;
+    assert_eq!(
+        first.posted.first().expect("original").id,
+        second.posted.first().expect("outage").id
+    );
+    recovered.unavailable_on_head = None;
+    recovered.duplicate_lines = true;
+    let body = recovered
+        .posted_reviews
+        .get_mut()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
+    repost.id = 2;
+    recovered.inline.push(repost);
+    let (result, outcome, _, _) = submit_with_history(
+        "",
+        vec![candidate(2, "New"), candidate(1, "Reworded")],
+        recovered,
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    assert_eq!(
+        result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .remove(0)
+            .new_position,
+        Some(2)
+    );
 }

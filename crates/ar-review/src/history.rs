@@ -486,35 +486,39 @@ where
     'body: 'reports,
 {
     let message = message_text(next.marker.content);
-    if message.is_empty() {
-        return None;
-    }
+
     let mut best = None;
     let mut selected = None;
     for prior in reports {
         // Anonymous comments from a single outage may be siblings even
         // when their rendered prose and both fingerprints are identical.
-        let different_run = match (prior.review, next.review) {
-            (Some(left), Some(right)) => left != right,
-            _ => !prior.marker.history_unavailable,
-        };
+        let distinct = prior
+            .review
+            .zip(next.review)
+            .map(|(left, right)| left != right);
+        let different_run = distinct.unwrap_or(!prior.marker.history_unavailable);
         let anchor = prior.marker.anchor == next.marker.anchor;
         let title = prior.marker.text == next.marker.text;
         let line = prior.report.line == next.report.line;
-        if !different_run
-            || !(anchor || title)
-            || (!line && prior.has_host_line)
-            || message_text(prior.marker.content) != message
-        {
+        if !different_run || !(anchor || title) || (!line && prior.has_host_line) {
             continue;
         }
         let range =
             line && prior.report.end.or(prior.report.line) == next.report.end.or(next.report.line);
+        let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
+        // A reworded forced review can reuse the original occurrence
+        // ID. Prefer exact prose in case the ordinal was reassigned.
+        let reworded =
+            distinct == Some(true) && range && anchor && title && prior.marker.id == next.marker.id;
+        if !(same_message || reworded) {
+            continue;
+        }
         let rank = Some((
             range,
             line,
             anchor && title,
             anchor,
+            same_message,
             prior.marker.id == next.marker.id,
         ));
         match rank.cmp(&best) {
@@ -553,7 +557,8 @@ fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<us
             // Equal fingerprints alone do not prove a repost. Legacy
             // siblings can lack review IDs and share the same range.
             let same_message = !message.is_empty() && message_text(prior.marker.content) == message;
-            let unlinked = next.marker.line.is_none();
+            let unlinked =
+                next.marker.line.is_none() && next.review.is_some() && prior.review.is_some();
             (!same_review && (same_id || (unlinked && same_message))).then_some((
                 same_message,
                 same_id,
