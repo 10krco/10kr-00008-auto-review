@@ -621,13 +621,11 @@ impl ChatHandler<'_> {
                 .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
                 .await
                 .ok()
-                .and_then(|reviews| {
-                    latest_bot_recommendation(&reviews, ctx.bot_login, &pr.head.sha)
-                });
+                .and_then(|reviews| latest_bot_recommendation(&reviews, ctx.bot_login, &pr));
             let reply = match recommendation {
                 Some(RecordedRecommendation::Ready) => None,
                 Some(RecordedRecommendation::Declined(reason)) => Some(format!("I can't approve. Merge recommendation: {reason}")),
-                _ => Some("I can't verify a Ready recommendation for the current head. Please request a new review.".to_owned()),
+                _ => Some("I can't verify a Ready recommendation for the current head and base. Please request a new review.".to_owned()),
             };
             if let Some(reason) = reply {
                 return self.post(ctx, &reason).await;
@@ -649,6 +647,26 @@ impl ChatHandler<'_> {
         }
 
         if policy_request {
+            // The PR can be retargeted during the thread or review scan.
+            let current = self
+                .host
+                .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
+                .await?;
+            if current.draft
+                || current.state != "open"
+                || current.merged
+                || current.author_login != pr.author_login
+                || current.head.sha != pr.head.sha
+                || current.base.ref_name != pr.base.ref_name
+                || current.base.sha != pr.base.sha
+            {
+                return self
+                    .post(
+                        ctx,
+                        "The PR changed while I was checking it. Please request a new review.",
+                    )
+                    .await;
+            }
             return self
                 .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
                 .await;

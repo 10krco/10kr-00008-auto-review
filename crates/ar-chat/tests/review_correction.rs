@@ -703,7 +703,7 @@ mod policy {
         serde_json::json!({
             "id": id, "user": {"login": "Auto-Review"}, "state": "COMMENT",
             "commit_id": "deadbeef", "comments_count": u64::MIN,
-            "body": format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: {recommendation}")
+            "body": format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: {recommendation}\nReviewed base: `main` at `feedbeef`")
         })
     }
 
@@ -712,7 +712,7 @@ mod policy {
         config: &'static str,
         inventory: &[serde_json::Value],
     ) -> (String, serde_json::Value) {
-        policy_with_first_read("pr-author", commenter, config, inventory, None).await
+        policy_with_first_read("pr-author", commenter, config, inventory, None, None).await
     }
 
     #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
@@ -722,6 +722,7 @@ mod policy {
         config: &'static str,
         inventory: &[serde_json::Value],
         initial: Option<&[serde_json::Value]>,
+        retarget: Option<&str>,
     ) -> (String, serde_json::Value) {
         let server = MockServer::start().await;
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
@@ -735,7 +736,23 @@ mod policy {
                     explanation: "",
                 }),
             );
-        mount_pr_by(&server, "fix: a thing", "Because reasons.", author).await;
+        if let Some(branch) = retarget {
+            let number: u64 = 42;
+            for name in ["main", branch] {
+                Mock::given(method("GET"))
+                    .and(path("/api/v1/repos/alice/widgets/pulls/42"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "number": number, "state":"open", "title":"fix: a thing",
+                        "user":{"login":author}, "head":{"ref":"topic","sha":"deadbeef"},
+                        "base":{"ref":name,"sha":"feedbeef"}
+                    })))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+        } else {
+            mount_pr_by(&server, "fix: a thing", "Because reasons.", author).await;
+        }
         mount_base_config(&server, config).await;
         mount_thread_inventory_identity(&server).await;
         let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
@@ -855,6 +872,7 @@ mod policy {
             "approval: {mode: on}",
             &[policy_review(1, "Ready"), policy_review(2, reason)],
             Some(&[policy_review(1, "Ready")]),
+            None,
         )
         .await;
         assert!(endpoint.ends_with("/comments"), "{reply}");
@@ -910,6 +928,7 @@ mod policy {
             "carol",
             "approval: {mode: on}",
             &[policy_review(1, "Ready")],
+            None,
             None,
         )
         .await;
@@ -978,5 +997,53 @@ mod policy {
                 chat_policy_response("carol", "approval: {mode: on}", &inventory).await;
             assert!(accepted.ends_with("/reviews"), "{review}");
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON review fixture")]
+    async fn chat_policy_requires_current_base_name_and_revision() {
+        for recorded in [
+            "Reviewed base: `release` at `feedbeef`",
+            "Reviewed base: `main` at `earlier`",
+            "",
+        ] {
+            let mut review = policy_review(2, "Ready");
+            review["body"] = format!("**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Ready\n{recorded}").into();
+            let (endpoint, response) = chat_policy_response(
+                "carol",
+                "approval: {mode: on}",
+                &[policy_review(1, "Ready"), review],
+            )
+            .await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+            assert!(
+                response
+                    .get("body")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|message| message.contains("request a new review")),
+                "{response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_policy_declines_if_retargeted_during_request() {
+        let (endpoint, response) = policy_with_first_read(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, "Ready")],
+            None,
+            Some("release"),
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+        assert!(
+            response
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|message| message.contains("request a new review")),
+            "{response}"
+        );
     }
 }

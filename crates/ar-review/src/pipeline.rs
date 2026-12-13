@@ -14,7 +14,7 @@ use crate::mapping::{
     finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
 };
 use crate::noise::effective_policy;
-use crate::outstanding::{latest_bot_review, try_dismiss, DismissFailure};
+use crate::outstanding::{latest_bot_review, ready_verdict, try_dismiss, DismissFailure};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
@@ -1256,6 +1256,14 @@ async fn apply_approval(
 ) {
     if request.event != ReviewEvent::Comment {
         return;
+    }
+    if recommendation == MergeRecommendation::Ready {
+        let verdict = ready_verdict(&args.base_ref.name, &args.base_ref.sha);
+        request.body = request.body.replacen(
+            "Merge recommendation: Ready",
+            &format!("Merge recommendation: {verdict}"),
+            1,
+        );
     }
     let after_verdict = request.body.find('\n').unwrap_or(request.body.len());
     match (mode, recommendation) {

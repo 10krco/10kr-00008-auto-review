@@ -271,9 +271,10 @@ The bot's findings are advisory. If you think a finding is wrong:
 
 With `approval.mode: on` on the PR's base branch, anyone except the PR author
 can ask the bot to approve in a comment or reply. The bot checks its latest
-review of the current head commit. If the recommendation is Ready, it can
-approve. Otherwise it replies with the recorded reasons or asks for a new
-review if it cannot verify the recommendation.
+review of the current head commit. To approve, it needs a Ready recommendation
+that records the current base branch and base commit. If the PR changes target,
+the base advances or an older review lacks this information, request a new
+review. For a negative recommendation the bot replies with the recorded reasons.
 
 To override the recommendation, approve through chat in `shadow` or `off`
 mode, or request approval of your own PR, your Forgejo or GitHub login must

@@ -1235,6 +1235,15 @@ async fn t9_approval_requires_deterministic_ready() {
 
         assert_eq!(review.event, event, "{settings} {}", review.body);
         assert!(review.body.contains(text), "{}", review.body);
+        if review.body.contains("Merge recommendation: Ready") {
+            assert!(
+                review
+                    .body
+                    .contains("Merge recommendation: Ready\nReviewed base: `main` at `base`"),
+                "{}",
+                review.body
+            );
+        }
         assert_eq!(*host.dismissed.lock().expect("dismissal"), stale.is_some());
     }
 }

@@ -1,5 +1,5 @@
 //! Reconstruct the latest bot review and clear a superseded change request.
-use ar_forge::{HostError, PullReviewSummary, ReviewHost};
+use ar_forge::{HostError, PullRequestSummary, PullReviewSummary, ReviewHost};
 
 /// A policy approval acknowledges an existing recommendation. It does not
 /// replace that review or survive its dismissal as independent evidence.
@@ -173,6 +173,15 @@ pub(super) fn latest_bot_review(
     latest
 }
 
+/// Bind the generated verdict to the diff and base policy it assessed.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn ready_verdict(branch: &str, sha: &str) -> String {
+    format!("Ready\nReviewed base: `{branch}` at `{sha}`")
+}
+
 /// Select by revision and recency, unlike the outstanding change request
 /// lookup where a comment cannot withdraw an earlier decision. Never fall
 /// back to an older Ready when the latest review lacks a recommendation.
@@ -181,8 +190,9 @@ pub(super) fn latest_bot_review(
 pub fn latest_bot_recommendation(
     reviews: &[PullReviewSummary],
     bot_login: &str,
-    head: &str,
+    pr: &PullRequestSummary,
 ) -> Option<RecordedRecommendation> {
+    let head = pr.head.sha.as_str();
     if bot_login.trim().is_empty() || head.trim().is_empty() {
         return None;
     }
@@ -205,11 +215,14 @@ pub fn latest_bot_recommendation(
     if review.dismissed || review.commit_id.as_deref() != Some(head) {
         return None;
     }
-    let line = recommendation_line(&review.body)?;
-    match line {
+    let verdict = recommendation_paragraph(&review.body)?;
+    match verdict.lines().next()? {
         "Ready"
-            if review.state.eq_ignore_ascii_case("APPROVED")
-                || review.state.eq_ignore_ascii_case("COMMENT") =>
+            if (review.state.eq_ignore_ascii_case("APPROVED")
+                || review.state.eq_ignore_ascii_case("COMMENT"))
+                && !pr.base.ref_name.trim().is_empty()
+                && !pr.base.sha.trim().is_empty()
+                && verdict == ready_verdict(&pr.base.ref_name, &pr.base.sha) =>
         {
             Some(RecordedRecommendation::Ready)
         }
@@ -225,7 +238,7 @@ pub fn latest_bot_recommendation(
 
 /// Only the generated preamble is authoritative. Later paragraphs can
 /// contain quoted text, model output or an override explanation.
-fn recommendation_line(body: &str) -> Option<&str> {
+fn recommendation_paragraph(body: &str) -> Option<&str> {
     let mut paragraphs = body.split("\n\n");
     let mut paragraph = paragraphs.next()?;
     if paragraph.starts_with("**This approval only clears the earlier change request") {
@@ -239,10 +252,7 @@ fn recommendation_line(body: &str) -> Option<&str> {
             paragraph = paragraphs.next()?;
         }
     }
-    paragraph
-        .lines()
-        .next()?
-        .strip_prefix("Merge recommendation: ")
+    paragraph.strip_prefix("Merge recommendation: ")
 }
 
 /// Read the latest bot review and its outstanding errors. If comment lookup
