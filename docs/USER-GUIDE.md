@@ -95,6 +95,11 @@ linked review for the actual decision if the pending notice remains.
 If the bot cannot confirm its identity or read the full conversation,
 it keeps the details in the review to avoid posting a duplicate summary.
 
+The bot serializes updates for each PR within one process. If multiple
+instances review the same PR concurrently, they can post duplicate
+summaries or overwrite each other’s updates. Route each PR to one
+instance to avoid competing writes.
+
 The summary counts blocking and non-blocking findings and reports suppressed
 and duplicate findings when present. It also includes the walkthrough,
 diagram, overflow findings, combined agent prompt and usage costs when
