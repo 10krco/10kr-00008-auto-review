@@ -5,36 +5,30 @@ use crate::pipeline::ReviewArgs;
 use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
+use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio::time::timeout;
 
-/// Independent indexes allow either fingerprint to identify a repeat.
-#[derive(Default)]
-struct Index {
-    /// Code locations by category.
-    anchors: HashSet<String>,
-    /// Normalized titles by file.
-    texts: HashSet<String>,
-}
-
-impl Index {
-    /// Match either the location or the description.
-    fn matches(&self, anchor: &str, text: &str) -> bool {
-        self.anchors.contains(anchor) || self.texts.contains(text)
-    }
+/// How to handle a repeat of a previous report.
+#[derive(Clone, Copy)]
+enum State {
+    /// Already fixed once.
+    Addressed,
+    /// Explicitly dismissed.
+    Dismissed,
+    /// Still outstanding.
+    Open,
 }
 
 /// Per-PR snapshot taken before prompting.
 #[derive(Default)]
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct History {
-    /// Previous fixes.
-    addressed: Index,
-    /// Explicitly dismissed reports.
-    dismissed: Index,
-    /// Still-open reports.
-    open: Index,
+    /// Newest comment id and outcome per code location.
+    anchors: HashMap<String, (u64, State)>,
+    /// Newest comment id and outcome per normalized title.
+    texts: HashMap<String, (u64, State)>,
     /// Headline hints for the fenced prior discussion.
     titles: String,
 }
@@ -57,7 +51,7 @@ impl History {
         discussion.insert_str(0, &self.titles);
     }
 
-    /// Open matches take precedence over older addressed occurrences.
+    /// The newest report matching either fingerprint decides the outcome.
     /// Return None to defer to legacy thread matching.
     pub(super) fn keep(
         &self,
@@ -66,21 +60,27 @@ impl History {
         finding: &ReviewFinding,
         labels: &mut Annotations,
     ) -> Option<bool> {
-        if self.open.anchors.is_empty()
-            && self.addressed.anchors.is_empty()
-            && self.dismissed.anchors.is_empty()
-        {
+        if self.anchors.is_empty() {
             return None;
         }
         let (anchor, text) = finding_fingerprints(diff, args.workspace_path, finding);
-        if self.open.matches(&anchor, &text) {
-            labels.deduplicated.push(finding.severity);
-            Some(false)
-        } else if self.addressed.matches(&anchor, &text) {
-            labels.reappeared.push(finding.clone());
-            Some(true)
-        } else {
-            self.dismissed.matches(&anchor, &text).then_some(true)
+        let (_, state) = self
+            .anchors
+            .get(&anchor)
+            .into_iter()
+            .chain(self.texts.get(&text))
+            .max_by_key(|entry| entry.0)
+            .copied()?;
+        match state {
+            State::Open => {
+                labels.deduplicated.push(finding.severity);
+                Some(false)
+            }
+            State::Addressed => {
+                labels.reappeared.push(finding.clone());
+                Some(true)
+            }
+            State::Dismissed => Some(true),
         }
     }
 }
@@ -114,7 +114,7 @@ pub(super) async fn load(
     let read = args
         .host
         .list_inline_review_comments(args.owner, args.repo, args.pr_number);
-    let Ok(Ok(comments)) = timeout(Duration::from_secs(5), read).await else {
+    let Ok(Ok(mut comments)) = timeout(Duration::from_secs(5), read).await else {
         tracing::warn!("could not load prior inline findings");
         return history;
     };
@@ -126,6 +126,8 @@ pub(super) async fn load(
                 .insert(row.review_id, row.outcome);
         }
     }
+    // Host comment IDs increase in posting order, independent of pagination.
+    comments.sort_unstable_by_key(|comment| Reverse(comment.id));
     for comment in comments {
         if !comment.author.eq_ignore_ascii_case(bot.trim()) {
             continue;
@@ -145,27 +147,34 @@ pub(super) async fn load(
             .map(String::as_str);
         // A host resolution closes the conversation, not the finding.
         // Without a stored outcome only an addressed edit retires a marker.
-        let index = match outcome {
-            Some("addressed") => &mut history.addressed,
-            Some("dismissed_incorrect" | "dismissed_wont_fix") => &mut history.dismissed,
-            None if marker.content.starts_with("\u{2705} **Addressed in ") => {
-                &mut history.addressed
-            }
-            _ => {
-                if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
-                    if let Some((title, _)) = headline.split_once("** \u{2014}") {
-                        history
-                            .titles
-                            .push_str("already reported \u{2014} do not repeat: ");
-                        history.titles.push_str(title);
-                        history.titles.push('\n');
-                    }
-                }
-                &mut history.open
-            }
+        let state = match outcome {
+            Some("addressed") => State::Addressed,
+            Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
+            None if marker.content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
+            _ => State::Open,
         };
-        index.anchors.insert(marker.anchor.to_owned());
-        index.texts.insert(marker.text.to_owned());
+        if matches!(state, State::Open)
+            && !history.anchors.contains_key(marker.anchor)
+            && !history.texts.contains_key(marker.text)
+        {
+            if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
+                if let Some((title, _)) = headline.split_once("** \u{2014}") {
+                    history
+                        .titles
+                        .push_str("already reported \u{2014} do not repeat: ");
+                    history.titles.push_str(title);
+                    history.titles.push('\n');
+                }
+            }
+        }
+        history
+            .anchors
+            .entry(marker.anchor.to_owned())
+            .or_insert((comment.id, state));
+        history
+            .texts
+            .entry(marker.text.to_owned())
+            .or_insert((comment.id, state));
     }
     history
 }
