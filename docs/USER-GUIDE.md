@@ -336,6 +336,24 @@ pre-commit hooks where a typo would silently disable a setting:
 auto-review config validate --strict .auto_review.yaml
 ```
 
+### Limit inline comments
+
+Set `review.max_inline_comments` in the base branch's `.auto_review.yaml`
+to a non-negative integer. The default is six new inline comments per review.
+Set it to zero to list every finding in the review body.
+
+The limit applies after filtering and duplicate removal. The reviewer ranks
+eligible findings by severity, then by category in this order from highest
+to lowest.
+
+`security`, `correctness`, `reliability`, `compatibility`, `performance`,
+`ci_coverage`, `tests`, `documentation`, `refactor`, `naming`, `style`.
+
+Ties keep their original order. Expand **more findings not posted inline**
+to see the remaining blockers. They still count toward the verdict and
+merge recommendation. File-level blockers, warnings and notes keep their
+own sections and use no inline slots.
+
 ### Choose finding categories
 
 By default the reviewer skips `tests`, `documentation`, `refactor`,

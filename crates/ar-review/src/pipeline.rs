@@ -906,6 +906,7 @@ fn posting_context<'run>(
         diff,
         head_sha: args.head_sha,
         hint: args.finding_feedback_hint,
+        max_inline_comments: args.review.max_inline_comments(),
         owner_repo: repo_full,
         pr: args.pr_number,
         provider: args.provider,

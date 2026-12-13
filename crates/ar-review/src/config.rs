@@ -44,21 +44,46 @@ const KNOWN_PR_METADATA_CHECK_KEYS: &[&str] = &["enabled", "checks", "additional
 /// Allow-list of the keys inside `pr_metadata_check.checks`.
 const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
 
-/// Keys in the category policy.
-const KNOWN_REVIEW_KEYS: &[&str] = &["allow_categories", "suppress_categories"];
+/// Keys in the review policy.
+const KNOWN_REVIEW_KEYS: &[&str] = &[
+    "allow_categories",
+    "max_inline_comments",
+    "suppress_categories",
+];
 
-/// Review categories selected by the repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Review policy selected by the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ReviewSettings {
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
+    /// Maximum number of new inline conversations per review.
+    max_inline_comments: usize,
     /// Additional exclusions.
     suppress_categories: Vec<FindingCategory>,
 }
 
+impl Default for ReviewSettings {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            allow_categories: Vec::new(),
+            max_inline_comments: Self::DEFAULT_MAX_INLINE_COMMENTS,
+            suppress_categories: Vec::new(),
+        }
+    }
+}
+
 impl ReviewSettings {
+    /// Shared with standalone review mapping.
+    pub(crate) const DEFAULT_MAX_INLINE_COMMENTS: usize = 6;
+
+    /// Limit on new inline conversations per review.
+    pub(crate) const fn max_inline_comments(&self) -> usize {
+        self.max_inline_comments
+    }
+
     /// Protected categories take precedence over all repository choices.
     fn protected(category: FindingCategory) -> bool {
         matches!(
@@ -228,7 +253,7 @@ impl RepoConfig {
     #[must_use = "the caller applies the policy during review"]
     pub fn review(&self) -> ReviewSettings {
         let mut settings = self.decode_review().unwrap_or_else(|_invalid| {
-            tracing::warn!("invalid review settings, using default categories");
+            tracing::warn!("invalid review settings, using default review settings");
             ReviewSettings::default()
         });
         settings.suppress_categories.retain(|category| {

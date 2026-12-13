@@ -1,8 +1,10 @@
 //! Map validated review output to a repository-host review request.
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
+use crate::config::ReviewSettings;
 use crate::diff::{anchor_text, char_boundary_prefix};
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
+use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
@@ -55,6 +57,8 @@ pub struct Posting<'review> {
     pub head_sha: &'review str,
     /// Advertise reply commands.
     pub hint: bool,
+    /// Maximum new inline comments for this review.
+    pub max_inline_comments: usize,
     /// Repository name including its owner.
     pub owner_repo: &'review str,
     /// Pull request number.
@@ -83,6 +87,7 @@ impl<'review> Posting<'review> {
             head_sha,
             diff,
             hint: true,
+            max_inline_comments: ReviewSettings::DEFAULT_MAX_INLINE_COMMENTS,
             comparison: None,
             workspace: None,
         }
@@ -120,6 +125,8 @@ pub struct PostedFinding {
 /// Keep the body findings separate until approval text fixes the available space.
 #[derive(Default)]
 pub struct MappedFindings {
+    /// End of the optional leading details block, relative to sections.
+    overflow_end: usize,
     /// Inline comments do not share the review body budget.
     posted: Vec<PostedFinding>,
     /// Escaped body sections, with offsets relative to their start.
@@ -269,8 +276,8 @@ pub(super) fn strip_marker(body: &str) -> &str {
 /// - `event` is `RequestChanges` if any finding has severity `Error`,
 ///   otherwise `Comment`. Advisory findings are printed in the review body
 ///   and never open conversations that require resolution.
-/// - Each unique blocking finding with a line anchor becomes one inline
-///   `ReviewComment`; file-level blockers instead appear in the review body.
+/// - Only the highest ranked line blockers open inline conversations.
+///   Overflow and file-level blockers appear in the review body.
 ///   Multi-line ranges are rendered as a `**Lines N–M:**` prefix in the
 ///   comment since Forgejo's per-line position schema doesn't carry an end line.
 #[inline]
@@ -318,7 +325,7 @@ pub(super) fn map_review_with_evidence(
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
     let mut suggestions = Vec::new();
-    let mut comments = Vec::new();
+    let mut inline = Vec::new();
     for finding in &out.findings {
         let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
             .then_some((finding.path.as_str(), finding.side, finding.line_start));
@@ -332,15 +339,20 @@ pub(super) fn map_review_with_evidence(
         } else if finding.line_start == 0 {
             file_blockers.push(finding);
         } else {
-            let mut comment = finding_to_comment(finding);
-            if uncertain.contains(finding) {
-                comment.body.push_str(UNCERTAINTY_FOOTER);
-            }
-            posted.push(stamp(&mut comment, finding, posting, &posted));
-            comments.push(comment);
+            inline.push(finding);
         }
     }
-    let blockers = comments.len().saturating_add(file_blockers.len());
+    let blockers = inline.len().saturating_add(file_blockers.len());
+    let (selected, overflow) = rank_and_cap(inline, posting.max_inline_comments);
+    let mut comments = Vec::new();
+    for finding in selected {
+        let mut comment = finding_to_comment(finding);
+        if uncertain.contains(finding) {
+            comment.body.push_str(UNCERTAINTY_FOOTER);
+        }
+        posted.push(stamp(&mut comment, finding, posting, &posted));
+        comments.push(comment);
+    }
     let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
@@ -379,6 +391,7 @@ pub(super) fn map_review_with_evidence(
         posted,
         ..MappedFindings::default()
     };
+    append_overflow(&mut findings, &overflow, uncertain);
     append_summary_findings(
         &mut findings,
         "File-level blockers",
@@ -397,6 +410,59 @@ pub(super) fn map_review_with_evidence(
         recommendation,
         findings,
     )
+}
+
+/// Keep model text on one row and outside the surrounding HTML.
+fn overflow_cell(text: &str) -> String {
+    sanitize_title(text)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\\', r"\\")
+        .replace('|', r"\|")
+}
+
+/// Only line-level errors are eligible for inline conversations.
+fn append_overflow(
+    mapped: &mut MappedFindings,
+    overflow: &[&ReviewFinding],
+    uncertain: &[ReviewFinding],
+) {
+    if overflow.is_empty() {
+        return;
+    }
+    let summary = &mut mapped.sections;
+    let count = overflow.len();
+    if write!(
+        summary,
+        "\n\n<details><summary>{count} more findings not posted inline</summary>\n\n"
+    )
+    .is_err()
+    {
+        return;
+    }
+    for finding in overflow {
+        if summary.len() >= REVIEW_BODY_MAX_BYTES {
+            break;
+        }
+        let path = overflow_cell(&finding.path);
+        let line = finding.line_start;
+        let mut title = overflow_cell(&finding.title);
+        if title.is_empty() {
+            title = overflow_cell(&finding.message);
+        }
+        if uncertain.contains(finding) {
+            title.push_str(" (Not independently verified.)");
+        }
+        mapped
+            .starts
+            .push((summary.len(), finding.severity, finding.category));
+        if writeln!(summary, "- error | {path}:{line} | {title}").is_err() {
+            break;
+        }
+    }
+    summary.push_str("\n</details>");
+    mapped.overflow_end = summary.len();
 }
 
 /// Render findings that must not open an inline conversation.
@@ -465,8 +531,19 @@ pub(super) fn render_body(
     }
     let visible = if body.len() > REVIEW_BODY_MAX_BYTES {
         let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
-        let prefix_bytes = char_boundary_prefix(&body, prefix_budget).len();
+        let close = "\n\n</details>";
+        let inside_overflow = start < prefix_budget.saturating_sub(close.len())
+            && prefix_budget < start.saturating_add(mapped.overflow_end);
+        let budget = if inside_overflow {
+            prefix_budget.saturating_sub(close.len())
+        } else {
+            prefix_budget
+        };
+        let prefix_bytes = char_boundary_prefix(&body, budget).len();
         body.truncate(prefix_bytes);
+        if inside_overflow {
+            body.push_str(close);
+        }
         body.push_str(TRUNCATION_NOTE);
         prefix_bytes
     } else {
@@ -617,6 +694,35 @@ mod tests {
     }
 
     #[test]
+    fn default_cap_counts_unique_inline_blockers_and_escapes_overflow() {
+        let mut items = vec![finding(ReviewSeverity::Error, 1, None)];
+        items.extend((1..=6).map(|line| finding(ReviewSeverity::Error, line, None)));
+        let mut last = finding(ReviewSeverity::Error, 7, None);
+        last.path = "a|b".into();
+        last.message = "check|this\n</details>".into();
+        items.push(last);
+        let req = request_for_head(&output("", items), "head");
+        assert_eq!(req.comments.len(), 6);
+        assert!(req.body.contains("Blocking findings: 7."));
+        assert!(req
+            .body
+            .contains(r"error | a\|b:7 | check\|this &lt;/details&gt;"));
+        assert_eq!(req.body.matches("</details>").count(), 1);
+    }
+
+    #[test]
+    fn truncated_overflow_keeps_details_closed() {
+        let items = (1..=1500)
+            .map(|line| finding(ReviewSeverity::Error, line, None))
+            .collect();
+        let req = request_for_head(&output("", items), "head");
+        assert!(req.body.len() <= REVIEW_BODY_MAX_BYTES);
+        assert!(req
+            .body
+            .ends_with("</details>\n\n[review body truncated]\n"));
+    }
+
+    #[test]
     fn deletion_anchor_uses_preimage_including_context() {
         let patch = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n";
         let mut removed = finding(ReviewSeverity::Error, 1, Some(2));
@@ -682,6 +788,7 @@ mod tests {
             diff: "",
             head_sha: "abc",
             hint: false,
+            max_inline_comments: ReviewSettings::DEFAULT_MAX_INLINE_COMMENTS,
             owner_repo: "o/r",
             pr: 7,
             provider: "github",
