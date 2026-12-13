@@ -705,6 +705,7 @@ mod policy {
         DuringApproval,
         DuringPrRead,
         DuringThreadScan,
+        ThreadFailureAfterWrite,
     }
 
     async fn mount_review_inventory(
@@ -721,9 +722,10 @@ mod policy {
                 .mount(server)
                 .await;
         }
+        let fail_after_write = matches!(initial, Some((_, Change::ThreadFailureAfterWrite)));
         if let Some((first, change)) = initial {
             let reads: u64 = match change {
-                Change::DuringThreadScan => 1,
+                Change::DuringThreadScan | Change::ThreadFailureAfterWrite => 1,
                 Change::DuringPrRead => 2,
                 Change::DuringApproval | Change::ApprovalWithoutDismissalRights => 3,
             };
@@ -748,11 +750,20 @@ mod policy {
             .mount(server)
             .await;
         for review in inventory {
-            Mock::given(method("GET"))
-                .and(path(format!("{reviews}/{}/comments", review["id"])))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-                .mount(server)
-                .await;
+            let comments = format!("{reviews}/{}/comments", review["id"]);
+            let clean = Mock::given(method("GET"))
+                .and(path(comments.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])));
+            if fail_after_write {
+                clean.up_to_n_times(1).mount(server).await;
+                Mock::given(method("GET"))
+                    .and(path(comments))
+                    .respond_with(ResponseTemplate::new(403))
+                    .mount(server)
+                    .await;
+            } else {
+                clean.mount(server).await;
+            }
         }
         Mock::given(method("POST"))
             .respond_with(
@@ -856,7 +867,9 @@ mod policy {
             initial,
             Some((
                 _,
-                Change::DuringApproval | Change::ApprovalWithoutDismissalRights
+                Change::DuringApproval
+                    | Change::ApprovalWithoutDismissalRights
+                    | Change::ThreadFailureAfterWrite
             ))
         ) {
             assert_eq!(response.url.path(), reviews);
@@ -889,12 +902,19 @@ mod policy {
         human["user"]["login"] = "someone".into();
         let mut stale = policy_review(9, "Changes requested \u{2014} blocking findings");
         stale["commit_id"] = "other".into();
+        let mut ready = policy_review(7, "Ready");
+        ready["state"] = "APPROVED".into();
+        ready["body"] = ready["body"]
+            .as_str()
+            .unwrap_or_default()
+            .replace("**Comment**", "**Approved**")
+            .into();
         let mut earlier = policy_review(4, "Changes requested \u{2014} blocking findings");
         earlier["state"] = "REQUEST_CHANGES".into();
         let (endpoint, review) = chat_policy_response(
             "carol",
             "approval: {mode: on}",
-            &[stale, policy_review(7, "Ready"), human, earlier],
+            &[stale, ready, human, earlier],
         )
         .await;
         assert!(endpoint.ends_with("/reviews"), "{review}");
@@ -1215,5 +1235,41 @@ mod policy {
         let (endpoint, reply) =
             chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
         assert!(endpoint.ends_with("/reviews"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn chat_policy_withdraws_when_thread_check_fails_after_writing() {
+        let ready = [policy_review(1, "Ready")];
+        let _result = policy_with_first_read(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            &ready,
+            Some((&ready, Change::ThreadFailureAfterWrite)),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chat_policy_reports_recorded_reason_on_bot_authored_pr() {
+        let reason = "Needs human review \u{2014} authored by the review bot";
+        let (endpoint, response) = policy_with_first_read(
+            "AUTO-REVIEW",
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, reason)],
+            None,
+            None,
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+        assert!(
+            response
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|body| body.contains(reason)),
+            "{response}"
+        );
     }
 }

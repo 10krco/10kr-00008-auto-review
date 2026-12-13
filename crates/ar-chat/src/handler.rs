@@ -632,8 +632,7 @@ impl ChatHandler<'_> {
                 .is_ok_and(|policy| policy.mode == Mode::On)
             && !pr.author_login.trim().is_empty()
             && !ctx.commenter_login.trim().is_empty()
-            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login)
-            && !pr.author_login.eq_ignore_ascii_case(ctx.bot_login);
+            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login);
         if !can_override && !policy_request {
             self.remember_correction(&ctx, correction).await?;
             self.post(
@@ -651,7 +650,8 @@ impl ChatHandler<'_> {
 
         let source = if policy_request {
             match self.policy_recommendation(ctx, &pr).await {
-                Some(RecordedRecommendation::Ready(id)) => Some(id),
+                Some(RecordedRecommendation::Ready(id)) if !pr.author_login.eq_ignore_ascii_case(ctx.bot_login) => Some(id),
+                Some(RecordedRecommendation::Ready(_)) => return self.post(ctx, "I can't approve a PR authored by the review bot.").await,
                 Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
                 _ => return self.post(ctx, "I can't verify a Ready recommendation for the current PR. Please request a new review.").await,
             }

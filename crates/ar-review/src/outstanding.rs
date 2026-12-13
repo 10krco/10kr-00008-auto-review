@@ -190,7 +190,9 @@ pub(super) fn ready_verdict(branch: &str, sha: &str, title: &str, body: &str) ->
     hash.update(title.as_bytes());
     hash.update(body.as_bytes());
     let metadata = hex::encode(hash.finalize());
-    format!("Ready\nReviewed base: `{branch}` at `{sha}`\nReviewed metadata: `{metadata}`")
+    // Match review_verdict's HTML escaping. Git refs cannot contain a backslash.
+    let rendered = branch.replace("<!--", r"<\!--");
+    format!("Ready\nReviewed base: `{rendered}` at `{sha}`\nReviewed metadata: `{metadata}`")
 }
 
 /// Select by revision and recency, unlike the outstanding change request
