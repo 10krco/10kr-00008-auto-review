@@ -32,7 +32,15 @@ pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, Vec<RightHunk<'diff>>>);
+pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, RightFile<'diff>>);
+
+/// Git may present a symlink target or submodule object ID as a line.
+struct RightFile<'diff> {
+    /// Postimage lines are potential evidence unless Git indicates a non-file mode.
+    allows_evidence: bool,
+    /// Keep the original ranges available for comment placement.
+    hunks: Vec<RightHunk<'diff>>,
+}
 
 /// Actual postimage lines, preserving context and indentation.
 struct RightHunk<'diff> {
@@ -58,19 +66,23 @@ impl RightSideRanges<'_> {
 
     /// Find the hunk that would receive a replacement.
     fn hunk(&self, finding: &ar_prompts::ReviewFinding) -> Option<&RightHunk<'_>> {
-        self.0.get(finding.path.as_str())?.iter().find(|hunk| {
-            hunk.range.contains(&finding.line_start)
-                && hunk
-                    .range
-                    .contains(&finding.line_end.unwrap_or(finding.line_start))
-        })
+        self.0
+            .get(finding.path.as_str())?
+            .hunks
+            .iter()
+            .find(|hunk| {
+                hunk.range.contains(&finding.line_start)
+                    && hunk
+                        .range
+                        .contains(&finding.line_end.unwrap_or(finding.line_start))
+            })
     }
 
     /// A visible postimage line proves that all earlier lines exist as well.
     pub(super) fn proves_line(&self, path: &str, line: u32) -> bool {
-        self.0
-            .get(path)
-            .is_some_and(|hunks| hunks.iter().any(|hunk| line <= *hunk.range.end()))
+        self.0.get(path).is_some_and(|file| {
+            file.allows_evidence && file.hunks.iter().any(|hunk| line <= *hunk.range.end())
+        })
     }
 
     /// Validate against the exact reviewed patch, never a moving checkout.
@@ -123,12 +135,32 @@ pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
     for section in split_diff_sections(diff) {
         if let Some(path) = extract_diff_path(section) {
             // Preserve the newline of a suppressed blank context line before the next hunk.
-            let ranges = section
+            let hunks = section
                 .split_inclusive("\n@@ ")
                 .skip(1)
                 .filter_map(right_hunk)
                 .collect();
-            files.insert(path, ranges);
+            let allows_evidence = !section
+                .lines()
+                .take_while(|line| !line.starts_with("@@ "))
+                .any(|line| {
+                    let mode = line
+                        .strip_prefix("new file mode ")
+                        .or_else(|| line.strip_prefix("new mode "))
+                        .or_else(|| {
+                            line.strip_prefix("index ")?
+                                .split_once(' ')
+                                .map(|(_, mode)| mode)
+                        });
+                    matches!(mode, Some("120000" | "160000"))
+                });
+            files.insert(
+                path,
+                RightFile {
+                    allows_evidence,
+                    hunks,
+                },
+            );
         }
     }
     RightSideRanges(files)
@@ -421,7 +453,7 @@ mod tests {
                 .0
                 .get("x")
                 .into_iter()
-                .flatten()
+                .flat_map(|file| &file.hunks)
                 .map(|hunk| hunk.range.clone())
                 .collect::<Vec<_>>(),
             vec![1..=2, 8..=8, 10..=10]

@@ -1947,3 +1947,35 @@ fn finding_evidence_keeps_three_well_formed_entries() {
     assert!(body.contains(&note));
     assert!(!body.contains("fourth"));
 }
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public contract for patch-only evidence"
+)]
+fn finding_evidence_requires_regular_postimage_lines() {
+    const LINE: u32 = 1;
+    let raw = serde_json::json!({"summary":"","findings":[
+        {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
+            {"path":"caller","line":LINE,"note":"see caller"}
+        ]}
+    ]});
+    let output = validate_review_output(&raw.to_string()).expect("keep finding");
+    for (header, valid) in [
+        ("new file mode 120000", false),
+        ("index 0123456..789abcd 120000", false),
+        ("new file mode 160000", false),
+        ("old mode 100644\nnew mode 120000", false),
+        ("new file mode 100644", true),
+    ] {
+        let diff = format!(
+            "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+first\ndiff --git a/caller b/caller\n{header}\n--- /dev/null\n+++ b/caller\n@@ -0,0 +1 @@\n+../../etc/passwd\n"
+        );
+        let posting = ar_review::Posting::new("github", "org/repo", 7, "head", &diff);
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().expect("inline finding").body;
+        assert!(body.contains("Fix this"));
+        assert_eq!(body.contains("see caller"), valid, "{header}: {body}");
+    }
+}
