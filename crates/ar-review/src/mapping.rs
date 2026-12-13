@@ -8,7 +8,7 @@ use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
-use crate::workspace_tools::check_relative_path;
+use crate::workspace_tools::{check_relative_path, has_evidence_line};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::markdown::{append_suggestion, escape_fences};
 use ar_prompts::validate::{shorten_message, shorten_title};
@@ -461,7 +461,12 @@ fn append_evidence(
     for entry in finding.evidence.iter().take(3) {
         let path = entry.path.as_str();
         let line = entry.line;
-        if line == 0
+        let on_anchor = finding.side == FindingSide::New
+            && path == finding.path
+            && (finding.line_start..=finding.line_end.unwrap_or(finding.line_start))
+                .contains(&line);
+        if on_anchor
+            || line == 0
             || entry.note.chars().count() > 120
             || path.contains(['`', '<', '>'])
             || path.chars().any(char::is_control)
@@ -469,9 +474,7 @@ fn append_evidence(
             continue;
         }
         let verified = match workspace {
-            // Four bytes fit any first UTF-8 scalar, including the newline on a blank line.
-            Some(root) => crate::read_file(root, path, Some(line), Some(line), 4)
-                .is_ok_and(|file| !file.content.is_empty()),
+            Some(root) => has_evidence_line(root, path, line),
             None => check_relative_path(path).is_ok() && ranges.proves_line(path, line),
         };
         if !verified {

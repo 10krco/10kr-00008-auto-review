@@ -1852,12 +1852,16 @@ fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
     fs::write(root.join("caller.rs"), "first\n\n").expect("caller");
     fs::write(root.join(".env"), "private").expect("sensitive fixture");
     fs::write(root.join("empty"), "").expect("empty");
+    symlink("caller.rs", root.join("inside")).expect("internal alias");
+    symlink(".", root.join("sub")).expect("directory alias");
     symlink(&outside, root.join("escape")).expect("escape");
     symlink(".env", root.join("alias")).expect("alias");
-    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\n@@ -0,0 +1 @@\n+outside\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\ndiff --git a/escape b/escape\nnew file mode 100644\n@@ -0,0 +1 @@\n+outside\n";
     let mut posting = ar_review::Posting::new("forgejo", "org/repo", 7, "head", diff);
     posting.workspace = Some(&root);
     for path in [
+        "inside",
+        "sub/caller.rs",
         "escape",
         "alias",
         ".env",
@@ -1875,6 +1879,12 @@ fn finding_evidence_checks_the_checkout_even_for_diff_paths() {
             ]}
         ]});
         let output = validate_review_output(&raw.to_string()).expect("keep finding");
+        if path == "escape" {
+            let patch_only = ar_review::Posting::new("forgejo", "org/repo", 7, "head", diff);
+            let request = output_to_review_request(&output, &patch_only);
+            let body = &request.comments.first().expect("inline finding").body;
+            assert!(body.contains("invalid citation"));
+        }
         let request = output_to_review_request(&output, &posting);
         let body = &request.comments.first().expect("inline finding").body;
         assert!(body.contains("`caller.rs:2` \u{2014} Valid&lt;/details&gt;"));
@@ -1900,6 +1910,7 @@ fn finding_evidence_is_optional_and_bounded() {
     let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
     for evidence in [
         serde_json::json!([]),
+        serde_json::json!([{"path":"a.rs","line":LINE,"note":"self citation"}]),
         serde_json::json!(false),
         serde_json::json!([null, {"line":LINE}, {"path":"b.rs","line":NEGATIVE,"note":"invalid"}]),
         serde_json::json!([
@@ -1928,22 +1939,26 @@ fn finding_evidence_is_optional_and_bounded() {
 )]
 fn finding_evidence_keeps_three_well_formed_entries() {
     const LINE: u32 = 1;
+    const SECOND: u32 = 2;
+    const THIRD: u32 = 3;
+    const FOURTH: u32 = 4;
+    const FIFTH: u32 = 5;
     let note = "\u{754c}".repeat(120);
     let raw = serde_json::json!({"summary":"","findings":[
         {"path":"a.rs","line_start":LINE,"severity":"error","message":"Fix this","evidence":[
             null,
-            {"path":"a.rs","line":LINE,"note":note},
-            {"path":"a.rs","line":LINE,"note":"second"},
-            {"path":"a.rs","line":LINE,"note":"third"},
-            {"path":"a.rs","line":LINE,"note":"fourth"}
+            {"path":"a.rs","line":SECOND,"note":note},
+            {"path":"a.rs","line":THIRD,"note":"second"},
+            {"path":"a.rs","line":FOURTH,"note":"third"},
+            {"path":"a.rs","line":FIFTH,"note":"fourth"}
         ]}
     ]});
     let output = validate_review_output(&raw.to_string()).expect("keep finding");
-    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+first\n";
+    let diff = "diff --git a/a.rs b/a.rs\nnew file mode 100644\n@@ -0,0 +1,5 @@\n+first\n+second\n+third\n+fourth\n+fifth\n";
     let posting = ar_review::Posting::new("github", "org/repo", 7, "head", diff);
     let request = output_to_review_request(&output, &posting);
     let body = &request.comments.first().expect("inline finding").body;
-    assert_eq!(body.matches("- `a.rs:1`").count(), 3);
+    assert_eq!(body.matches("- `a.rs:").count(), 3);
     assert!(body.contains(&note));
     assert!(!body.contains("fourth"));
 }

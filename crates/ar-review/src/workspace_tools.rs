@@ -108,27 +108,7 @@ pub fn read_file(
     max_bytes: usize,
 ) -> Result<ReadResult, WorkspaceToolError> {
     let (_, resolved) = resolve_inside(workspace_root, rel_path)?;
-    // Refuse to pull a 1 GiB file into RAM just to truncate it
-    // afterwards. The same 1 MiB cap as scan_file: matches the
-    // indexer's per-file ceiling and covers any source file the
-    // verifier would meaningfully read.
-    if let Ok(meta) = fs::metadata(&resolved) {
-        if !meta.is_file() {
-            return Err(WorkspaceToolError::NotFound(rel_path.into()));
-        }
-        if meta.len() > SCAN_FILE_MAX_BYTES {
-            return Err(WorkspaceToolError::NotFound(format!(
-                "{rel_path} (exceeds {SCAN_FILE_MAX_BYTES} byte read cap)"
-            )));
-        }
-    }
-    let raw = fs::read_to_string(&resolved).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            WorkspaceToolError::NotFound(rel_path.into())
-        } else {
-            WorkspaceToolError::Io(err)
-        }
-    })?;
+    let raw = read_text(&resolved, rel_path)?;
     let total_lines = line_number(raw.lines().count());
     let (start, end) = match (start_line, end_line) {
         (Some(first), Some(last)) if first >= 1 && last >= first => {
@@ -161,6 +141,46 @@ pub fn read_file(
         end_line: end,
         content,
         truncated,
+    })
+}
+
+/// A citation must name the file itself, including each parent directory.
+/// A symlink's target has different line coordinates in the reviewed tree.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn has_evidence_line(root: &Path, path: &str, line: u32) -> bool {
+    let Ok((canonical_root, resolved)) = resolve_inside(root, path) else {
+        return false;
+    };
+    canonical_root.join(path).as_os_str() == resolved.as_os_str()
+        && read_text(&resolved, path)
+            .is_ok_and(|text| line > 0 && line <= line_number(text.lines().count()))
+}
+
+/// Read a resolved regular file under the workspace tools' size limit.
+fn read_text(resolved: &Path, rel_path: &str) -> Result<String, WorkspaceToolError> {
+    // Refuse to pull a 1 GiB file into RAM just to truncate it
+    // afterwards. The same 1 MiB cap as scan_file: matches the
+    // indexer's per-file ceiling and covers any source file the
+    // verifier would meaningfully read.
+    if let Ok(meta) = fs::metadata(resolved) {
+        if !meta.is_file() {
+            return Err(WorkspaceToolError::NotFound(rel_path.into()));
+        }
+        if meta.len() > SCAN_FILE_MAX_BYTES {
+            return Err(WorkspaceToolError::NotFound(format!(
+                "{rel_path} (exceeds {SCAN_FILE_MAX_BYTES} byte read cap)"
+            )));
+        }
+    }
+    fs::read_to_string(resolved).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            WorkspaceToolError::NotFound(rel_path.into())
+        } else {
+            WorkspaceToolError::Io(err)
+        }
     })
 }
 
