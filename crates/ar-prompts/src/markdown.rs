@@ -41,7 +41,7 @@ pub fn append_suggestion(body: &mut String, replacement: &str) {
     body.push_str(&fence);
     body.push_str("suggestion\n");
     body.push_str(replacement);
-    if !replacement.ends_with('\n') {
+    if !replacement.is_empty() && !replacement.ends_with('\n') {
         body.push('\n');
     }
     body.push_str(&fence);

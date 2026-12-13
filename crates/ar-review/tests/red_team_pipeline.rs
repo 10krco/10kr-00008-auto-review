@@ -1722,3 +1722,29 @@ fn t9_committable_suggestion_stays_inside_one_fence() {
         assert!(request.body.contains("No change"));
     }
 }
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public review contract")]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture should validate and produce one inline comment"
+)]
+fn deletion_suggestion_has_no_blank_content_line() {
+    let posting = ar_review::Posting::new(
+        "github",
+        "org/repo",
+        7,
+        "abcdef",
+        "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+debug();\n",
+    );
+    for (replacement, block) in [("", "```suggestion\n```"), ("\n", "```suggestion\n\n```")] {
+        let line: u32 = 1;
+        let json = serde_json::json!({"summary":"","findings":[
+            {"path":"a.rs","line_start":line,"severity":"error","message":"Remove debug logging","suggestion":replacement}
+        ]});
+        let output = validate_review_output(&json.to_string()).unwrap();
+        let request = output_to_review_request(&output, &posting);
+        let body = &request.comments.first().unwrap().body;
+        assert!(body.contains(block), "{body:?} should contain {block:?}");
+    }
+}
