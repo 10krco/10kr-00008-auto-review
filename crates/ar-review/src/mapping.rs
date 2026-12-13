@@ -234,11 +234,11 @@ fn stamp(
     if let Some(base) = posting.comparison {
         stamp_comparison(comment, base);
     }
-    if let Some(entry) = labels.predecessors.iter().find(|entry| &entry.0 == finding) {
+    if let Some((previous, _)) = labels.predecessor(finding) {
         comment
             .body
             .push_str("\n\n<!-- auto-review:replaces v1 comment=");
-        comment.body.push_str(&entry.1.to_string());
+        comment.body.push_str(&previous.to_string());
         comment.body.push_str(" -->");
     }
     let (anchor, text) = finding_fingerprints(posting.diff, posting.workspace, finding);
@@ -552,7 +552,7 @@ fn inline_comments<'finding>(
     let mut comments = Vec::new();
     for finding in selected {
         let mut comment = finding_to_comment(finding);
-        if labels.reappeared.contains(finding) {
+        if labels.reappeared(finding) {
             comment.body.push_str("\n\n**reappeared**");
         }
         append_evidence(&mut comment.body, finding, posting, ranges);
@@ -684,7 +684,7 @@ fn append_overflow(mapped: &mut MappedFindings, overflow: &[&ReviewFinding], lab
         if labels.uncertain.contains(finding) {
             title.push_str(" (Not independently verified.)");
         }
-        if labels.reappeared.contains(finding) {
+        if labels.reappeared(finding) {
             title.push_str(" (reappeared)");
         }
         mapped
@@ -721,7 +721,7 @@ fn append_summary_findings(
             format!("{path}:{line}")
         };
         let mut body = finding_body(finding).replace("<!--", r"<\!--");
-        if labels.reappeared.contains(finding) {
+        if labels.reappeared(finding) {
             body.push_str(" (reappeared)");
         }
         let evidence = if labels.uncertain.contains(finding) {
@@ -1108,7 +1108,7 @@ mod tests {
         let item = finding(ReviewSeverity::Error, 1, None);
         let out = output("", vec![item.clone()]);
         let labels = Annotations {
-            predecessors: vec![(item, 7)],
+            predecessors: vec![(item, 7, false)],
             ..Annotations::default()
         };
         let mut posting = Posting::new(

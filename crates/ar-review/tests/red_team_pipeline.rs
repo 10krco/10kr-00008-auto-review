@@ -3562,3 +3562,80 @@ async fn repeated_findings_reconcile_reworded_outage() {
         Some(2)
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "equal candidates retain only the first ranked occurrence"
+)]
+async fn repeated_findings_keep_one_predecessor_for_equal_candidates() {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Original","message":message});
+    for dismissed in [false, true] {
+        let (initial, first, _, _) =
+            submit_candidates("", vec![candidate("A"), candidate("B")]).await;
+        let originals = initial
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        let mut host = RecordingHost::default();
+        let mut rows = Vec::new();
+        for ((posted, comment), id) in first.posted.into_iter().zip(originals).zip([1, 2]) {
+            let mut prior = with_inline("bot", comment.body, Some(1)).inline.remove(0);
+            prior.id = id;
+            host.inline.push(prior);
+            rows.push(Finding {
+                finding_id: posted.id,
+                fp_anchor: posted.fp_anchor,
+                fp_text: posted.fp_text,
+                ..judge_finding("src/lib.rs")
+            });
+        }
+        let store = InMemoryFindingStore::new().await.expect("store");
+        let run = prior_run();
+        store.record_findings(&run, &rows).await.expect("record");
+        for (row, id) in rows.iter().zip([1, 2]) {
+            let key = FindingKey {
+                pr: run.pr.clone(),
+                review_id: 1,
+                finding_id: row.finding_id.clone(),
+            };
+            let verb = if id == 2 && dismissed {
+                FeedbackVerb::Incorrect
+            } else {
+                FeedbackVerb::Addressed
+            };
+            store
+                .record_feedback(
+                    &key,
+                    &Feedback {
+                        actor_is_author: true,
+                        actor_login: "alice".into(),
+                        verb,
+                        created_at: 11,
+                        reason: None,
+                        source_comment_id: id,
+                    },
+                )
+                .await
+                .expect("feedback");
+        }
+        let (result, _, _, _) =
+            submit_with_history("", vec![candidate("B"), candidate("B")], host, Some(&store)).await;
+        let comments = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        assert_eq!(comments.len(), 1);
+        let body = &comments.first().expect("comment").body;
+        assert!(body.contains("replaces v1 comment=2 -->"), "{body}");
+        assert_eq!(body.contains("reappeared"), !dismissed);
+    }
+}

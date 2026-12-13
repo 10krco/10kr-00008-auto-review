@@ -80,10 +80,8 @@ pub(super) struct Annotations {
     pub deduplicated: Vec<ReviewSeverity>,
     /// Reports issued while inline history could not be read.
     pub history_unavailable: bool,
-    /// Host comment replaced by each repost, including dismissed reports.
-    pub predecessors: Vec<(ReviewFinding, u64)>,
-    /// Candidates matching addressed findings.
-    pub reappeared: Vec<ReviewFinding>,
+    /// First retained occurrence, predecessor comment ID and addressed status.
+    pub predecessors: Vec<(ReviewFinding, u64, bool)>,
     /// Earlier finding IDs reserved during stamping.
     pub reserved_ids: HashSet<String>,
     /// Candidates the verifier could not confirm.
@@ -189,20 +187,33 @@ impl History {
 impl Annotations {
     /// Apply a single matched report without changing its fingerprint.
     fn keep(&mut self, finding: &ReviewFinding, report: Report) -> bool {
-        if !matches!(report.state, State::Open) {
-            self.predecessors.push((finding.clone(), report.id));
+        if matches!(report.state, State::Open) {
+            self.deduplicated.push(finding.severity);
+            return false;
         }
-        match report.state {
-            State::Open => {
-                self.deduplicated.push(finding.severity);
-                false
-            }
-            State::Addressed => {
-                self.reappeared.push(finding.clone());
-                true
-            }
-            State::Dismissed => true,
+        // Mapping retains only the first equal candidate. Keep its
+        // predecessor and disposition together through ranking.
+        if self.predecessor(finding).is_none() {
+            self.predecessors.push((
+                finding.clone(),
+                report.id,
+                matches!(report.state, State::Addressed),
+            ));
         }
+        true
+    }
+
+    /// Look up the annotation for the surviving candidate.
+    pub(super) fn predecessor(&self, finding: &ReviewFinding) -> Option<(u64, bool)> {
+        self.predecessors
+            .iter()
+            .find(|entry| &entry.0 == finding)
+            .map(|entry| (entry.1, entry.2))
+    }
+
+    /// Only the linked report can identify a recurrence.
+    pub(super) fn reappeared(&self, finding: &ReviewFinding) -> bool {
+        self.predecessor(finding).is_some_and(|entry| entry.1)
     }
 }
 
@@ -296,6 +307,64 @@ impl Matching {
     }
 }
 
+/// Live reports indexed by each fingerprint during chronological replay.
+#[derive(Default)]
+struct Active<'body> {
+    /// Comment IDs per code anchor.
+    anchors: HashMap<&'body str, HashSet<u64>>,
+    /// Reports that have not been superseded.
+    reports: HashMap<u64, Occurrence<'body>>,
+    /// Comment IDs per title.
+    titles: HashMap<&'body str, HashSet<u64>>,
+}
+
+impl<'body> Active<'body> {
+    /// Consult the union for outages and intersection for legacy markers.
+    fn predecessor(&self, next: &Occurrence<'_>) -> Option<u64> {
+        let anchors = self.anchors.get(next.marker.anchor);
+        let titles = self.titles.get(next.marker.text);
+        if next.marker.history_unavailable {
+            let candidates = anchors.into_iter().flatten().chain(
+                titles
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| !anchors.is_some_and(|set| set.contains(*id))),
+            );
+            return outage_predecessor(candidates.filter_map(|id| self.reports.get(id)), next);
+        }
+        let siblings = anchors?
+            .intersection(titles?)
+            .filter_map(|id| self.reports.get(id));
+        legacy_predecessor(siblings, next)
+    }
+
+    /// Replay in order so predecessors retire their own earlier reports first.
+    fn record(&mut self, next: Occurrence<'body>) {
+        if let Some(old) = next
+            .marker
+            .predecessor
+            .or_else(|| self.predecessor(&next))
+            .and_then(|id| self.reports.remove(&id))
+        {
+            if let Some(ids) = self.anchors.get_mut(old.marker.anchor) {
+                ids.remove(&old.report.id);
+            }
+            if let Some(ids) = self.titles.get_mut(old.marker.text) {
+                ids.remove(&old.report.id);
+            }
+        }
+        self.anchors
+            .entry(next.marker.anchor)
+            .or_default()
+            .insert(next.report.id);
+        self.titles
+            .entry(next.marker.text)
+            .or_default()
+            .insert(next.report.id);
+        self.reports.insert(next.report.id, next);
+    }
+}
+
 /// Absent records fall back to visible marker state.
 async fn outcomes(args: &ReviewArgs<'_>, store: &dyn FindingStore) -> Vec<StoredFinding> {
     let pr = FindingPr {
@@ -359,8 +428,7 @@ pub(super) async fn load(
             .or_insert(true);
         reports.push((comment, marker));
     }
-    let mut positions: HashMap<_, Vec<Occurrence<'_>>> = HashMap::new();
-    let mut by_id = HashMap::new();
+    let mut active = Active::default();
     for (comment, marker) in reports.into_iter().rev() {
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
@@ -374,8 +442,7 @@ pub(super) async fn load(
                 }),
             });
         let report = positioned_report(comment, &marker, stored);
-        let position = (marker.anchor, marker.text);
-        by_id.insert(comment.id, position);
+
         let next = Occurrence {
             has_host_line: comment.line.is_some(),
             marker,
@@ -384,28 +451,9 @@ pub(super) async fn load(
                 .review_id
                 .or_else(|| stored.map(|row| row.review_id)),
         };
-        // Replay in order so a linked predecessor supersedes its own
-        // earlier reports before being retired, even after a move.
-        let predecessor = next.marker.predecessor.or_else(|| {
-            if next.marker.history_unavailable {
-                outage_predecessor(positions.values().flatten(), &next)
-            } else {
-                let siblings = positions.get(&position)?;
-                let index = repost_index(siblings, &next)?;
-                Some(siblings.get(index)?.report.id)
-            }
-        });
-        if let Some(previous) = predecessor {
-            if let Some(siblings) = by_id
-                .remove(&previous)
-                .and_then(|key| positions.get_mut(&key))
-            {
-                siblings.retain(|entry| entry.report.id != previous);
-            }
-        }
-        positions.entry(position).or_default().push(next);
+        active.record(next);
     }
-    let mut current: Vec<_> = positions.into_values().flatten().collect();
+    let mut current: Vec<_> = active.reports.into_values().collect();
     current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
     for occurrence in current {
         index_report(&mut history, occurrence);
@@ -535,7 +583,13 @@ where
 
 /// Infer a legacy repost only for the same fingerprints and location.
 /// Distinct siblings can share an anchor even without host review IDs.
-fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<usize> {
+fn legacy_predecessor<'reports, 'body>(
+    siblings: impl Iterator<Item = &'reports Occurrence<'body>>,
+    next: &Occurrence<'_>,
+) -> Option<u64>
+where
+    'body: 'reports,
+{
     // Without any position evidence, count an unlinked legacy report
     // only once across reviews. Distinct siblings within one review
     // are known to represent separate occurrences.
@@ -544,9 +598,7 @@ fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<us
     // matching prose and use the ID to recognize reworded reports.
     let message = message_text(next.marker.content);
     siblings
-        .iter()
-        .enumerate()
-        .filter_map(|(index, prior)| {
+        .filter_map(|prior| {
             if prior.report.line != next.report.line
                 || prior.report.end.or(prior.report.line) != next.report.end.or(next.report.line)
             {
@@ -562,11 +614,11 @@ fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<us
             (!same_review && (same_id || (unlinked && same_message))).then_some((
                 same_message,
                 same_id,
-                index,
+                prior.report.id,
             ))
         })
         .max()
-        .map(|(_, _, index)| index)
+        .map(|(_, _, id)| id)
 }
 
 /// Retain the stored range when the host omits all or part of it.
