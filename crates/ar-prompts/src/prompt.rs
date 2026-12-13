@@ -958,7 +958,7 @@ mod guideline_tests {
         let nonce = "nonce";
         let empty = fence_untrusted("guidelines", &[("path", path)], "", 0, nonce);
         let mut blocks = GuidelineBlocks {
-            rendered: "x".repeat((32_usize * 1024).saturating_sub(empty.len().saturating_add(5))),
+            rendered: "x".repeat((32usize * 1024).saturating_sub(empty.len().saturating_add(5))),
         };
         assert!(blocks.can_fit_file(path, 5, nonce));
         assert!(!blocks.can_fit_file(path, 23, nonce));
