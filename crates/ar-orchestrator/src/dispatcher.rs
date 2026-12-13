@@ -1257,12 +1257,19 @@ async fn prepare_workspace_context(
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
-    let guidance = config.guideline_files().unwrap_or_else(|_invalid| {
-        tracing::warn!("invalid guideline_files, skipping optional guidance");
-        let mut disabled = GuidelineFiles::default();
-        disabled.enabled = false;
-        disabled
-    });
+    let guidance = loaded
+        .warning
+        .is_none()
+        .then(|| config.guideline_files().ok())
+        .flatten()
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                "unavailable configuration or invalid guideline_files, skipping optional guidance"
+            );
+            let mut disabled = GuidelineFiles::default();
+            disabled.enabled = false;
+            disabled
+        });
     let workspace =
         match clone_head_workspace(host, job, base_ref, incremental_from, &guidance).await {
             Ok(workspace) => workspace,
@@ -4016,6 +4023,44 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             pr_body: "Adds widgets.".to_owned(),
             base_sha: None,
             force: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn guideline_default_requires_confirmed_config_absence() {
+        let pr = pr_repo_with(
+            &[("README.md", "base")],
+            &[("src/lib.rs", "pub fn bill() {}\n")],
+            &[("AGENTS.md", "ROOT-RULE")],
+        );
+        assert!(Command::new("git")
+            .current_dir(pr.dir.path())
+            .args(["branch", "trunk", &pr.base_sha])
+            .status()
+            .unwrap()
+            .success());
+        for (error, yaml, expected) in [
+            (None, None, true),
+            (Some("API error 500: upstream unavailable"), None, false),
+            (None, Some("enabled: ["), false),
+            (None, Some("guideline_files: null"), false),
+            (None, Some("guideline_files: {enabled: false}"), false),
+        ] {
+            let mut host = RecordingReviewHost {
+                file_error: error.map(str::to_owned),
+                changed_filename: Some("src/lib.rs"),
+                ..RecordingReviewHost::default()
+            }
+            .with_head_clone_url(&pr.url)
+            .with_pr_head_sha(&pr.head_sha)
+            .with_pr_base_sha(&pr.base_sha);
+            if let Some(body) = yaml {
+                host = host.with_base_file("trunk", ".auto_review.yaml", body);
+            }
+            let provider = Arc::new(CannedProvider::new(vec![]));
+            run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
+            let prompt = provider.last_user_prompt().expect("review continues");
+            assert_eq!(prompt.contains("ROOT-RULE"), expected, "{error:?} {yaml:?}");
         }
     }
 

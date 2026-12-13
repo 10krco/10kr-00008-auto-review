@@ -26,6 +26,14 @@ pub fn select_guidelines<'tree>(
     changed: &[String],
     cfg: &GuidelineFiles,
 ) -> Vec<&'tree GuidelineSource> {
+    candidates(changed, cfg)
+        .into_iter()
+        .filter_map(|path| tree.lookup(&path))
+        .collect()
+}
+
+/// Literal metadata queries in the same order as selection.
+pub fn candidates(changed: &[String], cfg: &GuidelineFiles) -> Vec<String> {
     if !cfg.enabled || changed.is_empty() {
         return Vec::new();
     }
@@ -40,13 +48,13 @@ pub fn select_guidelines<'tree>(
     let mut files = Vec::new();
     for (_, prefix) in dirs {
         if cfg.sources.contains(&Source::AgentsMd) {
-            files.extend(tree.lookup(&format!("{prefix}AGENTS.md")));
+            files.push(format!("{prefix}AGENTS.md"));
         }
         // The root already contributes .claude/CLAUDE.md.
         if prefix != ".claude/" && cfg.sources.contains(&Source::ClaudeMd) {
-            files.extend(tree.lookup(&format!("{prefix}CLAUDE.md")));
+            files.push(format!("{prefix}CLAUDE.md"));
             if prefix.is_empty() {
-                files.extend(tree.lookup(".claude/CLAUDE.md"));
+                files.push(".claude/CLAUDE.md".to_owned());
             }
         }
     }

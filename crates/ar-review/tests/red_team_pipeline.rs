@@ -2114,6 +2114,14 @@ fn guideline_files_strict_settings() {
             .expect("runtime config");
     assert!(!runtime.enabled);
     runtime.guideline_files().expect_err("unknown runtime key");
+    for yaml in ["guideline_files:", "guideline_files: null"] {
+        parse_repo_config_strict(yaml).expect_err("null is not a mapping");
+        let null_config: ar_review::RepoConfig =
+            serde_yaml::from_str(yaml).expect("null_config config");
+        null_config
+            .guideline_files()
+            .expect_err("null at null_config");
+    }
     parse_repo_config_strict("guideline_files: []").expect_err("requires mapping");
     let cfg: ar_review::RepoConfig =
         serde_yaml::from_str("enabled: false\nguideline_files: {sources: unknown}")

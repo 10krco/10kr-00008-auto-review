@@ -185,8 +185,12 @@ pub struct RepoConfig {
     github_automatic_review: serde_yaml::Value,
 
     /// Optional instruction files from the base branch.
-    #[serde(default)]
-    guideline_files: serde_yaml::Value,
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    guideline_files: Option<serde_yaml::Value>,
 
     /// Repo-author free-form project conventions ("we never use raw
     /// SQL", "always prefer immutable types", etc.). They reach the
@@ -336,15 +340,15 @@ impl RepoConfig {
     /// Reject invalid mappings, source names and modes.
     #[inline]
     pub fn guideline_files(&self) -> Result<GuidelineFiles, serde_yaml::Error> {
-        if self.guideline_files.is_null() {
+        let Some(value) = self.guideline_files.as_ref() else {
             return Ok(GuidelineFiles::default());
-        }
-        if !self.guideline_files.is_mapping() {
+        };
+        if !value.is_mapping() {
             return Err(serde_yaml::Error::custom(
                 "guideline_files must be a mapping",
             ));
         }
-        serde_yaml::from_value(self.guideline_files.clone())
+        serde_yaml::from_value(value.clone())
     }
 
     /// Whether `login` can request a chat approval. An empty
@@ -403,7 +407,7 @@ impl Default for RepoConfig {
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
-            guideline_files: serde_yaml::Value::Null,
+            guideline_files: None,
             guidelines: String::new(),
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),

@@ -7,7 +7,7 @@
 
 use crate::config::GuidelineFiles;
 use crate::error::ReviewError;
-use crate::guidelines::{select_guidelines, BaseTree, GuidelineSource};
+use crate::guidelines::{candidates, select_guidelines, BaseTree, GuidelineSource};
 use ar_forge::ChangedFile;
 use ar_prompts::{GuidelineBlocks, GuidelineStatus};
 use core::time::Duration;
@@ -211,20 +211,18 @@ pub struct PreparedWorkspace {
     merge_base: Result<String, MergeBaseUnavailable>,
 }
 
-/// Regular instruction files from the fetched branch, indexed by raw Git path.
+/// Base revision pinned before remote removal.
 #[derive(Debug)]
 struct GitBaseTree {
     /// Selection settings.
     config: GuidelineFiles,
-    /// Regular files by path.
-    files: HashMap<String, GuidelineSource>,
     /// Resolved base branch revision.
     sha: String,
 }
 
-impl BaseTree for GitBaseTree {
+impl BaseTree for HashMap<String, GuidelineSource> {
     fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
-        self.files.get(path)
+        self.get(path)
     }
 }
 
@@ -240,18 +238,15 @@ impl PreparedWorkspace {
         let Some(tree) = self.guidelines.as_ref() else {
             return;
         };
-        for entry in select_guidelines(tree, changed, &tree.config) {
-            let status = if entry.size > 64 * 1024 {
-                GuidelineStatus::TooLarge
-            } else if !blocks.can_fit_file(&entry.path, entry.size, nonce) {
-                GuidelineStatus::OverBudget
-            } else {
-                let Ok(bytes) = git_stdout_in(self.path(), &["cat-file", "blob", &entry.oid]).await
-                else {
-                    tracing::warn!(path = ?entry.path, "guideline blob unavailable");
-                    continue;
-                };
-                blocks.push_file(&entry.path, &String::from_utf8_lossy(&bytes), nonce)
+        let paths = candidates(changed, &tree.config);
+        let Ok(files) = guideline_metadata(self.path(), &tree.sha, &paths).await else {
+            tracing::warn!("guideline metadata unavailable");
+            return;
+        };
+        for entry in select_guidelines(&files, changed, &tree.config) {
+            let Ok(status) = append_guideline(self.path(), entry, blocks, nonce).await else {
+                tracing::warn!(path = ?entry.path, "guideline blob unavailable");
+                continue;
             };
             tracing::debug!(sha = %tree.sha, path = ?entry.path, ?status, "repository guideline");
         }
@@ -645,6 +640,24 @@ impl PreparedWorkspace {
         .ok()?
     }
 }
+
+/// Check both byte limits before reading a selected blob.
+async fn append_guideline(
+    root: &Path,
+    entry: &GuidelineSource,
+    blocks: &mut GuidelineBlocks,
+    nonce: &str,
+) -> Result<GuidelineStatus, WorkspaceError> {
+    if entry.size > 64 * 1024 {
+        return Ok(GuidelineStatus::TooLarge);
+    }
+    if !blocks.can_fit_file(&entry.path, entry.size, nonce) {
+        return Ok(GuidelineStatus::OverBudget);
+    }
+    let bytes = git_stdout_in(root, &["cat-file", "blob", &entry.oid]).await?;
+    Ok(blocks.push_file(&entry.path, &String::from_utf8_lossy(&bytes), nonce))
+}
+
 /// Check the accepted branch name subset before constructing a refspec.
 fn valid_branch(name: &str) -> bool {
     name.as_bytes()
@@ -677,7 +690,29 @@ fn regular_guideline(record: &[u8]) -> Option<GuidelineSource> {
     })
 }
 
-/// Pin and list the base branch tip.
+/// Read only the exact candidate paths. Batches keep Git arguments bounded.
+/// Omit recursion so a directory named AGENTS.md cannot expand to a subtree.
+async fn guideline_metadata(
+    root: &Path,
+    sha: &str,
+    paths: &[String],
+) -> Result<HashMap<String, GuidelineSource>, WorkspaceError> {
+    let mut files = HashMap::new();
+    for batch in paths.chunks(32) {
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", "--long", sha, "--"];
+        args.extend(batch.iter().map(String::as_str));
+        let listing = git_stdout_in(root, &args).await?;
+        for entry in listing
+            .split(|byte| *byte == 0)
+            .filter_map(regular_guideline)
+        {
+            files.insert(entry.path.clone(), entry);
+        }
+    }
+    Ok(files)
+}
+
+/// Pin the base branch tip.
 async fn fetch_tree(
     path: &Path,
     name: &str,
@@ -687,15 +722,8 @@ async fn fetch_tree(
     git_in(path, &["fetch", "--depth=1", "--no-tags", "origin", &spec]).await?;
     let resolved = git_stdout_in(path, &["rev-parse", "refs/ar/base"]).await?;
     let sha = String::from_utf8_lossy(&resolved).trim().to_owned();
-    let listing = git_stdout_in(path, &["ls-tree", "-r", "-z", "--long", "refs/ar/base"]).await?;
-    let files = listing
-        .split(|byte| *byte == 0)
-        .filter_map(regular_guideline)
-        .map(|entry| (entry.path.clone(), entry))
-        .collect();
     Ok(GitBaseTree {
         config: config.clone(),
-        files,
         sha,
     })
 }
@@ -1888,6 +1916,31 @@ line three of the renamed file\nline four of the renamed file\n";
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "fixture setup and metadata reads must succeed"
+    )]
+    async fn guideline_metadata_matches_literal_candidates_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fixture_git(root, &["init", "--quiet"]).await;
+        for dir in ["[ab]", "a", "AGENTS.md"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("CLAUDE.md"), "rule").unwrap();
+        }
+        fixture_git(root, &["add", "."]).await;
+        let tree = fixture_git(root, &["write-tree"]).await;
+        let paths = ["[ab]/CLAUDE.md".to_owned(), "AGENTS.md".to_owned()];
+        let files = guideline_metadata(root, tree.trim(), &paths).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key("[ab]/CLAUDE.md"));
+        assert!(guideline_metadata(root, tree.trim(), &[])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// Build a bare repository holding one commit with `README.md`, and

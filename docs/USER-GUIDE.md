@@ -464,7 +464,9 @@ branch or workspace is unavailable, the review continues with YAML guidance.
 For file lookup the base branch must start with an ASCII letter or digit
 and contain only ASCII letters, digits, dots, underscores, slashes or hyphens.
 Branches such as `release+lts` and `_staging` skip file lookup with a warning.
-Unknown `guideline_files` settings also disable file lookup for that review.
+File lookup defaults on when the host confirms the configuration file is absent.
+If the reviewer cannot read or parse the configuration, it skips file lookup.
+Invalid `guideline_files` settings, including explicit null, also skip lookup.
 A PR changing a guideline file can show those edits in the diff. The new
 guidance takes effect once it reaches the base branch.
 
