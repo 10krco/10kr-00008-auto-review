@@ -2552,8 +2552,14 @@ async fn repeated_findings_do_not_revive_an_old_title_or_anchor() {
             .remove(0)
             .body;
         assert!(reopened.contains("reappeared"));
+        // Replay a locally computed middle review using the old footer order.
+        let replay = if changed_code {
+            reopened.replace("\n\n<!-- auto-review:position", "\n\n<!-- auto_review:comparison-base:v1:0123456789012345678901234567890123456789 -->\n\n<!-- auto-review:position")
+        } else {
+            reopened
+        };
         let mut host = with_inline("bot", fixed.clone(), Some(1));
-        let mut latest = with_inline("bot", reopened, Some(2)).inline.remove(0);
+        let mut latest = with_inline("bot", replay, Some(2)).inline.remove(0);
         latest.id = 2;
         if moved {
             latest.line = Some(2);

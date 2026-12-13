@@ -10,6 +10,7 @@ use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
+use crate::workspace::is_valid_git_sha;
 use crate::workspace_tools::{check_relative_path, has_evidence_line};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::markdown::{append_suggestion, escape_fences};
@@ -224,6 +225,13 @@ fn stamp(
     if let Some(base) = posting.comparison {
         stamp_comparison(comment, base);
     }
+    if let Some(entry) = labels.predecessors.iter().find(|entry| &entry.0 == finding) {
+        comment
+            .body
+            .push_str("\n\n<!-- auto-review:replaces v1 comment=");
+        comment.body.push_str(&entry.1.to_string());
+        comment.body.push_str(" -->");
+    }
     let (anchor, text) = finding_fingerprints(posting.diff, posting.workspace, finding);
     let canonical = finding_id(
         posting.provider,
@@ -315,7 +323,15 @@ pub(super) fn parse_marker(body: &str) -> Option<Marker<'_>> {
         let link = original
             .rsplit_once("\n\n<!-- auto-review:replaces v1 comment=")
             .and_then(|(text_body, value)| {
-                let previous = value.strip_suffix(" -->")?.parse::<u64>().ok()?;
+                // Early incremental reposts wrote comparison provenance
+                // between the predecessor and position footers.
+                let reference = value
+                    .rsplit_once("\n\n<!-- auto_review:comparison-base:v1:")
+                    .and_then(|(reference, comparison)| {
+                        is_valid_git_sha(comparison.strip_suffix(" -->")?).then_some(reference)
+                    })
+                    .unwrap_or(value);
+                let previous = reference.strip_suffix(" -->")?.parse::<u64>().ok()?;
                 Some((text_body, previous))
             });
         return Some(Marker {
@@ -538,13 +554,6 @@ fn inline_comments<'finding>(
         }
         if labels.uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
-        }
-        if let Some(entry) = labels.predecessors.iter().find(|entry| &entry.0 == finding) {
-            comment
-                .body
-                .push_str("\n\n<!-- auto-review:replaces v1 comment=");
-            comment.body.push_str(&entry.1.to_string());
-            comment.body.push_str(" -->");
         }
         mapped.posted.push(stamp(
             &mut comment,
@@ -1079,6 +1088,40 @@ mod tests {
             strip_marker(&comment.body),
             finding_to_comment(out.findings.first().expect("blocker")).body
         );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "round-trip repost provenance")]
+    fn repeated_findings_keep_incremental_comparison_before_predecessor() {
+        let item = finding(ReviewSeverity::Error, 1, None);
+        let out = output("", vec![item.clone()]);
+        let labels = Annotations {
+            predecessors: vec![(item, 7)],
+            ..Annotations::default()
+        };
+        let mut posting = Posting::new(
+            "forgejo",
+            "org/repo",
+            1,
+            "head",
+            "diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1 @@\n+line\n",
+        );
+        posting.comparison = Some("0123456789012345678901234567890123456789");
+        let (request, _, _) = map_review_with_evidence(
+            &out,
+            &posting,
+            false,
+            &labels,
+            &ThreadStatus::default(),
+            Vec::new(),
+            ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
+        );
+        let marker =
+            parse_marker(&request.comments.first().expect("comment").body).expect("marker");
+        assert_eq!(marker.predecessor, Some(7));
+        assert!(marker.content.ends_with(
+            "<!-- auto_review:comparison-base:v1:0123456789012345678901234567890123456789 -->"
+        ));
     }
 
     fn output(summary: &str, findings: Vec<ReviewFinding>) -> ReviewOutput {
