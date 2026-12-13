@@ -337,8 +337,12 @@ impl Matching {
 struct Active<'body> {
     /// Comment IDs per code anchor.
     anchors: HashMap<&'body str, HashSet<u64>>,
+    /// Current comment for each original occurrence.
+    latest: HashMap<u64, u64>,
     /// Reports that have not been superseded.
     reports: HashMap<u64, Occurrence<'body>>,
+    /// Original occurrence for each successor, including retired ones.
+    roots: HashMap<u64, u64>,
     /// Comment IDs per title.
     titles: HashMap<&'body str, HashSet<u64>>,
 }
@@ -365,10 +369,16 @@ impl<'body> Active<'body> {
 
     /// Replay in order so predecessors retire their own earlier reports first.
     fn record(&mut self, next: Occurrence<'body>) {
-        if let Some(old) = next
-            .marker
-            .predecessor
-            .or_else(|| self.predecessor(&next))
+        // Concurrent reviews can both refer to the same older comment.
+        // Keep that identity even if the original has since been deleted.
+        let prior = next.marker.predecessor.or_else(|| self.predecessor(&next));
+        let root = prior.map_or(next.report.id, |id| {
+            self.roots.get(&id).copied().unwrap_or(id)
+        });
+        self.roots.insert(next.report.id, root);
+        if let Some(old) = self
+            .latest
+            .insert(root, next.report.id)
             .and_then(|id| self.reports.remove(&id))
         {
             if let Some(ids) = self.anchors.get_mut(old.marker.anchor) {

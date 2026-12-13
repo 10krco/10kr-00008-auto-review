@@ -2712,6 +2712,67 @@ async fn repeated_findings_do_not_revive_an_old_title_or_anchor() {
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
+    reason = "overlapping reviews of the same addressed occurrence"
+)]
+async fn repeated_findings_replay_overlapping_successors_once() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"Same problem"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let (second, _, _, _) = submit_with_history(
+        "",
+        vec![candidate(1)],
+        with_inline("bot", fixed.clone(), Some(1)),
+        None,
+    )
+    .await;
+    let successor = second
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(successor.contains("auto-review:replaces v1 comment=1 "));
+    for keep_original in [true, false] {
+        let mut host = with_inline("bot", fixed.clone(), Some(1));
+        host.duplicate_lines = true;
+        if !keep_original {
+            host.inline.clear();
+        }
+        for id in [2, 3] {
+            let mut entry = with_inline("bot", successor.clone(), Some(id))
+                .inline
+                .remove(0);
+            entry.id = id;
+            host.inline.push(entry);
+        }
+        let (result, outcome, _, _) =
+            submit_with_history("", vec![candidate(2), candidate(1)], host, None).await;
+        assert_eq!(outcome.deduplicated_count, 1);
+        let comments = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments.first().expect("copy").new_position, Some(2));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
     reason = "same-position siblings with one recurrence"
 )]
 async fn repeated_findings_preserve_unaffected_siblings() {
