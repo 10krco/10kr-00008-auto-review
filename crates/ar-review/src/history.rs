@@ -7,6 +7,7 @@ use ar_index::FindingStore;
 use ar_prompts::{ReviewFinding, ReviewSeverity};
 use core::cmp::Reverse;
 use core::time::Duration;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;
 
@@ -25,10 +26,12 @@ enum State {
 #[derive(Default)]
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct History {
-    /// Newest comment id and outcome per code location.
-    anchors: HashMap<String, (u64, State)>,
-    /// Newest comment id and outcome per normalized title.
-    texts: HashMap<String, (u64, State)>,
+    /// Distinct reports at each code location, newest first.
+    anchors: HashMap<String, Vec<(u64, State)>>,
+    /// Newest report for each distinct pair of fingerprints.
+    pairs: HashMap<(String, String), (u64, State)>,
+    /// Distinct reports for each normalized title, newest first.
+    texts: HashMap<String, Vec<(u64, State)>>,
     /// Headline hints for the fenced prior discussion.
     titles: String,
 }
@@ -65,34 +68,36 @@ impl History {
             findings.retain(fallback);
             return;
         }
-        let mut reserved = HashSet::new();
-        let candidates: Vec<_> = findings
+        let mut used = HashSet::new();
+        let mut candidates: Vec<_> = findings
             .iter()
             .map(|finding| {
-                let (anchor, text) = finding_fingerprints(diff, args.workspace_path, finding);
-                let exact = self.anchors.get(&anchor).copied();
-                if let Some((id, _)) = exact {
-                    reserved.insert(id);
-                }
-                (exact, self.texts.get(&text).copied())
+                let pair = finding_fingerprints(diff, args.workspace_path, finding);
+                let matched = self
+                    .pairs
+                    .get(&pair)
+                    .filter(|entry| used.insert(entry.0))
+                    .map(|entry| entry.1);
+                (pair, matched)
             })
             .collect();
+        // Reserve exact pairs before choosing a report by one fingerprint.
+        for candidate in &mut candidates {
+            let pair = &candidate.0;
+            let anchor = &pair.0;
+            let matched = &mut candidate.1;
+            if matched.is_none() {
+                *matched = claim(self.anchors.get(anchor), &mut used);
+            }
+        }
         let mut matches = candidates.into_iter();
-        let mut used = HashSet::new();
         findings.retain(|finding| {
-            let Some((exact, title)) = matches.next() else {
+            let Some(((_, text), exact)) = matches.next() else {
                 return fallback(finding);
             };
-            let available = title.filter(|entry| !reserved.contains(&entry.0));
-            let report = exact
-                .into_iter()
-                .chain(available)
-                .filter(|entry| !used.contains(&entry.0))
-                .max_by_key(|entry| entry.0);
-            let Some((id, state)) = report else {
+            let Some(state) = exact.or_else(|| claim(self.texts.get(&text), &mut used)) else {
                 return fallback(finding);
             };
-            used.insert(id);
             labels.keep(finding, state)
         });
     }
@@ -113,6 +118,14 @@ impl Annotations {
             State::Dismissed => true,
         }
     }
+}
+
+/// Take the newest unassigned report for this fingerprint.
+fn claim(reports: Option<&Vec<(u64, State)>>, used: &mut HashSet<u64>) -> Option<State> {
+    reports?
+        .iter()
+        .find(|entry| used.insert(entry.0))
+        .map(|entry| entry.1)
 }
 
 /// Absent records fall back to visible marker state.
@@ -194,10 +207,12 @@ pub(super) async fn load(
             None if marker.content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
             _ => State::Open,
         };
-        if matches!(state, State::Open)
-            && !history.anchors.contains_key(marker.anchor)
-            && !history.texts.contains_key(marker.text)
-        {
+        let pair = (marker.anchor.to_owned(), marker.text.to_owned());
+        let Entry::Vacant(slot) = history.pairs.entry(pair) else {
+            continue;
+        };
+        slot.insert((comment.id, state));
+        if matches!(state, State::Open) {
             if let Some((_, headline)) = marker.content.split_once("(blocking) **") {
                 if let Some((title, _)) = headline.split_once("** \u{2014}") {
                     history
@@ -211,11 +226,13 @@ pub(super) async fn load(
         history
             .anchors
             .entry(marker.anchor.to_owned())
-            .or_insert((comment.id, state));
+            .or_default()
+            .push((comment.id, state));
         history
             .texts
             .entry(marker.text.to_owned())
-            .or_insert((comment.id, state));
+            .or_default()
+            .push((comment.id, state));
     }
     history
 }

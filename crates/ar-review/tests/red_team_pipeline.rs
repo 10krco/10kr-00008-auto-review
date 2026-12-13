@@ -2368,6 +2368,35 @@ async fn repeated_findings_reserve_each_report_for_one_anchor() {
         .comments
         .remove(0)
         .body;
+    let (other, _, _, _) = submit_candidates("", vec![fresh.clone()]).await;
+    let older = other
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut prior = with_inline("bot", older, Some(1));
+    let mut latest = with_inline("bot", original.clone(), Some(2))
+        .inline
+        .remove(0);
+    latest.id = 2;
+    prior.inline.push(latest);
+    let moved = candidate("reliability", "Moved occurrence");
+    let (moved_host, moved_outcome, _, _) =
+        submit_with_history("", vec![moved, existing.clone()], prior, None).await;
+    assert_eq!(moved_outcome.deduplicated_count, 2);
+    assert_eq!(
+        moved_host
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments
+            .len(),
+        0
+    );
     for findings in [vec![fresh.clone(), existing.clone()], vec![existing, fresh]] {
         let (host, outcome, _, _) = submit_with_history(
             "",
