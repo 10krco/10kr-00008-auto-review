@@ -105,11 +105,15 @@ fn ctx() -> ChatContext<'static> {
 
 /// Mount the standard open-PR GET. `title`/`body` let override tests assert the
 /// marker is stamped onto them.
+async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
+    mount_pr_by(server, title, body, "pr-author").await;
+}
+
 #[expect(
     clippy::default_numeric_fallback,
     reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
 )]
-async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
+async fn mount_pr_by(server: &MockServer, title: &str, body: &str, author: &str) {
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -118,7 +122,7 @@ async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
             "title": title,
             "body": body,
             "draft": false,
-            "user": {"login": "pr-author"},
+            "user": {"login": author},
             "head": {"ref": "topic", "sha": "deadbeef"},
             "base": {"ref": "main", "sha": "feedbeef"}
         })))
@@ -688,11 +692,12 @@ async fn authorized_override_without_a_reason_asks_for_why_and_does_not_approve(
 #[cfg(test)]
 mod policy {
     use super::{
-        ctx_with, method, mount_base_config, mount_open_pr, mount_thread_inventory_identity,
+        ctx_with, method, mount_base_config, mount_pr_by, mount_thread_inventory_identity,
         parse_chat_command, path, Arc, ChatHandler, ConstantEmbedder, ForgejoClient,
         InMemoryLearningsStore, Mock, MockServer, ModelTier, ResponseTemplate, Router,
         ScriptedCheapProvider,
     };
+    use core::slice::from_ref;
 
     fn policy_review(id: u64, recommendation: &str) -> serde_json::Value {
         serde_json::json!({
@@ -707,11 +712,12 @@ mod policy {
         config: &'static str,
         inventory: &[serde_json::Value],
     ) -> (String, serde_json::Value) {
-        policy_with_first_read(commenter, config, inventory, None).await
+        policy_with_first_read("pr-author", commenter, config, inventory, None).await
     }
 
     #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
     async fn policy_with_first_read(
+        author: &str,
         commenter: &'static str,
         config: &'static str,
         inventory: &[serde_json::Value],
@@ -729,7 +735,7 @@ mod policy {
                     explanation: "",
                 }),
             );
-        mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+        mount_pr_by(&server, "fix: a thing", "Because reasons.", author).await;
         mount_base_config(&server, config).await;
         mount_thread_inventory_identity(&server).await;
         let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
@@ -844,6 +850,7 @@ mod policy {
     async fn chat_policy_observes_a_newer_recommendation_during_the_thread_scan() {
         let reason = "Needs human review \u{2014} sensitive files";
         let (endpoint, reply) = policy_with_first_read(
+            "pr-author",
             "carol",
             "approval: {mode: on}",
             &[policy_review(1, "Ready"), policy_review(2, reason)],
@@ -894,5 +901,57 @@ mod policy {
                 chat_policy_response("carol", "approval: {mode: on}", &reviews).await;
             assert!(endpoint.ends_with("/comments"), "{response}");
         }
+    }
+
+    #[tokio::test]
+    async fn chat_policy_rejects_bot_author() {
+        let (endpoint, response) = policy_with_first_read(
+            "AUTO-REVIEW",
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, "Ready")],
+            None,
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON fixture")]
+    async fn chat_policy_rejects_newer_unknown_revision() {
+        let mut unknown = policy_review(2, "Needs human review");
+        unknown["commit_id"] = serde_json::Value::Null;
+        let (endpoint, response) = chat_policy_response(
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, "Ready"), unknown],
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed JSON fixtures and response fields"
+    )]
+    async fn chat_policy_rejects_receipt_after_dismissal() {
+        let mut source = policy_review(1, "Ready");
+        let (_, approval) =
+            chat_policy_response("carol", "approval: {mode: on}", from_ref(&source)).await;
+        let mut receipt = policy_review(2, "Ready");
+        receipt["state"] = "APPROVED".into();
+        receipt["body"] = approval["body"].clone();
+        let (live_endpoint, live_response) = chat_policy_response(
+            "carol",
+            "approval: {mode: on}",
+            &[source.clone(), receipt.clone()],
+        )
+        .await;
+        assert!(live_endpoint.ends_with("/reviews"), "{live_response}");
+        source["dismissed"] = true.into();
+        let (endpoint, response) =
+            chat_policy_response("carol", "approval: {mode: on}", &[source, receipt]).await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
     }
 }

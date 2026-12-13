@@ -1,6 +1,10 @@
 //! Reconstruct the latest bot review and clear a superseded change request.
 use ar_forge::{HostError, PullReviewSummary, ReviewHost};
 
+/// A policy approval acknowledges an existing recommendation. It does not
+/// replace that review or survive its dismissal as independent evidence.
+pub const CHAT_APPROVAL_RECEIPT: &str = "Approved on request under the base branch policy.";
+
 /// Suffix generated on the first verdict line, before any review narrative.
 #[expect(
     clippy::pub_with_shorthand,
@@ -186,10 +190,14 @@ pub fn latest_bot_recommendation(
         .iter()
         .filter(|review| {
             review.user.login.eq_ignore_ascii_case(bot_login)
-                && review.commit_id.as_deref() == Some(head)
+                && review.body.trim() != CHAT_APPROVAL_RECEIPT
+                && review
+                    .commit_id
+                    .as_deref()
+                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
         })
         .max_by_key(|review| review.id)?;
-    if review.dismissed {
+    if review.dismissed || review.commit_id.as_deref() != Some(head) {
         return None;
     }
     let line = recommendation_line(&review.body)?;

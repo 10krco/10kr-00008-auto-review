@@ -42,6 +42,7 @@ use ar_review::ignored::{
 };
 use ar_review::outstanding::{
     latest_bot_recommendation, latest_bot_review_state, BotReviewState, RecordedRecommendation,
+    CHAT_APPROVAL_RECEIPT,
 };
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
@@ -590,7 +591,8 @@ impl ChatHandler<'_> {
                 .is_ok_and(|policy| policy.mode == Mode::On)
             && !pr.author_login.trim().is_empty()
             && !ctx.commenter_login.trim().is_empty()
-            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login);
+            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login)
+            && !pr.author_login.eq_ignore_ascii_case(ctx.bot_login);
         if !can_override && !policy_request {
             self.remember_correction(&ctx, correction).await?;
             self.post(
@@ -647,7 +649,9 @@ impl ChatHandler<'_> {
         }
 
         if policy_request {
-            return self.approve(&ctx, &pr.head.sha, "Merge recommendation: Ready\n\nApproved on request under the base branch policy.").await;
+            return self
+                .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
+                .await;
         }
 
         self.handle_override(ctx, correction, &pr).await
