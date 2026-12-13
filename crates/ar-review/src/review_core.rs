@@ -10,7 +10,7 @@ use crate::agentic_verify::verify_agentic_with_evidence;
 use crate::config::ReviewSettings;
 use crate::error::ReviewError;
 use crate::heal::{generate_counted, HealConfig};
-use crate::noise::{append_instructions, apply_category_filter, Suppressed};
+use crate::noise::{append_instructions, apply_category_filter, effective_policy, Suppressed};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
 use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
@@ -64,7 +64,7 @@ pub struct ReviewCoreArgs<'args> {
     pub fence_nonce: &'args str,
     pub guidelines: &'args str,
     pub llm: &'args LlmRouter,
-    /// Drop findings below this severity.
+    /// Operator floor inherited by the standard profile.
     pub min_severity: ReviewSeverity,
     pub pr_body: &'args str,
     pub pr_number: u64,
@@ -175,6 +175,7 @@ async fn run_stages(
     };
     let diff = args.diff;
 
+    let floor = effective_policy(&args.review, args.min_severity).floor;
     let mut suppressed = Suppressed::default();
     // A recording fixes the verifier inputs, including older category choices.
     let replay = matches!(input, FindingInput::Replay(_));
@@ -191,7 +192,7 @@ async fn run_stages(
     } else {
         let (mut generated, count) = generate_review(&args, &llm, increment).await?;
         apply_category_filter(&mut generated, &args.review, &mut suppressed);
-        apply_severity_floor(&mut generated, args.min_severity);
+        apply_severity_floor(&mut generated, floor);
         if let FindingInput::Record(recorded) = input {
             recorded.clone_from(&generated.findings);
         }
@@ -215,7 +216,7 @@ async fn run_stages(
     if !replay {
         apply_category_filter(&mut output, &args.review, &mut suppressed);
     }
-    apply_severity_floor(&mut output, args.min_severity);
+    apply_severity_floor(&mut output, floor);
 
     // Last-mile path guard: the LLM may have emitted a finding
     // citing a path it inferred from RAG context rather than the

@@ -336,10 +336,37 @@ pre-commit hooks where a typo would silently disable a setting:
 auto-review config validate --strict .auto_review.yaml
 ```
 
+### Review profiles
+
+Choose a profile in the base branch's `.auto_review.yaml`. The review body
+names the profile even when you override individual settings.
+
+| Profile | Minimum severity | Inline limit | Categories included |
+| --- | --- | --- | --- |
+| `quiet` | `warning` | 3 | Only correctness, security, reliability and compatibility |
+| `standard` (default) | `AR_SEVERITY_FLOOR` (default `warning`) | 6 | All except tests, documentation, refactor, naming and style |
+| `thorough` | `note` | 20 | All |
+
+For example, to keep quiet reviews focused on errors but include test findings,
+use the following settings.
+
+```yaml
+review:
+  profile: quiet
+  severity_floor: error
+  allow_categories: [tests]
+```
+
+An explicit `review.severity_floor` (`note`, `warning` or `error`) overrides
+the profile and the operator's `AR_SEVERITY_FLOOR`. You can override the
+inline limit and adjust categories independently. Strict validation rejects
+unknown profiles. At runtime the reviewer logs a warning and uses `standard`
+with any valid overrides.
+
 ### Limit inline comments
 
 Set `review.max_inline_comments` in the base branch's `.auto_review.yaml`
-to a non-negative integer. The default is six new inline comments per review.
+to a non-negative integer. The standard profile allows six new inline comments per review.
 Set it to zero to list every finding in the review body.
 
 The limit applies after filtering and duplicate removal. The reviewer ranks
@@ -366,7 +393,7 @@ review:
   allow_categories: [tests]
 ```
 
-`suppress_categories` adds to the defaults. You can also suppress
+`suppress_categories` adds to the profile’s exclusions. You can also suppress
 `reliability`, `compatibility` and `ci_coverage`. `allow_categories` wins
 if a category appears in both lists. Allowed findings still have to pass
 verification and the severity threshold. Strict validation rejects unknown

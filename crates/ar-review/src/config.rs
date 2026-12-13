@@ -8,7 +8,7 @@
 
 use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
-use ar_prompts::FindingCategory;
+use ar_prompts::{FindingCategory, ReviewSeverity};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
@@ -48,40 +48,59 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
 const KNOWN_REVIEW_KEYS: &[&str] = &[
     "allow_categories",
     "max_inline_comments",
+    "profile",
+    "severity_floor",
     "suppress_categories",
 ];
 
+/// Named baseline for repository review settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) enum Profile {
+    /// Focus on correctness, security, reliability and compatibility.
+    Quiet,
+    /// Inherit the operator floor.
+    #[default]
+    Standard,
+    /// Include every category by default.
+    Thorough,
+}
+
 /// Review policy selected by the repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ReviewSettings {
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
     /// Maximum number of new inline conversations per review.
-    max_inline_comments: usize,
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    max_inline_comments: Option<usize>,
+    /// Defaults for all omitted keys.
+    profile: Profile,
+    /// Explicit repository floor.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    severity_floor: Option<ReviewSeverity>,
     /// Additional exclusions.
     suppress_categories: Vec<FindingCategory>,
-}
-
-impl Default for ReviewSettings {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            allow_categories: Vec::new(),
-            max_inline_comments: Self::DEFAULT_MAX_INLINE_COMMENTS,
-            suppress_categories: Vec::new(),
-        }
-    }
 }
 
 impl ReviewSettings {
     /// Shared with standalone review mapping.
     pub(crate) const DEFAULT_MAX_INLINE_COMMENTS: usize = 6;
 
-    /// Limit on new inline conversations per review.
-    pub(crate) const fn max_inline_comments(&self) -> usize {
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn max_inline_comments(&self) -> Option<usize> {
         self.max_inline_comments
+    }
+
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn profile(&self) -> Profile {
+        self.profile
     }
 
     /// Protected categories take precedence over all repository choices.
@@ -92,18 +111,31 @@ impl ReviewSettings {
         )
     }
 
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn severity_floor(&self) -> Option<ReviewSeverity> {
+        self.severity_floor
+    }
+
     /// Explicit allowances override both defaults and additional exclusions.
     pub(crate) fn suppresses(&self, category: FindingCategory) -> bool {
-        !Self::protected(category)
-            && !self.allow_categories.contains(&category)
-            && (matches!(
+        let excluded = match self.profile {
+            Profile::Quiet => !matches!(
+                category,
+                FindingCategory::Reliability | FindingCategory::Compatibility
+            ),
+            Profile::Standard => matches!(
                 category,
                 FindingCategory::Tests
                     | FindingCategory::Documentation
                     | FindingCategory::Refactor
                     | FindingCategory::Naming
                     | FindingCategory::Style
-            ) || self.suppress_categories.contains(&category))
+            ),
+            Profile::Thorough => false,
+        };
+        !Self::protected(category)
+            && !self.allow_categories.contains(&category)
+            && (excluded || self.suppress_categories.contains(&category))
     }
 }
 
@@ -252,10 +284,26 @@ impl RepoConfig {
     #[inline]
     #[must_use = "the caller applies the policy during review"]
     pub fn review(&self) -> ReviewSettings {
-        let mut settings = self.decode_review().unwrap_or_else(|_invalid| {
-            tracing::warn!("invalid review settings, using default review settings");
-            ReviewSettings::default()
-        });
+        let mut settings = self
+            .decode_review()
+            .or_else(|error| {
+                let mut value = self.review.clone();
+                if value
+                    .as_mapping_mut()
+                    .and_then(|mapping| mapping.remove("profile"))
+                    .is_none()
+                {
+                    return Err(error);
+                }
+                // Keep valid overrides even when a profile name is unknown.
+                let fallback = serde_yaml::from_value(value)?;
+                tracing::warn!("invalid review profile, using standard");
+                Ok(fallback)
+            })
+            .unwrap_or_else(|_invalid| {
+                tracing::warn!("invalid review settings, using default review settings");
+                ReviewSettings::default()
+            });
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
                 tracing::warn!(
@@ -435,6 +483,15 @@ where
 /// Serde default for switches that are on unless configured off.
 fn default_true() -> bool {
     true
+}
+
+/// Missing overrides inherit the profile. Explicit nulls are invalid.
+fn explicit<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(decoder).map(Some)
 }
 
 /// Parse a `.auto_review.yaml` body into a [`RepoConfig`], surfacing
@@ -800,7 +857,12 @@ ignored_paths:
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
     fn strict_metadata_allowlists_match_struct_fields() {
-        let review = serde_yaml::to_value(ReviewSettings::default()).unwrap();
+        let review = serde_yaml::to_value(ReviewSettings {
+            max_inline_comments: Some(6),
+            severity_floor: Some(ReviewSeverity::Warning),
+            ..ReviewSettings::default()
+        })
+        .unwrap();
         let fields: alloc::collections::BTreeSet<_> = review
             .as_mapping()
             .unwrap()
