@@ -1,14 +1,16 @@
 //! Host-free review core.
 //!
-//! Runs the generate -> severity floor -> verify -> severity floor ->
+//! Runs the generate -> category and severity filters -> verify -> filters ->
 //! changed-path guard sequence over an already-fetched diff without a
 //! repository host. [`crate::pipeline::review_pull_request`] delegates to
 //! it after fetching the diff and prior discussion; the bench and local
 //! review surfaces can call it directly.
 
 use crate::agentic_verify::verify_agentic_with_evidence;
+use crate::config::ReviewSettings;
 use crate::error::ReviewError;
-use crate::heal::{generate_with_self_heal, HealConfig};
+use crate::heal::{generate_counted, HealConfig};
+use crate::noise::{append_instructions, apply_category_filter, effective_policy, Suppressed};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
 use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
@@ -26,6 +28,17 @@ pub type ReviewUsageEntry = (ModelTier, String, String, u32, u32);
 
 /// Shared sink the usage collector closure appends to.
 type UsageLog = Arc<Mutex<Vec<ReviewUsageEntry>>>;
+
+/// How the benchmark obtains the verifier's input.
+#[non_exhaustive]
+pub enum FindingInput<'record> {
+    /// Run the normal review pipeline.
+    Generate,
+    /// Copy findings immediately before verification.
+    Record(&'record mut Vec<ReviewFinding>),
+    /// Supply previously captured findings without generating a review.
+    Replay(Vec<ReviewFinding>),
+}
 
 /// All inputs to [`run_review_core`]. The diff is already filtered for credential and
 /// ignored paths and capped and the prior discussion is already rendered; the core does
@@ -51,7 +64,7 @@ pub struct ReviewCoreArgs<'args> {
     pub fence_nonce: &'args str,
     pub guidelines: &'args str,
     pub llm: &'args LlmRouter,
-    /// Drop findings below this severity.
+    /// Operator floor inherited by the standard profile.
     pub min_severity: ReviewSeverity,
     pub pr_body: &'args str,
     pub pr_number: u64,
@@ -62,6 +75,8 @@ pub struct ReviewCoreArgs<'args> {
     pub repo_context: &'args str,
     /// Repository label rendered into the prompt (e.g. `owner/repo`).
     pub repo_full_name: &'args str,
+    /// Category policy for generation and both filter passes.
+    pub review: ReviewSettings,
     /// Verifier strategy. `Agentic` without `workspace_path` falls back
     /// to `Simple`.
     pub verify_mode: VerifyMode,
@@ -79,10 +94,16 @@ pub struct ReviewDraft {
     pub post_verify_count: usize,
     /// Findings after the first severity floor, before the verifier.
     pub pre_verify_count: usize,
+    /// Candidate counts for the posted review summary.
+    pub suppressed: Suppressed,
+    /// Generated findings shortened before filtering and verification.
+    pub truncated_count: usize,
     /// Kept blockers the verifier could not corroborate.
     pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
     pub usage: Vec<ReviewUsageEntry>,
+    /// Whether all candidates received a verdict, including non-blockers.
+    pub verification_complete: bool,
     /// `pre_verify_count - post_verify_count`, saturating.
     pub verifier_dropped: usize,
 }
@@ -113,6 +134,28 @@ pub async fn run_review_core_with_increment(
     args: ReviewCoreArgs<'_>,
     increment: Option<&str>,
 ) -> Result<ReviewDraft, ReviewError> {
+    run_stages(args, increment, FindingInput::Generate).await
+}
+
+/// Run a benchmark with optional capture or replay at the verifier boundary.
+///
+/// # Errors
+///
+/// Generation errors propagate as in [`run_review_core`].
+#[inline]
+pub async fn benchmark_review(
+    args: ReviewCoreArgs<'_>,
+    input: FindingInput<'_>,
+) -> Result<ReviewDraft, ReviewError> {
+    run_stages(args, None, input).await
+}
+
+/// Share usage accounting, verification and final filtering across review modes.
+async fn run_stages(
+    args: ReviewCoreArgs<'_>,
+    increment: Option<&str>,
+    input: FindingInput<'_>,
+) -> Result<ReviewDraft, ReviewError> {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let llm = {
         let usage_capture = Arc::clone(&usage);
@@ -132,28 +175,37 @@ pub async fn run_review_core_with_increment(
     };
     let diff = args.diff;
 
-    let prompt = render_review_prompt_with_increment(
-        &ReviewPromptInputs {
-            repo_full_name: args.repo_full_name,
-            pr_number: args.pr_number,
-            pr_title: args.pr_title,
-            pr_body: args.pr_body,
-            diff,
-            changed_files: args.changed_files,
-            guidelines: args.guidelines,
-            repo_context: args.repo_context,
-            previous_review_sha: args.previous_review_sha,
-            prior_discussion: args.prior_discussion,
-            fence_nonce: args.fence_nonce,
-        },
-        increment,
-    );
-
-    // Track the post-floor / pre-verifier count so we can report how many
-    // findings the verifier dropped.
-    let mut output =
-        generate_with_self_heal(&llm, system_prompt(), &prompt, HealConfig::default()).await?;
-    apply_severity_floor(&mut output, args.min_severity);
+    let floor = effective_policy(&args.review, args.min_severity).floor;
+    let mut suppressed = Suppressed::default();
+    // A recording fixes the verifier inputs, including older category choices.
+    let replay = matches!(input, FindingInput::Replay(_));
+    let (mut output, truncated_count) = if let FindingInput::Replay(findings) = input {
+        (
+            ReviewOutput {
+                summary: String::new(),
+                walkthrough: String::new(),
+                mermaid: String::new(),
+                findings,
+            },
+            0,
+        )
+    } else {
+        let (mut generated, count) = generate_review(&args, &llm, increment).await?;
+        apply_category_filter(&mut generated, &args.review, &mut suppressed);
+        apply_severity_floor(&mut generated, floor);
+        if let FindingInput::Record(recorded) = input {
+            recorded.clone_from(&generated.findings);
+        }
+        (generated, count)
+    };
+    // Without a checkout, only the host's changed-file inventory is authoritative.
+    if args.workspace_path.is_none() {
+        for finding in &mut output.findings {
+            finding
+                .evidence
+                .retain(|entry| args.changed_files.contains(&entry.path));
+        }
+    }
     let pre_verify_count = output.findings.len();
     let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {
@@ -169,7 +221,10 @@ pub async fn run_review_core_with_increment(
     let post_verify_count = output.findings.len();
     // Idempotent second pass after verification in case verifier rewrites
     // severity in future implementations.
-    apply_severity_floor(&mut output, args.min_severity);
+    if !replay {
+        apply_category_filter(&mut output, &args.review, &mut suppressed);
+    }
+    apply_severity_floor(&mut output, floor);
 
     // Last-mile path guard: the LLM may have emitted a finding
     // citing a path it inferred from RAG context rather than the
@@ -180,13 +235,43 @@ pub async fn run_review_core_with_increment(
 
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     Ok(ReviewDraft {
+        truncated_count,
+        suppressed,
         output,
         uncertain: verification.uncertain,
+        verification_complete: verification.complete,
         pre_verify_count,
         post_verify_count,
         verifier_dropped: pre_verify_count.saturating_sub(post_verify_count),
         usage: usage_entries,
     })
+}
+
+/// Render and heal a fresh review before verification.
+async fn generate_review(
+    args: &ReviewCoreArgs<'_>,
+    llm: &LlmRouter,
+    increment: Option<&str>,
+) -> Result<(ReviewOutput, usize), ReviewError> {
+    let mut prompt = render_review_prompt_with_increment(
+        &ReviewPromptInputs {
+            repo_full_name: args.repo_full_name,
+            pr_number: args.pr_number,
+            pr_title: args.pr_title,
+            pr_body: args.pr_body,
+            diff: args.diff,
+            changed_files: args.changed_files,
+            guidelines: args.guidelines,
+            repo_context: args.repo_context,
+            previous_review_sha: args.previous_review_sha,
+            prior_discussion: args.prior_discussion,
+            fence_nonce: args.fence_nonce,
+        },
+        increment,
+    );
+
+    append_instructions(&mut prompt, &args.review);
+    generate_counted(llm, system_prompt(), &prompt, HealConfig::default()).await
 }
 
 #[cfg(test)]
@@ -266,6 +351,7 @@ mod tests {
         let changed_files = vec!["src/a.rs".to_owned()];
 
         let draft = run_review_core(ReviewCoreArgs {
+            review: ReviewSettings::default(),
             llm: &router,
             repo_full_name: "owner/repo",
             pr_number: 1,

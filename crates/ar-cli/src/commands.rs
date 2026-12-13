@@ -1,9 +1,10 @@
 //! Implementations of the CLI subcommands.
 
 use crate::cli::{
-    AgentcoreServeArgs, DoctorArgs, ForgetLearningArgs, InitArgs, ListLearningsArgs,
-    ListWebhooksArgs, PurgeHistoryArgs, RegisterWebhookArgs, ResetPrArgs, ReviewOnceArgs,
-    StatusArgs, TestWebhookArgs, UnregisterWebhookArgs, ValidateConfigArgs,
+    AgentcoreServeArgs, AssignLearningsArgs, DoctorArgs, ForgetLearningArgs, InitArgs,
+    LearningStoreArgs, ListLearningsArgs, ListWebhooksArgs, OutcomeProvider, PurgeHistoryArgs,
+    RegisterWebhookArgs, ResetPrArgs, ReviewOnceArgs, StatusArgs, TestWebhookArgs,
+    UnregisterWebhookArgs, ValidateConfigArgs,
 };
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -18,6 +19,7 @@ use ar_forgejo::{
     Client, CreateAccessTokenRequest, CreateWebhookRequest, InitClient, WebhookConfig,
 };
 use ar_github::{AppReviewHost, GitHubAppJwt};
+use ar_index::learnings::ScopeAssignment;
 use ar_index::{LearningRecord, LearningsStore};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::{
@@ -35,6 +37,7 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{stdout, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
@@ -46,6 +49,8 @@ const WEBHOOK_PATH: &str = "/webhooks/forgejo";
 /// Optional durable stores the `AgentCore` runtime wires in when their
 /// `DynamoDB` tables are configured.
 struct AgentcoreStores {
+    /// Shared review and feedback store for cold invocations.
+    findings: Option<Arc<dyn ar_index::FindingStore>>,
     /// Review history shared across invocations.
     history: Option<Arc<dyn ReviewHistory>>,
     /// Invocation de-duplication store.
@@ -224,6 +229,10 @@ impl DoctorReport {
 struct ForgejoAgentcoreHandler {
     /// Dispatcher that runs semantic reviews inline.
     dispatcher: Arc<dyn JobDispatcher>,
+    /// Only a configured findings table retains postings across runtimes.
+    evaluate_outcomes: bool,
+    /// Posted findings shared across reviews and feedback.
+    findings: Arc<dyn ar_index::FindingStore>,
     /// Forgejo API used for PR lookups and replies.
     host: Arc<dyn ReviewHost>,
     /// Learnings store for chat commands.
@@ -246,6 +255,13 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
         }
 
         match payload.kind {
+            InvocationKind::OutcomeEvaluation if !self.evaluate_outcomes => {
+                Ok(outcomes_not_configured())
+            }
+            InvocationKind::OutcomeEvaluation => {
+                handle_outcome_evaluation(self.host.as_ref(), self.findings.as_ref(), &payload)
+                    .await
+            }
             InvocationKind::SemanticReview => {
                 handle_semantic_review(self.host.as_ref(), self.dispatcher.as_ref(), payload).await
             }
@@ -259,7 +275,9 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
                             message: "chat_command invocations require comment_body".to_owned(),
                         })?;
                 let command = parse_chat_command(comment_body, "auto-review");
+                let actor = agentcore_chat_actor(self.host.as_ref(), &payload, &command).await?;
                 let handler = ChatHandler {
+                    findings: Some(self.findings.as_ref()),
                     host: self.host.as_ref(),
                     llm: self.llm.as_ref(),
                     learnings: self.learnings.as_ref(),
@@ -268,10 +286,12 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
                 handler
                     .handle(
                         ChatContext {
+                            source_comment_id: payload.comment_id,
+                            pr_author_login: None,
                             owner: &payload.owner,
                             repo: &payload.repo,
                             issue_number: payload.pr_number,
-                            commenter_login: "agentcore",
+                            commenter_login: &actor,
                             bot_login: "auto-review",
                             reply_to_comment_id: None,
                         },
@@ -296,6 +316,10 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
 struct GitHubAgentcoreSemanticReviewHandler {
     /// GitHub REST API base URL.
     api_url: String,
+    /// Only a configured findings table retains postings across runtimes.
+    evaluate_outcomes: bool,
+    /// Posted findings shared across reviews and feedback.
+    findings: Arc<dyn ar_index::FindingStore>,
     /// Review history shared across invocations.
     history: Arc<dyn ReviewHistory>,
     /// Optional learnings store; chat falls back to an in-memory one.
@@ -319,6 +343,17 @@ impl InvocationHandler for GitHubAgentcoreSemanticReviewHandler {
             });
         }
         match payload.kind {
+            InvocationKind::OutcomeEvaluation if !self.evaluate_outcomes => {
+                Ok(outcomes_not_configured())
+            }
+            InvocationKind::OutcomeEvaluation => {
+                handle_outcome_evaluation(
+                    self.host_for_payload(&payload).await?.as_ref(),
+                    self.findings.as_ref(),
+                    &payload,
+                )
+                .await
+            }
             InvocationKind::SemanticReview => self.handle_semantic_review(payload).await,
             InvocationKind::ChatCommand => self.handle_chat_command(payload).await,
         }
@@ -342,7 +377,8 @@ impl GitHubAgentcoreSemanticReviewHandler {
         let command = parse_chat_command(comment_body, "auto-review");
         let mut dispatcher =
             InlineDispatcher::new_with_host(Arc::clone(&host), Arc::clone(&self.llm))
-                .with_history(Arc::clone(&self.history));
+                .with_history(Arc::clone(&self.history))
+                .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
             dispatcher = dispatcher.with_learnings(Arc::clone(learnings));
         }
@@ -353,7 +389,9 @@ impl GitHubAgentcoreSemanticReviewHandler {
             fallback_learnings = ar_index::InMemoryLearningsStore::new();
             &fallback_learnings
         };
+        let actor = agentcore_chat_actor(host.as_ref(), &payload, &command).await?;
         let handler = ChatHandler {
+            findings: Some(self.findings.as_ref()),
             host: host.as_ref(),
             llm: self.llm.as_ref(),
             learnings,
@@ -362,10 +400,12 @@ impl GitHubAgentcoreSemanticReviewHandler {
         handler
             .handle(
                 ChatContext {
+                    source_comment_id: payload.comment_id,
+                    pr_author_login: None,
                     owner: &payload.owner,
                     repo: &payload.repo,
                     issue_number: payload.pr_number,
-                    commenter_login: "agentcore",
+                    commenter_login: &actor,
                     bot_login: "auto-review",
                     reply_to_comment_id: None,
                 },
@@ -407,7 +447,8 @@ impl GitHubAgentcoreSemanticReviewHandler {
         }
 
         let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&self.llm))
-            .with_history(Arc::clone(&self.history));
+            .with_history(Arc::clone(&self.history))
+            .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
             dispatcher = dispatcher.with_learnings(Arc::clone(learnings));
         }
@@ -672,10 +713,72 @@ impl StatusSummary {
     }
 }
 
+/// `AgentCore` has no actor field. Match both the id and unchanged body on
+/// this PR before attributing a durable write to a host account.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only the feedback variant or selected field matters here"
+)]
+async fn agentcore_chat_actor(
+    host: &dyn ReviewHost,
+    payload: &InvocationPayload,
+    command: &ar_chat::ChatCommand,
+) -> Result<String, InvocationError> {
+    if !matches!(command, ar_chat::ChatCommand::Feedback { .. }) {
+        return Ok("agentcore".to_owned());
+    }
+    let invalid = || InvocationError {
+        kind: InvocationErrorKind::InvalidPayload,
+        message: "feedback requires a matching PR comment and author".to_owned(),
+    };
+    let id = payload.comment_id.ok_or_else(invalid)?;
+    let body = payload.comment_body.as_deref().ok_or_else(invalid)?;
+    let failed = |error| InvocationError {
+        kind: InvocationErrorKind::ExecutionFailed,
+        message: format!("read feedback comment: {error}"),
+    };
+    let actor = host
+        .list_pr_review_comments(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|comment| comment.id == id && comment.body == body)
+        .map(|comment| comment.user.login);
+    if let Some(login) = actor {
+        return (!login.is_empty()).then_some(login).ok_or_else(invalid);
+    }
+    host.list_inline_review_comments(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|comment| comment.id == id && comment.body == body && !comment.author.is_empty())
+        .map(|comment| comment.author)
+        .ok_or_else(invalid)
+}
+
 /// `agentcore serve`: run the `AgentCore`-compatible HTTP runtime.
 pub async fn agentcore_serve(args: AgentcoreServeArgs) -> Result<()> {
     let stores = build_agentcore_stores(&args).await?;
+    let findings = if let Some(store) = stores.findings {
+        store
+    } else {
+        let configured = env::var_os("AR_FINDINGS_DB");
+        let value = configured
+            .as_ref()
+            .map(|path| {
+                path.to_str()
+                    .context("AR_FINDINGS_DB must contain valid Unicode")
+            })
+            .transpose()?;
+        let findings: Arc<dyn ar_index::FindingStore> =
+            match ar_index::resolve_findings_path(Path::new(":memory:"), value) {
+                Some(path) => Arc::new(ar_index::SqliteFindingStore::open(&path).await?),
+                None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
+            };
+        findings
+    };
     ar_agentcore::serve(build_agentcore_serve_config(
+        findings,
         args,
         stores.idempotency,
         stores.history,
@@ -687,11 +790,13 @@ pub async fn agentcore_serve(args: AgentcoreServeArgs) -> Result<()> {
 /// Build the `DynamoDB`-backed stores whose tables are configured; skip
 /// loading AWS config entirely when none are.
 async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreStores> {
-    if args.idempotency_dynamodb_table.is_none()
+    if args.findings_dynamodb_table.is_none()
+        && args.idempotency_dynamodb_table.is_none()
         && args.history_dynamodb_table.is_none()
         && args.learnings_dynamodb_table.is_none()
     {
         return Ok(AgentcoreStores {
+            findings: None,
             idempotency: None,
             history: None,
             learnings: None,
@@ -729,6 +834,11 @@ async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreSt
             });
 
     Ok(AgentcoreStores {
+        findings: args.findings_dynamodb_table.as_ref().map(
+            |table| -> Arc<dyn ar_index::FindingStore> {
+                Arc::new(ar_index::DynamoDbFindingStore::new(dynamodb.clone(), table))
+            },
+        ),
         history,
         idempotency,
         learnings,
@@ -738,6 +848,7 @@ async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreSt
 /// Choose the Forgejo or GitHub App invocation handler from the
 /// supplied flags, or none for a health-only runtime.
 fn build_agentcore_serve_config(
+    findings: Arc<dyn ar_index::FindingStore>,
     args: AgentcoreServeArgs,
     idempotency: Option<Arc<dyn InvocationIdempotency>>,
     history: Option<Arc<dyn ReviewHistory>>,
@@ -769,7 +880,8 @@ fn build_agentcore_serve_config(
                 args.llm_omit_temperature,
             )?;
             let host: Arc<dyn ReviewHost> = Arc::<Client>::clone(&forgejo);
-            let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm));
+            let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm))
+                .with_findings(Arc::clone(&findings));
             let chat_learnings = learnings
                 .clone()
                 .unwrap_or_else(|| Arc::new(ar_index::InMemoryLearningsStore::new()));
@@ -780,6 +892,8 @@ fn build_agentcore_serve_config(
                 dispatcher = dispatcher.with_learnings(learnings_store);
             }
             let forgejo_handler: Arc<dyn InvocationHandler> = Arc::new(ForgejoAgentcoreHandler {
+                evaluate_outcomes: args.findings_dynamodb_table.is_some(),
+                findings,
                 host: forgejo,
                 dispatcher: Arc::new(dispatcher),
                 llm,
@@ -806,6 +920,8 @@ fn build_agentcore_serve_config(
             )?;
             let github_handler: Arc<dyn InvocationHandler> =
                 Arc::new(GitHubAgentcoreSemanticReviewHandler {
+                    evaluate_outcomes: args.findings_dynamodb_table.is_some(),
+                    findings,
                     api_url: args.github_api_url,
                     signer,
                     llm,
@@ -825,6 +941,121 @@ fn build_agentcore_serve_config(
         handler,
         idempotency,
     })
+}
+
+/// Local fallback stores cannot reliably recover a previous CI invocation.
+fn outcomes_not_configured() -> InvocationOutcome {
+    InvocationOutcome {
+        status: "not_configured".to_owned(),
+        message: "set AGENTCORE_FINDINGS_DYNAMODB_TABLE to evaluate outcomes".to_owned(),
+    }
+}
+
+/// Read closure and final head from the host even when the caller supplies a SHA.
+async fn handle_outcome_evaluation(
+    host: &dyn ReviewHost,
+    store: &dyn ar_index::FindingStore,
+    payload: &InvocationPayload,
+) -> Result<InvocationOutcome, InvocationError> {
+    use ar_index::findings::FindingPr;
+    use ar_orchestrator::outcomes::evaluate_pr_outcomes;
+
+    let pr = host
+        .get_pull_request(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(|error| InvocationError {
+            kind: InvocationErrorKind::ExecutionFailed,
+            message: format!("fetch pull request: {error}"),
+        })?;
+    if pr.state != "closed" && !pr.merged {
+        return Err(InvocationError {
+            kind: InvocationErrorKind::PullRequestOpen,
+            message: "pull request is still open".to_owned(),
+        });
+    }
+    let status = if pr.merged { "merged" } else { "closed" };
+    let key = FindingPr {
+        owner: payload.owner.clone(),
+        repo: payload.repo.clone(),
+        pr_number: payload.pr_number,
+        provider: host.provider().to_owned(),
+    };
+    evaluate_pr_outcomes(host, store, &key, &pr.head.sha, status)
+        .await
+        .map_err(|error| InvocationError {
+            kind: InvocationErrorKind::ExecutionFailed,
+            message: format!("evaluate outcomes: {error}"),
+        })?;
+    Ok(InvocationOutcome {
+        status: "completed".to_owned(),
+        message: format!("evaluated {status} pull request"),
+    })
+}
+
+/// Backfill the gateway's retained findings without dispatching a review.
+pub async fn evaluate_outcomes(
+    provider: OutcomeProvider,
+    repository: &str,
+    pr_number: u64,
+) -> Result<()> {
+    use ar_gateway::webhook::is_safe_repo_path_segment;
+    use ar_index::findings::FindingPr;
+    use ar_index::FindingStore as _;
+    let (owner, repo) = repository
+        .split_once('/')
+        .filter(|&(owner, repo)| {
+            is_safe_repo_path_segment(owner) && is_safe_repo_path_segment(repo)
+        })
+        .context("expected --repo owner/name")?;
+    let (store, llm) = ar_gateway::outcome_backfill().await?;
+    let required = |name: &str| env::var(name).with_context(|| format!("set {name}"));
+    let host: Box<dyn ReviewHost> = match provider {
+        OutcomeProvider::Forgejo => Box::new(Client::new(
+            &required("FORGEJO_BASE_URL")?,
+            &required("AR_FORGEJO_TOKEN")?,
+        )?),
+        OutcomeProvider::Github => {
+            let signer = GitHubAppJwt::from_rsa_pem(
+                required("GITHUB_APP_ID")?.trim().parse()?,
+                normalize_pem_from_env(&required("GITHUB_APP_PRIVATE_KEY")?).as_bytes(),
+            )?;
+            let api = env::var("GITHUB_API_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| "https://api.github.com".to_owned());
+            Box::new(AppReviewHost::new(ar_github::Client::with_app_signer(
+                &api, signer,
+            )?))
+        }
+    };
+    let pr = host.get_pull_request(owner, repo, pr_number).await?;
+    anyhow::ensure!(
+        pr.state == "closed" || pr.merged,
+        "pull request is still open"
+    );
+    let status = if pr.merged { "merged" } else { "closed" };
+    let key = FindingPr {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        pr_number,
+        provider: host.provider().to_owned(),
+    };
+    ar_gateway::outcome_judge(&llm)
+        .evaluate_pr_outcomes(host.as_ref(), &store, &key, &pr.head.sha, status)
+        .await?;
+    let rows = store.findings_for_pr(&key).await?;
+    for outcome in [
+        "addressed",
+        "not_addressed",
+        "pending",
+        "unknown",
+        "dismissed_incorrect",
+        "dismissed_wont_fix",
+    ] {
+        let count = rows.iter().filter(|row| row.outcome == outcome).count();
+        writeln!(stdout(), "{outcome}={count}")?;
+    }
+    Ok(())
 }
 
 /// Build a router with only the reasoning tier. `omit_temperature`
@@ -998,6 +1229,7 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
         &args.forgejo_url,
         &args.token,
         &history,
+        None,
         // review-once is a one-shot debug command — no learnings
         // store wired in. Future: take a path to a SQLite file.
         None,
@@ -1212,7 +1444,49 @@ pub fn build_webhook_url(gateway_url: &str) -> String {
     format!("{trimmed}{WEBHOOK_PATH}")
 }
 
-/// Print the learnings in the SQLite store. Operators use this to
+/// Open only the selected backend, with a label for the human table.
+async fn operator_store(args: LearningStoreArgs) -> Result<(Box<dyn ScopeAssignment>, PathBuf)> {
+    if let Some(path) = args.learnings_db {
+        let store = ar_index::SqliteLearningsStore::open(&path)
+            .await
+            .with_context(|| format!("open learnings db at {}", path.display()))?;
+        return Ok((Box::new(store), path));
+    }
+    let table = args
+        .learnings_dynamodb_table
+        .context("missing learnings table")?;
+    let config = aws_config::load_from_env().await;
+    let store =
+        ar_index::DynamoDbLearningsStore::new(aws_sdk_dynamodb::Client::new(&config), &table);
+    Ok((Box::new(store), table.into()))
+}
+
+/// Assign one learning or migrate the unscoped rows. Each write checks
+/// ownership again because another operator may be migrating concurrently.
+#[expect(
+    clippy::print_stdout,
+    reason = "confirm the operator's assignment on stdout"
+)]
+pub async fn assign_learnings(args: AssignLearningsArgs) -> Result<()> {
+    let (store, _) = operator_store(args.store).await?;
+    if args.all_unscoped {
+        let rows = store.list(ar_index::LearningsFilter::Unscoped).await?;
+        for row in &rows {
+            store
+                .assign(row.id, &args.repo, false)
+                .await
+                .with_context(|| format!("assign learning {}", row.id))?;
+        }
+        println!("Assigned {} learnings to {}.", rows.len(), args.repo);
+    } else {
+        let id = args.id.context("missing learning id")?;
+        store.assign(id, &args.repo, args.force).await?;
+        println!("Assigned learning {id} to {}.", args.repo);
+    }
+    Ok(())
+}
+
+/// Print the learnings in the selected store. Operators use this to
 /// audit what `@<bot> remember` and review corrections have been
 /// writing, to see which repository each learning belongs to, and to
 /// find the `id` `learnings forget` needs. `--repo` and `--unscoped`
@@ -1222,19 +1496,18 @@ pub fn build_webhook_url(gateway_url: &str) -> String {
     reason = "`learnings list` exists to print the stored learnings to stdout"
 )]
 pub async fn list_learnings(args: ListLearningsArgs) -> Result<()> {
-    let store = ar_index::SqliteLearningsStore::open(&args.learnings_db)
-        .await
-        .with_context(|| format!("open learnings db at {}", args.learnings_db.display()))?;
-    let learnings = store.list(args.filter()).await.context("list learnings")?;
-    for line in render_learnings(&learnings, args.json, &args.learnings_db)? {
+    let filter = args.filter();
+    let (store, label) = operator_store(args.store).await?;
+    let learnings = store.list(filter).await.context("list learnings")?;
+    for line in render_learnings(&learnings, args.json, &label)? {
         println!("{line}");
     }
     Ok(())
 }
 
 /// Render `learnings` as NDJSON rows (`json`) or as a human-readable
-/// table. Unscoped learnings show `-` for their repository in the table
-/// and `null` in JSON; the same goes for an unknown origin PR.
+/// table. Unscoped learnings show `unscoped` for their repository in the table
+/// and `null` in JSON. An unknown origin PR appears as `-` or `null`.
 fn render_learnings(
     learnings: &[LearningRecord],
     json: bool,
@@ -1282,7 +1555,7 @@ fn render_learnings(
         let repo = learning
             .repo
             .as_ref()
-            .map_or_else(|| "-".to_owned(), ToString::to_string);
+            .map_or_else(|| "unscoped".to_owned(), ToString::to_string);
         let pr = learning
             .origin_pr
             .map_or_else(|| "-".to_owned(), |pr| pr.to_string());
@@ -1325,11 +1598,40 @@ pub async fn forget_learning(args: ForgetLearningArgs) -> Result<()> {
     reason = "`history purge` reports what it dropped (or would drop) on stdout"
 )]
 pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
+    use ar_index::FindingStore as _;
     /// Seconds in a day.
     const SECS_PER_DAY: i64 = 86_400;
-    let store = ar_orchestrator::SqliteReviewHistory::open(&args.history_db)
+    // Only environment settings have the gateway's whitespace normalization.
+    // Explicit flags are literal file names, even when they start with a space.
+    let history_path = match args.history_db {
+        Some(path) => path,
+        None => PathBuf::from(
+            env::var("AR_HISTORY_DB")
+                .context("set --history-db or AR_HISTORY_DB")?
+                .trim(),
+        ),
+    };
+    let history_db = history_path.as_path();
+    anyhow::ensure!(
+        !history_db.as_os_str().is_empty(),
+        "history database path cannot be blank"
+    );
+    let findings_path = if let Some(path) = args.findings_db {
+        (path != Path::new(":memory:")).then_some(path)
+    } else {
+        let configured = env::var_os("AR_FINDINGS_DB");
+        let value = configured
+            .as_ref()
+            .map(|path| {
+                path.to_str()
+                    .context("AR_FINDINGS_DB must contain valid Unicode")
+            })
+            .transpose()?;
+        ar_index::resolve_findings_path(history_db, value)
+    };
+    let store = ar_orchestrator::SqliteReviewHistory::open(history_db)
         .await
-        .with_context(|| format!("open history db at {}", args.history_db.display()))?;
+        .with_context(|| format!("open history db at {}", history_db.display()))?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since_epoch| since_epoch.as_secs())
@@ -1338,28 +1640,36 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     let older_than_days = i64::try_from(args.older_than_days).unwrap_or(i64::MAX);
     let cutoff = now.saturating_sub(older_than_days.saturating_mul(SECS_PER_DAY));
 
+    let findings = match findings_path {
+        Some(path) if path.try_exists()? => Some(path),
+        Some(_) | None => None,
+    };
     if args.dry_run {
-        // Count rows that *would* be dropped. We don't have a
-        // count helper; list_known + a fresh in-memory shaped
-        // query would be ugly. Use a direct sqlx query via a
-        // reopened pool — but we'd be duplicating the schema. The
-        // pragmatic fix: list everything, then re-look up each
-        // updated_at by adding a method. For v1 we report the
-        // total row count and the cutoff, so operators see the
-        // upper bound.
         let total = store.list_known().await?.len();
         println!(
-            "Dry run: would drop rows with updated_at < {} ({} day(s) ago).",
+            "Dry run: would drop history rows with updated_at < {} ({} day(s) ago).",
             cutoff, args.older_than_days
         );
-        println!("  Current total rows: {total}");
-        println!(
-            "  (Re-run without --dry-run to perform the deletion; \
-             actual count printed then.)"
-        );
+        println!("  Current total history rows: {total}");
+        if let Some(path) = findings {
+            let runs = ar_index::SqliteFindingStore::count_older_than(&path, cutoff)
+                .await
+                .context("count expired review runs")?;
+            println!("  Would purge {runs} review run(s) with posted_at < {cutoff} and their findings and feedback.");
+        }
         return Ok(());
     }
 
+    if let Some(path) = findings {
+        let db = ar_index::SqliteFindingStore::open(&path)
+            .await
+            .with_context(|| format!("open findings db at {}", path.display()))?;
+        let runs = db
+            .purge_older_than(cutoff)
+            .await
+            .context("purge review runs and findings")?;
+        println!("Purged {runs} review run(s) and their findings and feedback.");
+    }
     let dropped = store
         .purge_older_than(cutoff)
         .await
@@ -2051,9 +2361,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_uses_forgejo_runtime_inputs_for_handler() {
+    #[tokio::test]
+    async fn agentcore_serve_config_uses_forgejo_runtime_inputs_for_handler() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2067,6 +2382,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2087,9 +2403,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_uses_github_app_runtime_inputs_for_handler() {
+    #[tokio::test]
+    async fn agentcore_serve_config_uses_github_app_runtime_inputs_for_handler() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: None,
@@ -2103,6 +2424,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2138,6 +2460,11 @@ mod tests {
             .await;
 
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some(server.uri()),
@@ -2151,6 +2478,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2173,6 +2501,79 @@ mod tests {
                 force: None,
                 comment_id: Some(99),
                 comment_body: Some("@auto-review help".to_owned()),
+            })
+            .await
+            .expect("chat command handled");
+
+        assert_eq!(outcome.status, "handled");
+        assert_eq!(outcome.message, "chat command handled");
+    }
+
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "test code: untyped literals in assertions and JSON fixtures; a suffix would trip separated_literal_suffix or unseparated_literal_suffix instead"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[tokio::test]
+    async fn agentcore_feedback_requires_verified_source() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{"id":99,"user":{"login":"alice"},"body":"@auto-review incorrect"}])))
+            .expect(1)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+            .and(body_string_contains("Open findings: none"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .mount(&server)
+            .await;
+
+        let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
+            AgentcoreServeArgs {
+                bind: "127.0.0.1:0".to_owned(),
+                forgejo_url: Some(server.uri()),
+                token: Some("forgejo-token".to_owned()),
+                github_api_url: "https://api.github.com".to_owned(),
+                github_app_id: None,
+                github_app_private_key: None,
+                llm_base_url: Some("https://llm.example/v1".to_owned()),
+                llm_api_key: None,
+                llm_model: "review-model".to_owned(),
+                llm_omit_temperature: false,
+                idempotency_dynamodb_table: None,
+                idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
+                history_dynamodb_table: None,
+                learnings_dynamodb_table: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("serve config");
+        let handler = config.handler.expect("handler");
+
+        let outcome = handler
+            .handle(InvocationPayload {
+                provider: Provider::Forgejo,
+                kind: InvocationKind::ChatCommand,
+                owner: "alice".to_owned(),
+                repo: "widgets".to_owned(),
+                pr_number: 42,
+                head_sha: "head-sha".to_owned(),
+                installation_id: None,
+                force: None,
+                comment_id: Some(99),
+                comment_body: Some("@auto-review incorrect".to_owned()),
             })
             .await
             .expect("chat command handled");
@@ -2215,6 +2616,11 @@ mod tests {
             .await;
 
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: None,
@@ -2228,6 +2634,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2276,11 +2683,73 @@ mod tests {
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
     #[tokio::test]
+    async fn github_agentcore_uses_merge_state_from_installation() {
+        const NUMBER: u64 = 42;
+        let server = MockServer::start().await;
+        Mock::given(path("/app/installations/42/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "token":"installation-token","expires_at":"2099-01-01T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/alice/widgets/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number":NUMBER,"title":"review","state":"closed","merged":true,
+                "head":{"ref":"topic","sha":"final"},"base":{"ref":"main","sha":"base"}
+            })))
+            .mount(&server)
+            .await;
+        let signer =
+            ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
+                .expect("signer");
+        let handler = GitHubAgentcoreSemanticReviewHandler {
+            evaluate_outcomes: true,
+            findings: Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
+            api_url: server.uri(),
+            signer,
+            llm: Arc::new(LlmRouter::new()),
+            history: Arc::new(InMemoryReviewHistory::new()),
+            learnings: None,
+        };
+
+        let outcome = handler
+            .handle(InvocationPayload {
+                provider: Provider::Github,
+                kind: InvocationKind::OutcomeEvaluation,
+                owner: "alice".to_owned(),
+                repo: "widgets".to_owned(),
+                pr_number: 42,
+                head_sha: "head-sha".to_owned(),
+                installation_id: Some(42),
+                force: None,
+                comment_id: None,
+                comment_body: None,
+            })
+            .await
+            .expect("evaluate merged PR");
+        assert_eq!(outcome.message, "evaluated merged pull request");
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[tokio::test]
     async fn github_agentcore_handler_requires_installation_id_before_network() {
         let signer =
             ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
                 .expect("signer");
         let handler = GitHubAgentcoreSemanticReviewHandler {
+            evaluate_outcomes: false,
+            findings: Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             api_url: "https://api.github.invalid".to_owned(),
             signer,
             llm: Arc::new(LlmRouter::new()),
@@ -2316,9 +2785,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_carries_selected_idempotency_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_carries_selected_idempotency_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2332,6 +2806,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: Some("agentcore-idempotency".to_owned()),
                 idempotency_ttl_secs: 900,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: None,
             },
@@ -2351,9 +2826,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_accepts_selected_history_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_accepts_selected_history_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2367,6 +2847,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: Some("agentcore-history".to_owned()),
                 learnings_dynamodb_table: None,
             },
@@ -2386,9 +2867,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_accepts_selected_learnings_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_accepts_selected_learnings_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2402,6 +2888,7 @@ mod tests {
                 llm_omit_temperature: false,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
+                findings_dynamodb_table: None,
                 history_dynamodb_table: None,
                 learnings_dynamodb_table: Some("agentcore-learnings".to_owned()),
             },
@@ -3013,7 +3500,10 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: false,
             repo: None,
             unscoped: false,
@@ -3048,7 +3538,10 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: true,
             repo: None,
             unscoped: false,
@@ -3110,7 +3603,7 @@ mod tests {
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
     #[test]
-    fn learnings_text_rows_show_repo_or_dash_and_origin_pr() {
+    fn learnings_text_rows_show_repo_or_unscoped_and_origin_pr() {
         let rows = render_learnings(
             &[
                 learning_record(1, Some(ar_index::RepoScope::new("acme", "widget")), Some(7)),
@@ -3130,7 +3623,7 @@ mod tests {
             .iter()
             .find(|row| row.contains("id=2 "))
             .expect("row for id 2");
-        assert!(second.contains("repo=-"), "row: {second}");
+        assert!(second.contains("repo=unscoped"), "row: {second}");
         assert!(second.contains("pr=-"), "row: {second}");
     }
 
@@ -3149,7 +3642,10 @@ mod tests {
         // Touch the db so list_learnings can open it.
         ar_index::SqliteLearningsStore::open(&path).await.unwrap();
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: false,
             repo: None,
             unscoped: false,
@@ -3257,7 +3753,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3295,7 +3792,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3332,7 +3830,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: true,
         };
@@ -3790,6 +4289,34 @@ auto_review_reviews_completed_count 10
         };
         let err = validate_config(&args).expect_err("malformed should fail");
         assert!(err.to_string().contains("failed validation"));
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture errors must fail the test")]
+    fn validate_config_strict_checks_approval_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(".auto_review.yaml");
+        let args = ValidateConfigArgs {
+            paths: vec![dir.path().to_path_buf()],
+            strict: true,
+        };
+        fs::write(
+            &file,
+            "approval:
+  max_finding_severity: warning
+  max_changed_files: 1
+  max_changed_lines: 20
+  critical_paths: ['db/**']
+  allowed_authors: [alice]
+  exclude_authors: [bob]
+",
+        )
+        .expect("write policy");
+        validate_config(&args).expect("strict should accept approval settings");
+        fs::write(&file, "approval: {max_changed_file: 1}").expect("write typo");
+        assert!(validate_config(&args).is_err());
+        fs::write(file, "approval: []").expect("write sequence");
+        assert!(validate_config(&args).is_err());
     }
 
     #[expect(

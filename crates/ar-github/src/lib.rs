@@ -23,7 +23,9 @@ use async_trait::async_trait;
 use core::time::Duration;
 use jsonwebtoken::errors::Error as JwtError;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -46,9 +48,9 @@ use url::Url;
               webhook items from the crate root; dropping the re-exports breaks them"
 )]
 pub use webhook::{
-    verify_webhook_signature, InstallationRef, IssueCommentEvent, PullRequestReviewCommentEvent,
-    WebhookComment, WebhookIssue, WebhookPullRequestRef, WebhookRepository, WebhookSignatureError,
-    WebhookUser,
+    verify_webhook_signature, InstallationRef, IssueCommentEvent, PullRequestEvent,
+    PullRequestReviewCommentEvent, WebhookComment, WebhookIssue, WebhookPullRequestRef,
+    WebhookRepository, WebhookSignatureError, WebhookUser,
 };
 
 /// Value of the `X-GitHub-Api-Version` header sent on every request.
@@ -75,6 +77,9 @@ const READINESS_PAGE_SIZE: usize = 100;
 /// Cached installation tokens are refreshed this long before they expire.
 const TOKEN_REFRESH_MARGIN: TimeDuration = TimeDuration::minutes(5);
 
+/// Largest response prefix retained in an API error, in bytes.
+const ERROR_BODY_LIMIT: usize = 1024;
+
 #[expect(
     clippy::error_impl_error,
     reason = "ar-cli (commands), ar-gateway and this crate's integration tests name this type \
@@ -90,6 +95,8 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("incomplete GitHub check or status listing")]
     IncompleteChecks,
+    #[error("API error {status}: {body} [incomplete response]")]
+    IncompleteResponse { status: u16, body: String },
     #[error("repository does not match the invocation's GitHub App installation scope")]
     InstallationRepositoryMismatch,
     #[error("invalid base URL: {0}")]
@@ -102,6 +109,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("JWT error: {0}")]
     Jwt(#[from] JwtError),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -259,6 +268,28 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.client
+            .dismiss_review(
+                owner,
+                repo,
+                pr_number,
+                review_id,
+                message,
+                &self.installation_token,
+            )
+            .await
+            .map_err(dismissal_error)
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -284,6 +315,11 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .edit_review_comment(owner, repo, comment_id, body, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }
 
     #[inline]
@@ -328,6 +364,20 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        self.client
+            .get_outcome_diff(owner, repo, base, head, &self.installation_token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -364,6 +414,30 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .list_changed_files(owner, repo, pr_number, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        self.client
+            .list_comment_reactions(owner, repo, comment_id, &self.installation_token)
+            .await
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        self.client
+            .list_inline_review_comments(owner, repo, pr_number, &self.installation_token)
+            .await
     }
 
     #[inline]
@@ -407,6 +481,16 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        complete_review_inventory(self.list_pull_reviews(owner, repo, pr_number).await?)
+    }
+
+    #[inline]
     async fn post_commit_status(
         &self,
         owner: &str,
@@ -432,6 +516,12 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .post_issue_comment(owner, repo, issue_number, body, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "github"
     }
 
     #[inline]
@@ -861,6 +951,48 @@ impl Client {
         }
     }
 
+    /// Decode an installation GET with the usual bounded API errors.
+    async fn decode_installation_get<T>(response: reqwest::Response) -> Result<T, Error>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: cap_for_error(&body),
+            });
+        }
+
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Dismiss one review using the installation's permission.
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+        installation_token: &str,
+    ) -> Result<(), Error> {
+        #[derive(serde::Serialize)]
+        struct Dismiss<'text> {
+            message: &'text str,
+        }
+        let url = self.url(&format!(
+            "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
+        ))?;
+        self.write_with_installation_token(
+            self.http.put(url),
+            &Dismiss { message },
+            installation_token,
+        )
+        .await
+    }
+
     /// Replace the body of a top-level issue/PR comment. Callers must
     /// pass only ids of comments the bot authored (THREAT-MODEL.md T9).
     ///
@@ -880,8 +1012,12 @@ impl Client {
         let url = self.url(&format!(
             "repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))?;
-        self.patch_with_installation_token(url, &CreateIssueComment { body }, installation_token)
-            .await
+        self.write_with_installation_token(
+            self.http.patch(url),
+            &CreateIssueComment { body },
+            installation_token,
+        )
+        .await
     }
 
     /// Replace the body of an inline pull request review comment.
@@ -902,8 +1038,12 @@ impl Client {
         installation_token: &str,
     ) -> Result<(), Error> {
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/comments/{comment_id}"))?;
-        self.patch_with_installation_token(url, &CreateIssueComment { body }, installation_token)
-            .await
+        self.write_with_installation_token(
+            self.http.patch(url),
+            &CreateIssueComment { body },
+            installation_token,
+        )
+        .await
     }
 
     /// The cached token for `key`, when it is not within
@@ -1090,6 +1230,65 @@ impl Client {
         }
 
         Ok(Some(body))
+    }
+
+    /// GitHub's three-dot diff only describes the posted coordinates if
+    /// that immutable SHA is the actual merge base.
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+        token: &str,
+    ) -> Result<ar_forge::OutcomeDiff, Error> {
+        #[derive(serde::Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            files: Vec<ar_forge::ChangedFile>,
+            merge_base_commit: Commit,
+        }
+        let url = self.url(&format!(
+            "repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
+        ))?;
+        let metadata: Metadata = self.get_with_installation_token(url, token).await?;
+        if metadata.merge_base_commit.sha != base {
+            return Err(Error::Api {
+                status: 200,
+                body: "unverified comparison base".to_owned(),
+            });
+        }
+        let mut path_evidence = HashMap::new();
+        for entry in &metadata.files {
+            let evidence = match entry.status.as_str() {
+                "renamed" => {
+                    if let Some(source) = entry.previous_filename.as_ref() {
+                        path_evidence.insert(source.clone(), ar_forge::PathEvidence::WholeFile);
+                    }
+                    ar_forge::PathEvidence::WholeFile
+                }
+                "removed" | "added" | "copied" => ar_forge::PathEvidence::WholeFile,
+                "modified" | "changed" => ar_forge::PathEvidence::Changed,
+                _ => continue,
+            };
+            path_evidence
+                .entry(entry.filename.clone())
+                .or_insert(evidence);
+        }
+        // At GitHub's 300-file boundary, the inventory can prove changes
+        // but cannot establish the absence of other files.
+        // A failed rendering likewise provides no coverage. Retain the
+        // verified file operations even when no textual patch is available.
+        let patch = self.get_compare_diff(owner, repo, base, head, token).await;
+        let inventory = (patch.is_ok() && metadata.files.len() < 300).then_some(metadata.files);
+        Ok(ar_forge::OutcomeDiff {
+            diff: patch.unwrap_or_default(),
+            inventory,
+            path_evidence,
+        })
     }
 
     /// Fetch a pull request.
@@ -1290,23 +1489,8 @@ impl Client {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let auth_value = Self::installation_auth_header(installation_token)?;
-        let response = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, auth_value)
-            .send()
-            .await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&body),
-            });
-        }
-
-        Ok(serde_json::from_str(&body)?)
+        let response = self.installation_get(url, installation_token).await?;
+        Self::decode_installation_get(response).await
     }
 
     /// The `Authorization` header value for an installation token, marked
@@ -1322,6 +1506,21 @@ impl Client {
             })?;
         auth_value.set_sensitive(true);
         Ok(auth_value)
+    }
+
+    /// Send an installation GET and preserve pagination headers.
+    async fn installation_get(
+        &self,
+        url: Url,
+        installation_token: &str,
+    ) -> Result<reqwest::Response, Error> {
+        let auth_value = Self::installation_auth_header(installation_token)?;
+        Ok(self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, auth_value)
+            .send()
+            .await?)
     }
 
     /// Mint (or reuse a cached) installation access token.
@@ -1471,6 +1670,69 @@ impl Client {
         Ok(all)
     }
 
+    /// Read reactions using the installation token.
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        token: &str,
+    ) -> Result<Vec<ar_forge::Reaction>, ar_forge::HostError> {
+        self.review_pages(
+            &format!("repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions"),
+            token,
+        )
+        .await
+    }
+
+    /// Read inline anchors from the PR-wide endpoint, including replies.
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        token: &str,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Comment {
+            body: String,
+            id: u64,
+            in_reply_to_id: Option<u64>,
+            line: Option<u64>,
+            path: String,
+            pull_request_review_id: Option<u64>,
+            side: Option<String>,
+            start_line: Option<u64>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let rows: Vec<Comment> = self
+            .review_pages(
+                &format!("repos/{owner}/{repo}/pulls/{number}/comments"),
+                token,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ar_forge::InlineReviewComment {
+                author: row.user.map_or_else(String::new, |user| user.login),
+                body: row.body,
+                id: row.id,
+                in_reply_to: row.in_reply_to_id,
+                line: row.line.map(|end| row.start_line.unwrap_or(end)),
+                line_end: row.start_line.and(row.line),
+                path: row.path,
+                resolved: None,
+                review_id: row.pull_request_review_id,
+                side: match (row.line, row.side.as_deref()) {
+                    (Some(_), Some("LEFT")) => Some(ar_forge::DiffSide::Old),
+                    (Some(_), Some("RIGHT")) => Some(ar_forge::DiffSide::New),
+                    _ => None,
+                },
+            })
+            .collect())
+    }
+
     /// List a pull request's conversation comments, up to 30 pages of 100.
     ///
     /// # Errors
@@ -1585,37 +1847,6 @@ impl Client {
         Self::build(base_url, app_auth)
     }
 
-    /// `PATCH` `url` with a JSON body and the installation token, discarding
-    /// the response body.
-    async fn patch_with_installation_token<T>(
-        &self,
-        url: Url,
-        body: &T,
-        installation_token: &str,
-    ) -> Result<(), Error>
-    where
-        T: Serialize,
-    {
-        let auth_value = Self::installation_auth_header(installation_token)?;
-        let response = self
-            .http
-            .patch(url)
-            .header(AUTHORIZATION, auth_value)
-            .json(body)
-            .send()
-            .await?;
-        let status = response.status();
-        let response_body = response.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&response_body),
-            });
-        }
-
-        Ok(())
-    }
-
     /// Post a commit status on `sha`.
     ///
     /// # Errors
@@ -1693,6 +1924,47 @@ impl Client {
         Ok(serde_json::from_str(&response_body)?)
     }
 
+    /// Read every page or fail without returning a partial list.
+    async fn review_pages<T>(
+        &self,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Vec<T>, ar_forge::HostError>
+    where
+        T: DeserializeOwned,
+    {
+        let mut all = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let url = self
+                .url(&format!("{endpoint}?page={page}&per_page=100"))
+                .map_err(|error| host_error(&error))?;
+            let response = self
+                .installation_get(url, token)
+                .await
+                .map_err(|error| host_error(&error))?;
+            // GitHub links to previous pages even when the last page is full.
+            // Keep the short-page fallback for responses without Link headers.
+            let links = response.headers().get_all(LINK);
+            let has_links = links.iter().next().is_some();
+            let has_next = links.iter().any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|link| link.contains(r#"rel="next""#))
+            });
+            let rows: Vec<T> = Self::decode_installation_get(response)
+                .await
+                .map_err(|error| host_error(&error))?;
+            let complete = !has_next && (has_links || rows.len() < 100);
+            all.extend(rows);
+            if complete {
+                return Ok(all);
+            }
+        }
+        Err(ar_forge::HostError::new(
+            "incomplete GitHub review pagination",
+        ))
+    }
+
     /// Update a pull request's title and/or body; `None` leaves a field
     /// unchanged.
     ///
@@ -1711,8 +1983,8 @@ impl Client {
         installation_token: &str,
     ) -> Result<(), Error> {
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/{pull_number}"))?;
-        self.patch_with_installation_token(
-            url,
+        self.write_with_installation_token(
+            self.http.patch(url),
             &UpdatePullRequest { title, body },
             installation_token,
         )
@@ -1734,6 +2006,69 @@ impl Client {
     #[inline]
     pub fn with_app_signer(base_url: &str, signer: GitHubAppJwt) -> Result<Self, Error> {
         Self::build(base_url, AppAuth::Signer(signer))
+    }
+
+    /// Send a request with a JSON body and the installation token, discarding
+    /// the response body.
+    async fn write_with_installation_token<T>(
+        &self,
+        request: reqwest::RequestBuilder,
+        body: &T,
+        installation_token: &str,
+    ) -> Result<(), Error>
+    where
+        T: Serialize,
+    {
+        let auth_value = Self::installation_auth_header(installation_token)?;
+        let mut response = request
+            .header(AUTHORIZATION, auth_value)
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (response.headers().contains_key("retry-after")
+                || response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
+        // Keep the status for diagnostics, but a partial JSON prefix
+        // cannot establish why a dismissal was denied.
+        let mut prefix = Vec::new();
+        let complete = loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
+            let remaining = ERROR_BODY_LIMIT
+                .saturating_add(1)
+                .saturating_sub(prefix.len());
+            prefix.extend(chunk.iter().take(remaining));
+            if prefix.len() > ERROR_BODY_LIMIT {
+                break false;
+            }
+        };
+        let detail = cap_for_error(&String::from_utf8_lossy(&prefix));
+        let code = status.as_u16();
+        if code == 403 && !complete {
+            return Err(Error::IncompleteResponse {
+                status: code,
+                body: detail,
+            });
+        }
+        Err(Error::Api {
+            status: code,
+            body: detail,
+        })
     }
 }
 
@@ -1783,9 +2118,14 @@ impl<'req> From<&'req ar_forge::CreateReviewRequest> for GitHubCreateReviewReque
                     (None, Some(line)) => (line, DiffSide::Left),
                     (None, None) => return None,
                 };
+                let end = comment
+                    .new_line_end
+                    .filter(|end| comment.new_position.is_some() && *end > line);
                 Some(GitHubReviewComment {
                     path: comment.path.as_str(),
-                    line,
+                    line: end.unwrap_or(line),
+                    start_line: end.map(|_| line),
+                    start_side: end.map(|_| DiffSide::Right),
                     side,
                     body: comment.body.as_str(),
                 })
@@ -1807,6 +2147,12 @@ impl<'req> From<&'req ar_forge::CreateReviewRequest> for GitHubCreateReviewReque
 )]
 #[derive(Debug, Serialize)]
 struct GitHubReviewComment<'req> {
+    /// First line of a multi-line finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u32>,
+    /// Only new-side ranges can have a start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_side: Option<DiffSide>,
     /// File path the comment is anchored to.
     path: &'req str,
     /// File line number the comment is anchored to.
@@ -2050,17 +2396,27 @@ pub fn with_clone_credentials(clone_url: &str, installation_token: &str) -> Resu
 /// char boundary so a multi-byte character straddling the cap cannot panic
 /// the slice.
 fn cap_for_error(body: &str) -> String {
-    /// Largest body prefix, in bytes, kept in an error message.
-    const MAX: usize = 1024;
-    if body.len() <= MAX {
+    if body.len() <= ERROR_BODY_LIMIT {
         return body.to_owned();
     }
-    let mut cut = MAX;
+    let mut cut = ERROR_BODY_LIMIT;
     while cut > 0 && !body.is_char_boundary(cut) {
         cut = cut.saturating_sub(1);
     }
     let kept = body.get(..cut).unwrap_or_default();
     format!("{kept}...[truncated]")
+}
+
+/// A full last page can hide a newer review. Refuse updates on that basis.
+fn complete_review_inventory(
+    reviews: Vec<ar_forge::PullReviewSummary>,
+) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+    if usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| reviews.len() < pages.saturating_mul(100))
+    {
+        Ok(reviews)
+    } else {
+        Err(ar_forge::HostError::new("incomplete GitHub review listing"))
+    }
 }
 
 /// Assemble a unified diff from `pulls/{n}/files` entries: a
@@ -2173,7 +2529,7 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
             (None, None) => String::new(),
         };
         body.push_str("\n\n#### `");
-        body.push_str(&comment.path);
+        body.push_str(&comment.path.replace("<!--", r"<\!--"));
         body.push('`');
         body.push_str(&location);
         body.push_str("\n\n");
@@ -2186,6 +2542,29 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
 /// keeping its `Display` text as the message.
 fn host_error(error: &Error) -> ar_forge::HostError {
     ar_forge::HostError::new(error.to_string())
+}
+
+/// A failed write does not by itself imply refusal.
+fn dismissal_error(error: Error) -> ar_forge::HostError {
+    #[derive(serde::Deserialize)]
+    struct Denial {
+        message: String,
+    }
+    if let Error::Api { status: 403, body } = error {
+        let denied = serde_json::from_str::<Denial>(&body).is_ok_and(|reason| {
+            matches!(
+                reason.message.as_str(),
+                "Resource not accessible by integration"
+                    | "Resource not accessible by personal access token"
+            )
+        });
+        let message = format!("API error 403: {body}");
+        if denied {
+            return ar_forge::HostError::refused_dismissal(message);
+        }
+        return ar_forge::HostError::new(message);
+    }
+    host_error(&error)
 }
 
 /// Whether `error` is GitHub refusing a diff media type because the diff is
@@ -2237,9 +2616,9 @@ mod tests {
             filename: filename.to_owned(),
             patch: patch.map(str::to_owned),
             status: status.to_owned(),
-            additions: 0,
+            additions: Some(0),
             changes: 0,
-            deletions: 0,
+            deletions: Some(0),
             previous_filename: None,
         }
     }

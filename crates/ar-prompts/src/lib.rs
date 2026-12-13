@@ -6,6 +6,7 @@
 //! 2. Render the user prompt that ships diff + PR context to the LLM.
 
 pub mod fence;
+pub mod markdown;
 pub mod prompt;
 pub mod schema;
 pub mod types;

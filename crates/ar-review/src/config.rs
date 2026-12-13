@@ -6,7 +6,9 @@
 //! so a pull request cannot change how it is reviewed. Anything missing
 //! falls back to defaults.
 
+use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
+use ar_prompts::{FindingCategory, ReviewSeverity};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// `strict_allowlist_matches_struct_fields` in `config.rs` pins
 /// the relationship.
 const KNOWN_KEYS: &[&str] = &[
+    "approval",
     "automatic_review",
     "enabled",
     "github_automatic_review",
@@ -22,12 +25,128 @@ const KNOWN_KEYS: &[&str] = &[
     "ignored_paths",
     "pr_metadata_check",
     "override_approvers",
+    "review",
+];
+
+/// Supported fields of the merge recommendation policy.
+const KNOWN_APPROVAL_KEYS: &[&str] = &[
+    "allowed_authors",
+    "critical_paths",
+    "exclude_authors",
+    "max_changed_files",
+    "max_changed_lines",
+    "max_finding_severity",
+    "mode",
 ];
 
 /// Allow-list of the keys inside a `pr_metadata_check` mapping.
 const KNOWN_PR_METADATA_CHECK_KEYS: &[&str] = &["enabled", "checks", "additional_rules"];
 /// Allow-list of the keys inside `pr_metadata_check.checks`.
 const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
+
+/// Keys in the review policy.
+const KNOWN_REVIEW_KEYS: &[&str] = &[
+    "agent_prompts",
+    "allow_categories",
+    "max_inline_comments",
+    "profile",
+    "severity_floor",
+    "suppress_categories",
+];
+
+/// Named baseline for repository review settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) enum Profile {
+    /// Focus on correctness, security, reliability and compatibility.
+    Quiet,
+    /// Inherit the operator floor.
+    #[default]
+    Standard,
+    /// Include every category by default.
+    Thorough,
+}
+
+/// Review policy selected by the repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ReviewSettings {
+    /// Include copyable prompts unless the repository opts out.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    agent_prompts: Option<bool>,
+    /// Explicit opt-ins, including default exclusions.
+    allow_categories: Vec<FindingCategory>,
+    /// Maximum number of new inline conversations per review.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    max_inline_comments: Option<usize>,
+    /// Defaults for all omitted keys.
+    profile: Profile,
+    /// Explicit repository floor.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    severity_floor: Option<ReviewSeverity>,
+    /// Additional exclusions.
+    suppress_categories: Vec<FindingCategory>,
+}
+
+impl ReviewSettings {
+    /// Shared with standalone review mapping.
+    pub(crate) const DEFAULT_MAX_INLINE_COMMENTS: usize = 6;
+
+    /// Enable prompts by default on both hosts.
+    pub(crate) fn agent_prompts(&self) -> bool {
+        self.agent_prompts.unwrap_or(true)
+    }
+
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn max_inline_comments(&self) -> Option<usize> {
+        self.max_inline_comments
+    }
+
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Protected categories take precedence over all repository choices.
+    fn protected(category: FindingCategory) -> bool {
+        matches!(
+            category,
+            FindingCategory::Security | FindingCategory::Correctness
+        )
+    }
+
+    /// Repository selection before resolving profile defaults.
+    pub(crate) const fn severity_floor(&self) -> Option<ReviewSeverity> {
+        self.severity_floor
+    }
+
+    /// Explicit allowances override both defaults and additional exclusions.
+    pub(crate) fn suppresses(&self, category: FindingCategory) -> bool {
+        let excluded = match self.profile {
+            Profile::Quiet => !matches!(
+                category,
+                FindingCategory::Reliability | FindingCategory::Compatibility
+            ),
+            Profile::Standard => matches!(
+                category,
+                FindingCategory::Tests
+                    | FindingCategory::Documentation
+                    | FindingCategory::Refactor
+                    | FindingCategory::Naming
+                    | FindingCategory::Style
+            ),
+            Profile::Thorough => false,
+        };
+        !Self::protected(category)
+            && !self.allow_categories.contains(&category)
+            && (excluded || self.suppress_categories.contains(&category))
+    }
+}
 
 /// Parsed `.auto_review.yaml` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +166,10 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
     reason = "deferred admission policies must be decoded through their validating accessors"
 )]
 pub struct RepoConfig {
+    /// Advisory merge recommendation settings.
+    #[serde(default)]
+    approval: serde_yaml::Value,
+
     /// Shared admission policy, decoded separately from the review pipeline settings.
     #[serde(default)]
     automatic_review: serde_yaml::Value,
@@ -81,9 +204,33 @@ pub struct RepoConfig {
     /// An empty list disables chat approvals. Matching is case-insensitive.
     #[serde(default)]
     pub override_approvers: Vec<String>,
+
+    /// Decode separately so invalid categories cannot reset admission controls.
+    #[serde(default)]
+    review: serde_yaml::Value,
 }
 
 impl RepoConfig {
+    /// Decode advisory settings independently of review and admission controls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed policy values or path patterns.
+    #[inline]
+    pub fn approval(&self) -> Result<ApprovalPolicy, serde_yaml::Error> {
+        if self.approval.is_null() {
+            return Ok(ApprovalPolicy::default());
+        }
+        if !self.approval.is_mapping() {
+            return Err(serde_yaml::Error::custom("approval must be a mapping"));
+        }
+        let policy: ApprovalPolicy = serde_yaml::from_value(self.approval.clone())?;
+        for path in &policy.critical_paths {
+            globset::Glob::new(path).map_err(serde_yaml::Error::custom)?;
+        }
+        Ok(policy)
+    }
+
     /// Decode the shared policy; Forgejo never reads the legacy GitHub key.
     ///
     /// # Errors
@@ -92,6 +239,17 @@ impl RepoConfig {
     #[inline]
     pub fn automatic_review(&self) -> Result<AutomaticReview, serde_yaml::Error> {
         decode_automatic_review(&self.automatic_review, "automatic_review")
+    }
+
+    /// Decode only mappings, avoiding serde's positional struct representation.
+    fn decode_review(&self) -> Result<ReviewSettings, serde_yaml::Error> {
+        if self.review.is_null() {
+            return Ok(ReviewSettings::default());
+        }
+        if !self.review.is_mapping() {
+            return Err(serde_yaml::Error::custom("review must be a mapping"));
+        }
+        serde_yaml::from_value(self.review.clone())
     }
 
     /// Whether the trusted config explicitly selected webhook admission for Forgejo.
@@ -130,12 +288,50 @@ impl RepoConfig {
             .iter()
             .any(|approver| approver.eq_ignore_ascii_case(login))
     }
+
+    /// Resolve the runtime policy independently of other base-branch settings.
+    #[inline]
+    #[must_use = "the caller applies the policy during review"]
+    pub fn review(&self) -> ReviewSettings {
+        let mut settings = self
+            .decode_review()
+            .or_else(|error| {
+                let mut value = self.review.clone();
+                if value
+                    .as_mapping_mut()
+                    .and_then(|mapping| mapping.remove("profile"))
+                    .is_none()
+                {
+                    return Err(error);
+                }
+                // Keep valid overrides even when a profile name is unknown.
+                let fallback = serde_yaml::from_value(value)?;
+                tracing::warn!("invalid review profile, using standard");
+                Ok(fallback)
+            })
+            .unwrap_or_else(|_invalid| {
+                tracing::warn!("invalid review settings, using default review settings");
+                ReviewSettings::default()
+            });
+        settings.suppress_categories.retain(|category| {
+            if ReviewSettings::protected(*category) {
+                tracing::warn!(
+                    category = category.as_str(),
+                    "ignoring protected category in review.suppress_categories"
+                );
+                return false;
+            }
+            true
+        });
+        settings
+    }
 }
 
 impl Default for RepoConfig {
     #[inline]
     fn default() -> Self {
         Self {
+            approval: serde_yaml::Value::Null,
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
@@ -143,6 +339,7 @@ impl Default for RepoConfig {
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
             override_approvers: Vec::new(),
+            review: serde_yaml::Value::Null,
         }
     }
 }
@@ -297,6 +494,15 @@ fn default_true() -> bool {
     true
 }
 
+/// Missing overrides inherit the profile. Explicit nulls are invalid.
+fn explicit<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(decoder).map(Some)
+}
+
 /// Parse a `.auto_review.yaml` body into a [`RepoConfig`], surfacing
 /// errors verbatim. Used by the `auto_review validate-config` CLI
 /// subcommand; the runtime loader
@@ -316,6 +522,8 @@ fn default_true() -> bool {
 )]
 pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
+    config.approval()?;
+    config.decode_review()?;
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)
@@ -347,6 +555,25 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
             if let Some(key_str) = key.as_str() {
                 if !KNOWN_KEYS.contains(&key_str) {
                     unknown.push(key_str.to_owned());
+                }
+            }
+        }
+
+        if let Some(review) = map.get("review").and_then(serde_yaml::Value::as_mapping) {
+            for key in review.keys() {
+                let name = key
+                    .as_str()
+                    .ok_or_else(|| serde_yaml::Error::custom("review keys must be strings"))?;
+                if !KNOWN_REVIEW_KEYS.contains(&name) {
+                    unknown.push(format!("review.{name}"));
+                }
+            }
+        }
+
+        if let Some(approval) = map.get("approval").and_then(serde_yaml::Value::as_mapping) {
+            for key in approval.keys().filter_map(serde_yaml::Value::as_str) {
+                if !KNOWN_APPROVAL_KEYS.contains(&key) {
+                    unknown.push(format!("approval.{key}"));
                 }
             }
         }
@@ -384,7 +611,17 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
         }
     }
     // Then: defer to the permissive parser for value-level errors.
-    parse_repo_config(yaml).map_err(RepoConfigStrictError::Parse)
+    let config = parse_repo_config(yaml)?;
+    for category in config.decode_review()?.suppress_categories {
+        if ReviewSettings::protected(category) {
+            return Err(serde_yaml::Error::custom(format!(
+                "review.suppress_categories cannot suppress {}",
+                category.as_str()
+            ))
+            .into());
+        }
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -597,6 +834,21 @@ ignored_paths:
     }
 
     #[test]
+    fn strict_reports_expected_approval_shape() {
+        for yaml in ["approval: []", "approval: [[], [], [], 0, 0, warning]"] {
+            let error = parse_repo_config_strict(yaml)
+                .err()
+                .map(|err| err.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("approval must be a mapping")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::absolute_paths,
         reason = "the test spells out crate paths (std, tempfile, ar_prompts and similar) inline where it uses them, as written; importing each into the shared test module for one use would widen every test's namespace"
@@ -614,6 +866,28 @@ ignored_paths:
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
     fn strict_metadata_allowlists_match_struct_fields() {
+        let review = serde_yaml::to_value(ReviewSettings {
+            agent_prompts: Some(true),
+            max_inline_comments: Some(6),
+            severity_floor: Some(ReviewSeverity::Warning),
+            ..ReviewSettings::default()
+        })
+        .unwrap();
+        let fields: alloc::collections::BTreeSet<_> = review
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(fields, KNOWN_REVIEW_KEYS.iter().copied().collect());
+        let approval = serde_yaml::to_value(ApprovalPolicy::default()).unwrap();
+        let keys: alloc::collections::BTreeSet<_> = approval
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(keys, KNOWN_APPROVAL_KEYS.iter().copied().collect());
         let pr_metadata_check = PrMetadataCheck::default();
         let value = serde_yaml::to_value(&pr_metadata_check).unwrap();
         let map = value.as_mapping().unwrap();

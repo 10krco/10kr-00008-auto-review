@@ -1,0 +1,16 @@
+{
+  "name": "lock-order",
+  "pr_title": "Protect both counters during deposits",
+  "changed_files": [
+    "deposit.go"
+  ],
+  "workspace": "workspace",
+  "diff": "diff --git a/deposit.go b/deposit.go\n--- a/deposit.go\n+++ b/deposit.go\n@@ -1,6 +1,8 @@\n package ledger\n \n func deposit(amount int) {\n+\tjournal.Lock()\n+\tdefer journal.Unlock()\n \taccounts.Lock()\n \tdefer accounts.Unlock()\n \tbalance += amount\n",
+  "expected": [
+    {
+      "path": "deposit.go",
+      "line": 4,
+      "note": "snapshot.go acquires accounts before journal. A concurrent snapshot and deposit can deadlock."
+    }
+  ]
+}

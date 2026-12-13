@@ -354,7 +354,11 @@ fn valid_git_mode(mode: &str) -> bool {
 }
 
 /// Remove the diff prefix and decode quoting if Git used it.
-fn decode_path<'path>(token: &'path str, prefix: &str) -> Option<Cow<'path, str>> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "share the Git path decoder with the compare index"
+)]
+pub(super) fn decode_path<'path>(token: &'path str, prefix: &str) -> Option<Cow<'path, str>> {
     if let Some(quoted) = token.strip_prefix('"') {
         let value = quoted.strip_suffix('"')?.strip_prefix(prefix)?;
         decode_quoted(value).map(Cow::Owned)
@@ -413,8 +417,8 @@ mod tests {
         ChangedFile {
             filename: name.into(),
             status: "modified".into(),
-            additions: 0,
-            deletions: 0,
+            additions: Some(0),
+            deletions: Some(0),
             changes: 0,
             patch: None,
             previous_filename: None,

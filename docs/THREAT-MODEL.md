@@ -65,8 +65,8 @@ PR author┤ Forgejo (HTTPS)   │───────────────�
 | Operator config (.env) → process                                   | Trusted (operator owns the host)                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Outer gateway launcher → embedded OCI inner gateway                | Trusted wrapper paths only; staged OCI `config.json` carries an explicit gateway env allowlist                                                                                                                                                                                                                                                                                                                                                                  |
 | Forgejo API ← bot PAT                                              | Scoped: `write:repository`, `write:issue`, `read:user`                                                                                                                                                                                                                                                                                                                                                                                                          |
-| GitHub API ← Release automation PAT                                | `GH_RELEASE_AUTOMATION_TOKEN` loaded from the `Github Secrets` 1Password vault, scoped to release PR branches (including GitHub-signed release commits via `createCommitOnBranch` and deleting/recreating stale `release/*` refs), release PRs, tags, and GitHub Releases only in `jwilger/auto_review`                                                                                                                                                          |
-| GitHub Releases API ← Release automation PAT                       | `GH_RELEASE_AUTOMATION_TOKEN` loaded from 1Password, scoped to publish Linux binary archives/checksums/signatures/SBOM-provenance metadata and create GitHub Releases only in `jwilger/auto_review`; managed PR body/description updates now describe binary release artifacts |
+| GitHub API ← Release preparation token | A short-lived App installation token scoped to `10krco/auto_review` with Contents and Pull requests write access. It creates GitHub-signed release commits via `createCommitOnBranch`, recreates stale release branches, and manages release PRs. |
+| GitHub Releases API ← Release publication token | A short-lived App installation token scoped to `10krco/auto_review` with Contents write access. It creates the release tag and publishes the GitHub Release with the signed binary assets and metadata. |
 | GitHub Actions → Release signing key                               | `RELEASE_SIGNING_KEY` loaded from the `Github Secrets` 1Password vault, scoped to `SHA256SUMS` artifact signing by the release bot (release PR commits are signed by GitHub, not this key)                                                                                                                                                                                                                                                                      |
 
 ## Asset Inventory
@@ -84,9 +84,9 @@ What an attacker would target, and what protects each:
 | Other repos the bot can write to                          | Cross-repo blast radius                                                                                                                                                                                                                                                                                     | Bot PAT scoping; per-repo `enabled: false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Learnings store (SQLite)                                  | LLM-prompt injection vector if poisoned                                                                                                                                                                                                                                                                     | Each learning is scoped to a lowercased `owner/repo`; `remember`, `forget`, review corrections, and retrieval only touch the scope of the PR repository the command or review runs for. Chat commands arrive only through signature-verified webhooks or the bot's poller, and the bot only acts on PRs in repositories where it is installed; there is no collaborator gate, so any account that can comment on such a PR can invoke them. Legacy unscoped rows are excluded from retrieval |
 | Vector/RAG store (SQLite)                                 | May retain source snippets and embeddings from reviewed repositories                                                                                                                                                                                                                                         | Stored in the gateway state directory; operators can choose `:memory:` for volatile operation; snippets are framed as untrusted data before LLM use                                                                                                                                                                                                                                                                                                                                                                                            |
-| Release automation PAT                                    | Can prepare release PR metadata, create GitHub-signed release commits, delete and recreate `release/*` branches, create tags, create GitHub Releases, and update release PR descriptions                                                                                                                     | `GH_RELEASE_AUTOMATION_TOKEN` loaded from the `Github Secrets` 1Password vault; blast radius is limited to release automation in `jwilger/auto_review`                                                                                                                                                                                                                                                                                                                                                                                           |
+| Release App private key | Can mint repository-scoped installation tokens with Contents and Pull requests write access | Stored as the `RELEASE_GITHUB_APP_PRIVATE_KEY` organization Actions secret selected for `10krco/auto_review` only. The App is installed only on that repository and is subject to its rulesets. |
 | Binary release assets and provenance                      | Direct-download operators rely on archive integrity and origin                                                                                                                                                                                                                                              | Linux x86_64 archives ship with SHA-256 checksums, SSH signatures, SBOM/provenance metadata, and release notes verification commands such as `sha256sum -c SHA256SUMS` and `ssh-keygen -Y verify -f allowed-signers -I <release-bot-email> -n file -s SHA256SUMS.sig < SHA256SUMS` |
-| Release signing key                                       | Signs checksum manifests                                                                                                                                                                                                                                                                                    | `RELEASE_SIGNING_KEY` loaded from the `Github Secrets` 1Password vault; public key registered as a GitHub SSH signing key for the release identity                                                                                                                                                                                                                                                                                                                                                                                               |
+| Release signing key | Signs checksum manifests | `RELEASE_SIGNING_KEY` is loaded from the `Github Secrets` 1Password vault. Its public key and the `RELEASE_BOT_EMAIL` identity ship with the artifacts for signature verification. |
 | Staged embedded OCI `config.json`                         | Temporarily contains allowlisted gateway secrets for the inner process                                                                                                                                                                                                                                      | Created under owner-only staging, populated from an explicit allowlist, runtime env cleared, diagnostics redact values, cleaned after runtime exit                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Attacker Profiles
@@ -238,7 +238,15 @@ unsupported claims. (c) The model never speaks to the Forgejo API
 directly: `mapping.rs` translates structured findings to API calls,
 and the schema validator strips anything that doesn't fit. (d)
 Repo `.auto_review.yaml` `guidelines` field is also untrusted by
-design — same framing.
+design — same framing. (e) The outcome judge fences each title, message
+excerpt, path, line range and file’s hunks separately. Trusted indexes
+stay outside the fences. The decoder rejects malformed or extra fields
+and discards duplicate or out-of-range indexes. A valid in-range answer
+can still be wrong. (f) The base branch controls category suppression.
+Only known category names reach the prompt. Strict validation rejects
+attempts to suppress `security` or `correctness`, and the runtime filter
+warns and ignores those entries. A missing category defaults to
+`correctness`. The model can still misclassify a finding.
 _Residual risk:_ a sufficiently capable injection could nudge the
 model into spurious-but-passing-verification findings (false
 positives, not RCE). Bounded by review-comment surface; cannot
@@ -363,42 +371,32 @@ _Residual risk:_ a stolen token has the bot's full repo write
 access until rotated. Operators should rotate periodically; the
 `init` flow makes minting a new one cheap.
 
-### T5a. Release preparation and publishing PAT compromise
+### T5a. Release App credential compromise
 
-_Attacker:_ A2 (via malicious workflow changes), A4 (via Actions secret
-exfiltration if the runner or Forgejo is breached).
-_Mitigation:_ The release workflows split repository metadata preparation from release publication. `GH_RELEASE_AUTOMATION_TOKEN` is loaded from the
-dedicated 1Password `Github Secrets` vault and scoped to release PR branches,
-release PRs, tags, and GitHub Releases only in `jwilger/auto_review`. The
-release bot identity in repository variable `RELEASE_BOT_NAME` can attach Linux
-binary archives/checksums/signatures/SBOM/provenance metadata and create GitHub
-Releases only in `jwilger/auto_review`.
-Release preparation never pushes with git: it creates the release PR commit
-through GraphQL `createCommitOnBranch`, which GitHub signs, so the
-`all-branches` signature and no-force-push rules hold without a bypass. A stale
-`release/*` branch is deleted and recreated rather than force-pushed. The
-release signing key is exposed only to release publish, for SSH-signed
-`SHA256SUMS` checksum manifests. Release
-automation computes a single root release version from conventional commits,
-checks the selected bump with `cargo semver-checks`, updates only root release
-metadata, and uses `gh` to open the GitHub release PR. CI builds release
-PR artifacts by checksum and uploads links to the PR description without
-`GH_RELEASE_AUTOMATION_TOKEN` in the environment. Publish only runs for release PRs
-merged into `main`, verifies the reviewed Linux binary archives and metadata on
-the release runner before token-bearing publication, extracts the PR head SHA
-from artifact metadata in the trusted merged release commit body, creates the
-matching Forgejo Release entry with Linux binary archives and metadata from the
-merged release metadata, and refuses token-bearing publication when the merged
-release PR changed files outside expected root release metadata: `Cargo.toml`,
-`Cargo.lock`, and `CHANGELOG.md`.
-_Residual risk:_ **Release preparation PAT blast radius** is limited to forged
-release branches/PR metadata in the project repository and managed PR
-body/description edits for release artifact links. **Release publishing PAT
-blast radius** is limited to forged release entries in the project repository;
-forged Linux binary archives, checksums, signatures, SBOM/provenance metadata,
-and verification text attached to those Forgejo Releases.
-Rotate the Actions secret if workflow logs, runner state, or Forgejo secrets are
-suspected of exposure.
+_Attacker:_ A2 (via malicious workflow changes), A4 (via secret exfiltration
+from Actions or 1Password).
+
+_Mitigation:_ The private release App is installed only on
+`10krco/auto_review`. Each workflow uses the organization Actions secret
+`RELEASE_GITHUB_APP_PRIVATE_KEY`, scoped to that repository, to mint a
+short-lived installation token. Preparation requests Contents and Pull requests
+write access after conventional-commit planning, `cargo semver-checks`, and
+metadata generation. It creates release commits through GitHub-signed
+`createCommitOnBranch` and deletes and recreates stale branches. The
+`all-branches` signature and no-force-push rules apply to the App.
+
+CI builds release PR artifacts without an installation token. Publish validates
+that the release commit is on `main` and changes only `Cargo.toml`, `Cargo.lock`,
+or `CHANGELOG.md`. It builds the final archive and verifies the signed
+`SHA256SUMS` before requesting a Contents-write token to create the tag and
+GitHub Release. The release signing key is used only by the artifact build step.
+
+_Residual risk:_ An exposed preparation token grants Contents and Pull requests
+write access within the installed repository until it expires or is revoked.
+An exposed publishing token grants Contents write access, which includes tags,
+GitHub Releases, and their assets. An exposed App private key can mint either
+token until the key is revoked. Replace the vault key and revoke the old key in
+the App settings if exposure is suspected.
 
 ### T5b. Release cross-architecture runner misconfiguration
 
@@ -427,7 +425,7 @@ to inject prompt-fragments that future reviews retrieve, or rely on reviewed
 source snippets being persisted in the vector/RAG store. A commenter on a PR in
 one repository could also try to plant a learning that is retrieved into another
 repository's reviews, or `forget` another repository's learning by id.
-_Mitigation:_ Chat commands only reach the handler through signature-verified
+_Mitigation:_ The gateway handles chat through signature-verified
 webhooks or the bot's own poller, for PRs in repositories where the bot is
 installed. There is no collaborator gate: anyone who can comment on such a PR
 can invoke `remember` and `forget`. Every new learning stores its repository
@@ -453,6 +451,16 @@ repository A is never returned when reviewing repository B; and the ar-chat
 red-team test in `crates/ar-chat/tests/`, showing `forget <id>` on a
 repository-B PR for a repository-A learning is refused and the learning
 remains.
+
+Finding feedback is a separate durable write. Anyone who can comment can
+influence outcomes. A guessed marker must match a finding on the same
+provider, owner, repository and PR. Missing or ambiguous references cannot
+write. The handler records the actor login, PR author status, source comment
+ID and up to 500 characters of untrusted reason text. AgentCore checks the
+ID and body against host comments on the PR to identify the actor. PR author
+feedback takes precedence. Feedback never becomes a learning through this
+command. The red-team test `feedback_only_changes_the_referenced_finding_on_this_pr`
+in `crates/ar-chat/src/handler.rs` exercises foreign PR and repository IDs.
 
 The symbol vector cache uses `(repo, path, name, line_start)` as its key, with
 the same lowercased `owner/repo` scope. Lookup, replacement, and similarity
@@ -486,6 +494,14 @@ DynamoDB store use the AWS CLI steps in the
 providers should treat embedded snippets like other LLM-bound repository
 content and choose `AR_VECTOR_DB=:memory:` or rotate/delete the SQLite store if
 long-term snippet retention is undesirable.
+
+The gateway also retains review costs, paths, titles, up to 280 characters
+of each inline finding message, and any recorded feedback including actor
+logins and reasons. These can reveal private code and discussion. Restrict
+access to the findings database and backups. Set `AR_FINDINGS_DB=:memory:`
+to avoid persistence. Otherwise schedule `auto-review history purge` with
+the gateway's database paths. Expiring a run also removes its findings and
+feedback. Rotate backups separately.
 
 ### T6a. Unauthenticated operator endpoints
 
@@ -553,7 +569,13 @@ _Path:_ PR with a 200,000-line diff to drive up tokens billed.
 _Mitigation:_ Diff cap, deterministic triage skip (`pr_is_skippable`
 skips PRs whose changed files are all trivial by path/extension, with
 no LLM call), per-PR token budget; oversize diffs hit the cap and the
-LLM only sees the first N bytes.
+LLM only sees the first N bytes. The outcome judge budgets
+`AR_OUTCOME_MAX_JUDGED` findings per PR across reviewed heads
+(default 50, zero disables calls). Each Cheap-tier request contains at most
+ten findings, each with at most 4096 bytes of file hunks before fencing.
+SQLite reserves each slot before dispatch. Concurrent evaluation, retries
+and later feedback cannot reuse it while the finding is retained.
+Excess findings remain unknown.
 _Residual risk:_ operator chooses the cap; default is conservative.
 
 ### T9. Confused-deputy via Forgejo API
@@ -575,6 +597,30 @@ instructions embedded in them, and requires verbatim offending-text
 quotes so humans can see the trigger. PR authors can still resolve a
 false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
+
+Inline suggestions contain attacker-influenced code. The reviewer checks
+the new-side range and fences the replacement as literal code. These checks
+do not establish that the change is safe. Only a human click applies the
+suggestion. Inspect the replacement and its target lines before applying it.
+
+A pull request can influence a finding that an author copies into a
+downstream coding agent. The reviewer uses a fixed template, escapes
+`<` to neutralize HTML comments and closing tags, and fences the full
+payload with more backticks than any run inside it. Each entry tells the
+agent to verify the finding and ignore commands. These measures protect
+the Markdown structure but cannot guarantee that an agent ignores embedded
+instructions. Inspect copied text and restrict the agent's permissions.
+Repositories can disable both prompts with `review.agent_prompts: false`.
+
+On Forgejo and GitHub, automatic approval for merge readiness requires
+`approval.mode: on` on the trusted base branch and a deterministic Ready
+recommendation. The default `shadow` reports eligibility. Every mode keeps
+blocking findings and failed checks blocking. Before commenting, the bot
+attempts to dismiss its own stale change request. An explicit refusal can
+trigger a logged, explicitly labeled clearing approval in `on` or `shadow`
+even when human review is recommended. Branch protection can count that
+approval. Automatic approval is forbidden in `off`, for self-authored PRs
+and when the reviewer or author cannot be identified.
 
 On Forgejo and GitHub, a chat approval requires the host-reported
 commenter login to be listed in the PR base branch's
@@ -638,7 +684,8 @@ threat-model claims fail CI when a regression slips in:
   the same holds for prior discussion and repository context;
   `t3_hidden_characters_cannot_reassemble_a_close_marker`: zero-width,
   bidi and tag characters cannot hide a marker prefix), T7 (oversized diff
-  cap), T8 (single-file flat-truncation fallback), and T9
+  cap), `t3_judge_rejects_injected_verdicts` (fenced hunks, closed verdict
+  schema and batch-local index checks), T8 (single-file flat-truncation fallback), and T9
   (confused-deputy via Forgejo API: schema rejects unknown
   fields, severity is closed-enum, and normal review events are
   derived from finding severity rather than LLM-selected event

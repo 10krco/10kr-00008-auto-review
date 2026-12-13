@@ -9,6 +9,7 @@ use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_forge::PullRequestSummary;
 use ar_forgejo::webhook::{Comment, Issue, Repository};
 use ar_forgejo::{Client, IssueCommentAction, PullRequestAction, PullRequestEvent};
+use ar_index::findings::FindingPr;
 use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
@@ -431,6 +432,19 @@ async fn handle_issue_comment(
     (StatusCode::ACCEPTED, "").into_response()
 }
 
+/// Make webhook and poller deduplication visible in debug logs.
+fn log_chat_claim(claim: Option<&ChatClaim>, key: &PrKey, comment_id: u64) {
+    if matches!(
+        claim,
+        Some(&(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped))
+    ) {
+        tracing::debug!(
+            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
+            "chat mention already claimed or below the poll watermark; skipping chat"
+        );
+    }
+}
+
 /// Classify once, including when the poller has already claimed chat execution.
 async fn route_comment_chat(
     state: &AppState,
@@ -464,15 +478,7 @@ async fn route_comment_chat(
     } else {
         None
     };
-    if matches!(
-        claim,
-        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped)
-    ) {
-        tracing::debug!(
-            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
-            "chat mention already claimed or below the poll watermark; skipping chat"
-        );
-    }
+    log_chat_claim(claim.as_ref(), &key, comment_id);
     let (owns_chat, route) = match claim {
         None => (true, None),
         Some(ChatClaim::Owned(route)) => (true, Some(route)),
@@ -486,18 +492,23 @@ async fn route_comment_chat(
         }
     };
 
+    let metrics = Arc::clone(&state.metrics);
+    let findings = state.findings.clone();
     let commenter_login = evt.sender.login;
     let bot_login = Arc::clone(&state.bot_login);
     let cmd_for_log = format!("{command:?}");
     let dispatcher = Arc::clone(&state.dispatcher);
     tokio::spawn(async move {
         let handler = ChatHandler {
+            findings: findings.as_deref(),
             host: chat.forgejo.as_ref(),
             llm: &chat.llm,
             learnings: chat.learnings.as_ref(),
             dispatcher: Some(dispatcher),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(comment_id),
+            pr_author_login: None,
             owner: &key.owner,
             repo: &key.repo,
             issue_number: key.pr_number,
@@ -525,7 +536,10 @@ async fn route_comment_chat(
         if !owns_chat {
             return;
         }
-        if let Err(error) = handler.handle_resolved(ctx, command, selected).await {
+        if let Err(error) = handler
+            .handle_resolved_observed(ctx, command, selected, |verb| metrics.record_feedback(verb))
+            .await
+        {
             tracing::error!(
                 owner = %key.owner, repo = %key.repo, issue = key.pr_number, %error,
                 command = %cmd_for_log,
@@ -675,11 +689,9 @@ async fn prepare_ci_job(
 }
 
 /// Checks that a repository owner or name is safe as a single path segment.
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt uses shorthand for crate scope"
-)]
-pub(crate) fn is_safe_repo_path_segment(segment: &str) -> bool {
+#[inline]
+#[must_use = "validate each segment before using it in a host request"]
+pub fn is_safe_repo_path_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
         && segment
             .bytes()
@@ -732,6 +744,17 @@ async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<
             return reject(StatusCode::BAD_REQUEST, &format!("payload decode: {error}"));
         }
     };
+    if evt.action == PullRequestAction::Closed {
+        return accept_close(
+            state,
+            "forgejo",
+            evt.repository.owner.login,
+            evt.repository.name,
+            evt.number,
+            evt.pull_request.head.sha,
+            evt.pull_request.merged,
+        );
+    }
     if let Some((forgejo, trigger)) = admission {
         let result = forgejo_review::schedule(state, forgejo.clone(), evt, trigger, async {
             retry_on_full && duplicate().await
@@ -740,6 +763,43 @@ async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<
         return candidate_response(result, retry_on_full);
     }
     accept_without_review(&evt, &state.bot_login)
+}
+
+/// Only enqueue work here. Host and model calls run outside the request.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) fn accept_close(
+    state: &AppState,
+    provider: &str,
+    owner: String,
+    repo: String,
+    pr_number: u64,
+    head: String,
+    merged: bool,
+) -> Response {
+    let Some(schedule) = state.outcomes.as_ref() else {
+        return (StatusCode::ACCEPTED, "").into_response();
+    };
+    if is_safe_repo_path_segment(&owner)
+        && is_safe_repo_path_segment(&repo)
+        && !head.is_empty()
+        && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let key = FindingPr {
+            provider: provider.to_owned(),
+            owner,
+            repo,
+            pr_number,
+        };
+        if let Err(error) = schedule.try_send((key, head, if merged { "merged" } else { "closed" }))
+        {
+            let (skipped, sha, _) = error.into_inner();
+            tracing::warn!(?skipped, %sha, "outcome queue unavailable, backfill with outcomes evaluate");
+        }
+    }
+    (StatusCode::ACCEPTED, "").into_response()
 }
 
 /// Preserve acknowledgement and diagnostics when no automatic watch applies.
@@ -2221,6 +2281,64 @@ mod tests {
         assert!(text.contains("# HELP auto_review_webhooks_pull_request_total"));
         assert!(text.contains("# TYPE auto_review_webhooks_pull_request_total counter"));
         assert!(text.contains("auto_review_jobs_dispatched_total 0\n"));
+        assert!(text.contains("auto_review_outcome_judge_calls_total 0\n"));
+        for result in ["ok", "failed"] {
+            assert!(text.contains(&format!(
+                "auto_review_outcome_evaluations_total{{result=\"{result}\"}} 0\n"
+            )));
+        }
+        for verb in ["addressed", "incorrect", "wontfix"] {
+            assert!(text.contains(&format!(
+                "auto_review_finding_feedback_total{{verb=\"{verb}\"}} 0\n"
+            )));
+        }
+        for outcome in [
+            "addressed",
+            "not_addressed",
+            "dismissed_incorrect",
+            "dismissed_wont_fix",
+            "pending",
+            "unknown",
+            "closed_unmerged",
+        ] {
+            for severity in ["error", "warning", "note"] {
+                assert!(text.contains(&format!("auto_review_finding_outcomes_total{{outcome=\"{outcome}\",severity=\"{severity}\"}} 0\n")));
+            }
+        }
+        for severity in ["error", "warning", "note"] {
+            assert!(text.contains(&format!(
+                "auto_review_findings_posted_total{{severity=\"{severity}\"}} 0\n"
+            )));
+        }
+        for category in [
+            "correctness",
+            "security",
+            "reliability",
+            "performance",
+            "compatibility",
+            "ci_coverage",
+            "tests",
+            "documentation",
+            "refactor",
+            "naming",
+            "style",
+        ] {
+            assert!(text.contains(&format!(
+                "auto_review_findings_posted_by_category_total{{category=\"{category}\"}} 0\n"
+            )));
+        }
+        for (metric, bounds) in [
+            ("findings_per_review", "0 1 2 3 5 8 13 21 +Inf"),
+            ("cost_usd", "0.01 0.05 0.1 0.25 0.5 1 2 5 +Inf"),
+        ] {
+            for bound in bounds.split_whitespace() {
+                assert!(text.contains(&format!(
+                    "auto_review_review_{metric}_bucket{{le=\"{bound}\"}} 0\n"
+                )));
+            }
+            assert!(text.contains(&format!("auto_review_review_{metric}_sum 0\n")));
+            assert!(text.contains(&format!("auto_review_review_{metric}_count 0\n")));
+        }
     }
 
     #[tokio::test]

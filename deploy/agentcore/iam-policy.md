@@ -13,6 +13,7 @@ The DynamoDB tables are selected with:
 - `AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE`
 - `AGENTCORE_HISTORY_DYNAMODB_TABLE`
 - `AGENTCORE_LEARNINGS_DYNAMODB_TABLE`
+- `AGENTCORE_FINDINGS_DYNAMODB_TABLE` (optional)
 
 The runtime needs these DynamoDB actions on those tables:
 
@@ -35,10 +36,22 @@ The runtime needs these DynamoDB actions on those tables:
         "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/HISTORY_TABLE",
         "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/LEARNINGS_TABLE"
       ]
+    },
+    {
+      "Sid": "AgentCoreFindings",
+      "Effect": "Allow",
+      "Action": ["dynamodb:Query", "dynamodb:UpdateItem"],
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/FINDINGS_TABLE"
     }
   ]
 }
 ```
 
 Enable DynamoDB Time To Live on the idempotency table using the `expires_at`
-attribute. Review history and learnings intentionally do not use TTL by default.
+attribute. Review history, learnings, and findings have no TTL by default.
+
+Omit the findings statement if the table is disabled. The table uses string
+keys `pk` and `sk`. The runtime reads with Query and writes with UpdateItem,
+including updates in transactions. Keep Scan off this table. Grant
+`dynamodb:DeleteItem` on the findings table in addition to those actions
+only to a maintenance role that calls the store’s `purge_older_than`.

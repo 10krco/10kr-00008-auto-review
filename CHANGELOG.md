@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.9.0] - 2026-12-12
+
+### Added
+
+- *(review)* explain and validate repository config changes
+- *(cli)* assign legacy learnings to a repository
+- *(review)* show a deterministic merge recommendation
+- *(forge)* support dismissing the bot’s stale change request
+- *(review)* make automatic approval opt-in
+- *(review)* identify posted findings with versioned fingerprints
+- *(index)* retain published reviews and finding outcomes
+- expose review cost and finding volume in Prometheus and Grafana
+- list inline review comments with anchors on both hosts
+- *(review)* bind posted findings to host comment IDs
+- *(orchestrator)* evaluate finding outcomes against the final diff
+- *(review)* judge touched findings in bounded cheap batches
+- evaluate review findings on PR close and support manual backfill
+- *(chat)* record explicit feedback on review findings
+- *(gateway)* report finding outcomes and addressed rate
+- *(bench)* replay workspace snapshots and report review costs
+- *(bench)* replay fixed findings on labelled cross-file fixtures
+- *(bench)* import pinned Martian fixtures on demand
+- *(bench)* score Martian issues with an optional core F1 gate
+- *(chat)* infer finding feedback from replies
+
+### Fixed
+
+- *(review)* withhold credential-like diff contents
+- *(release)* authenticate with the organization GitHub App (#378)
+
+### Other
+
+- *(deps)* update GitHub Actions dependencies (#309)
+- *(deps)* update nixpkgs lock file (#310)
+- *(deps)* update rust-overlay lock file (#311)
+- *(deps)* update crane lock file (#312)
+
 ## [1.8.3] - 2026-12-11
 
 ### Fixed

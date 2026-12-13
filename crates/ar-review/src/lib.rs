@@ -7,17 +7,23 @@
 
 extern crate alloc;
 
+pub mod addressed;
 pub mod agent_loop;
+mod agent_prompt;
 pub mod agentic_verify;
+pub mod approval;
 pub mod config;
 mod config_advisory;
 pub mod context_builder;
 pub mod diff;
 pub mod error;
+pub mod fingerprint;
 pub mod heal;
 pub mod host;
 pub mod ignored;
 pub mod mapping;
+pub mod noise;
+pub mod outstanding;
 pub mod override_marker;
 pub mod pipeline;
 pub mod rag_context;
@@ -51,7 +57,7 @@ pub use crate::{
     heal::{generate_with_self_heal, HealConfig},
     host::ReviewHost,
     ignored::{build_glob_set, filter_changed_files, filter_diff_paths},
-    mapping::output_to_review_request,
+    mapping::{output_to_review_request, PostedFinding, Posting},
     pipeline::{
         review_pull_request, review_pull_request_with_increment,
         review_pull_request_with_workspace, ReviewArgs, ReviewOutcome, VerifyMode,
@@ -75,8 +81,11 @@ pub use crate::{
 )]
 #[expect(
     clippy::pub_use,
-    reason = "ar-orchestrator (dispatcher) and the red-team tests name the severity and glob \
+    reason = "ar-orchestrator (dispatcher) and the red-team tests name the category, severity and glob \
               types through ar_review, so callers need not depend on ar-prompts or globset \
               directly"
 )]
-pub use {ar_prompts::ReviewSeverity, globset::GlobSet};
+pub use {
+    ar_prompts::{FindingCategory, ReviewSeverity},
+    globset::GlobSet,
+};

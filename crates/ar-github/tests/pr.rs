@@ -56,6 +56,7 @@ async fn get_pull_request_uses_installation_token_and_maps_summary() -> TestResu
         .and(header("x-github-api-version", "2022-11-28"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "number": 7,
+            "user": {"login": "octocat"},
             "title": "fix: use host neutral PR DTO",
             "body": null,
             "draft": true,
@@ -80,6 +81,7 @@ async fn get_pull_request_uses_installation_token_and_maps_summary() -> TestResu
         .await?;
 
     assert_eq!(pr.number, 7);
+    assert_eq!(pr.author_login, "octocat");
     assert_eq!(pr.title, "fix: use host neutral PR DTO");
     assert_eq!(pr.body, "");
     assert!(pr.draft);
@@ -136,6 +138,7 @@ async fn review_host_get_pull_request_uses_installation_token() -> TestResult {
     let pr = host.get_pull_request("owner", "repo", 7).await?;
 
     assert_eq!(pr.title, "fix: host PR fetch");
+    assert_eq!(pr.author_login, "");
     assert_eq!(pr.head.sha, "head-sha");
     Ok(())
 }
@@ -252,8 +255,8 @@ async fn list_changed_files_uses_installation_token_and_paginates() -> TestResul
     assert_eq!(files.len(), 101);
     assert_eq!(files[0].filename, "src/lib.rs");
     assert_eq!(files[0].status, "modified");
-    assert_eq!(files[0].additions, 3);
-    assert_eq!(files[0].deletions, 1);
+    assert_eq!(files[0].additions, Some(3));
+    assert_eq!(files[0].deletions, Some(1));
     assert_eq!(files[0].changes, 4);
     assert_eq!(files[0].patch.as_deref(), Some("@@ -1 +1 @@\n-old\n+new"));
     assert_eq!(files[100].filename, "README.md");
@@ -671,12 +674,22 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
         body: "LGTM with notes".to_owned(),
         commit_id: "head-sha".to_owned(),
         event: ar_forge::ReviewEvent::RequestChanges,
-        comments: vec![ar_forge::ReviewComment {
-            path: "src/lib.rs".to_owned(),
-            body: "This misses the edge case.".to_owned(),
-            old_position: None,
-            new_position: Some(42),
-        }],
+        comments: vec![
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "This misses the edge case.".to_owned(),
+                old_position: None,
+                new_line_end: None,
+                new_position: Some(42),
+            },
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "Range.".to_owned(),
+                old_position: None,
+                new_line_end: Some(50),
+                new_position: Some(48),
+            },
+        ],
     };
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/pulls/7/reviews"))
@@ -693,6 +706,9 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
                     "line": 42,
                     "side": "RIGHT",
                     "body": "This misses the edge case."
+                }, {
+                    "path":"src/lib.rs", "start_line":48, "start_side":"RIGHT",
+                    "line":50, "side":"RIGHT", "body":"Range."
                 }
             ]
         })))
@@ -1194,9 +1210,10 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
         commit_id: "head-sha".to_owned(),
         event: ar_forge::ReviewEvent::RequestChanges,
         comments: vec![ar_forge::ReviewComment {
-            path: "src/lib.rs".to_owned(),
+            path: "src/<!-- lib.rs".to_owned(),
             body: "Outside the diff.".to_owned(),
             old_position: None,
+            new_line_end: None,
             new_position: Some(900),
         }],
     };
@@ -1207,7 +1224,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
             "commit_id": "head-sha",
             "event": "REQUEST_CHANGES",
             "comments": [
-                {"path": "src/lib.rs", "line": 900, "side": "RIGHT", "body": "Outside the diff."}
+                {"path": "src/<!-- lib.rs", "line": 900, "side": "RIGHT", "body": "Outside the diff."}
             ]
         })))
         .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
@@ -1220,7 +1237,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/pulls/7/reviews"))
         .and(body_json(serde_json::json!({
-            "body": "Summary\n\n---\n\n**Inline comments that GitHub could not anchor to the diff:**\n\n#### `src/lib.rs` line 900\n\nOutside the diff.",
+            "body": "Summary\n\n---\n\n**Inline comments that GitHub could not anchor to the diff:**\n\n#### `src/<\\!-- lib.rs` line 900\n\nOutside the diff.",
             "commit_id": "head-sha",
             "event": "REQUEST_CHANGES"
         })))
@@ -1239,5 +1256,37 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
         .await?;
 
     assert_eq!(created.id, 101);
+    Ok(())
+}
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "mock JSON ids are untyped wire values"
+)]
+#[tokio::test]
+async fn capped_review_listing_cannot_authorize_dismissal() -> TestResult {
+    let github = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/pulls/7/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+            serde_json::json!({"id":1,"user":{"login":"bot"},"state":"CHANGES_REQUESTED"});
+            100
+        ]))
+        .mount(&github)
+        .await;
+    let client = Client::new(&github.uri(), "app-jwt")?;
+    let installation_host = ar_github::InstallationReviewHost::new(client, "installation-token");
+    let host: &dyn ar_forge::ReviewHost = &installation_host;
+    if host.list_pull_reviews("owner", "repo", 7).await?.len() != 3000 {
+        return Err("expected best-effort read".into());
+    }
+    if host
+        .list_pull_reviews_for_update("owner", "repo", 7)
+        .await
+        .is_ok()
+    {
+        return Err("incomplete review list accepted".into());
+    }
     Ok(())
 }

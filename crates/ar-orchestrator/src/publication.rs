@@ -27,6 +27,9 @@ impl<'snapshot> PublicationHost<'snapshot> {
         let live = self.host.get_pull_request(owner, repo, pr_number).await?;
         let expected = self.snapshot;
         if same_admission_state(expected, &live)
+            && live
+                .author_login
+                .eq_ignore_ascii_case(&expected.author_login)
             && live.title == expected.title
             && live.body == expected.body
         {
@@ -54,6 +57,10 @@ impl<'snapshot> PublicationHost<'snapshot> {
 
 #[async_trait]
 impl ReviewHost for PublicationHost<'_> {
+    async fn bot_login(&self) -> Result<String, HostError> {
+        self.host.bot_login().await
+    }
+
     async fn create_review(
         &self,
         owner: &str,
@@ -65,6 +72,24 @@ impl ReviewHost for PublicationHost<'_> {
         self.host
             .create_review(owner, repo, pr_number, request)
             .await
+    }
+
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, pr_number).await?;
+        self.host
+            .dismiss_review(owner, repo, pr_number, review_id, message)
+            .await
+    }
+
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        self.host.file_list_may_be_capped(count).await
     }
 
     async fn get_compare_diff(
@@ -104,6 +129,28 @@ impl ReviewHost for PublicationHost<'_> {
         self.host.list_changed_files(owner, repo, pr_number).await
     }
 
+    async fn list_comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+    ) -> Result<Vec<ar_forge::Reaction>, HostError> {
+        self.host
+            .list_comment_reactions(owner, repo, comment_id)
+            .await
+    }
+
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, HostError> {
+        self.host
+            .list_inline_review_comments(owner, repo, pr_number)
+            .await
+    }
+
     async fn list_pr_review_comments(
         &self,
         owner: &str,
@@ -134,6 +181,17 @@ impl ReviewHost for PublicationHost<'_> {
         pr_number: u64,
     ) -> Result<Vec<PullReviewSummary>, HostError> {
         self.host.list_pull_reviews(owner, repo, pr_number).await
+    }
+
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, HostError> {
+        self.host
+            .list_pull_reviews_for_update(owner, repo, pr_number)
+            .await
     }
 
     async fn post_commit_status(
