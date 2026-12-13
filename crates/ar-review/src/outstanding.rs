@@ -263,6 +263,15 @@ fn recommendation_paragraph(body: &str) -> Option<&str> {
         {
             paragraph = paragraphs.next()?;
         }
+        // A re-review can count still-open findings before the recommendation.
+        if paragraph
+            .strip_suffix(" previously reported findings still open")
+            .is_some_and(|count| {
+                !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            paragraph = paragraphs.next()?;
+        }
     }
     paragraph.strip_prefix("Merge recommendation: ")
 }

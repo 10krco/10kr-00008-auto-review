@@ -836,6 +836,20 @@ mod policy {
         .await;
         assert_eq!(handled.is_err(), refused, "{handled:?}");
         let received = server.received_requests().await.expect("requests");
+        if initial.is_none()
+            && inventory
+                .iter()
+                .any(|item| item["state"] == "REQUEST_CHANGES")
+            && inventory.len() == 1
+        {
+            assert!(
+                !received
+                    .iter()
+                    .any(|request| request.url.path().starts_with(reviews)
+                        && request.url.path().ends_with("/comments")),
+                "a refusal should skip thread scans"
+            );
+        }
         let mut writes = received.iter().filter(|req| req.method.as_str() == "POST");
         let response = writes.next().expect("chat must respond");
         if matches!(
@@ -1162,5 +1176,44 @@ mod policy {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON review fixture")]
+    async fn chat_policy_reports_reasons_after_previously_reported_findings() {
+        let reason = "Changes requested \u{2014} blocking findings";
+        let mut review = policy_review(1, reason);
+        review["state"] = "REQUEST_CHANGES".into();
+        review["body"] = format!("**Changes requested** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\n1 previously reported findings still open\n\nMerge recommendation: {reason}").into();
+        let (endpoint, reply) =
+            chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
+        assert!(endpoint.ends_with("/comments"), "{reply}");
+        assert!(
+            reply["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(reason)),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::expect_used,
+        reason = "fixed JSON review fixture"
+    )]
+    async fn chat_policy_accepts_ready_after_previously_reported_findings() {
+        let mut review = policy_review(1, "Ready");
+        review["body"] = review["body"]
+            .as_str()
+            .expect("body")
+            .replace(
+                "Merge recommendation:",
+                "2 previously reported findings still open\n\nMerge recommendation:",
+            )
+            .into();
+        let (endpoint, reply) =
+            chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
+        assert!(endpoint.ends_with("/reviews"), "{reply}");
     }
 }

@@ -314,8 +314,11 @@ impl ChatHandler<'_> {
         pr: &PullRequestSummary,
         source: u64,
     ) -> Result<(), ChatError> {
-        if !self.policy_still_current(ctx, pr, source).await {
-            return self.post(ctx, "The PR or recommendation changed or could not be verified. Please request a new review.").await;
+        match self.policy_recommendation_after_refresh(ctx, pr).await {
+            Some(RecordedRecommendation::Ready(id)) if id == source => (),
+            Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
+            _ =>
+            return self.post(ctx, "The PR or recommendation changed or could not be verified. Please request a new review.").await,
         }
         let receipt = self
             .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
@@ -325,7 +328,10 @@ impl ChatHandler<'_> {
             .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
             .await
             .is_ok_and(|threads| threads.is_empty());
-        if clear && self.policy_still_current(ctx, pr, source).await {
+        if clear
+            && self.policy_recommendation_after_refresh(ctx, pr).await
+                == Some(RecordedRecommendation::Ready(source))
+        {
             return Ok(());
         }
         let reason = "I could no longer verify the Ready recommendation after submission. Please request a new review.";
@@ -643,13 +649,6 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        // Scanning threads may take many host requests. Read the latest
-        // recommendation afterwards so a newer decision takes precedence.
-        let thread_inventory = self
-            .host
-            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
-            .await
-            .ok();
         let source = if policy_request {
             match self.policy_recommendation(ctx, &pr).await {
                 Some(RecordedRecommendation::Ready(id)) => Some(id),
@@ -660,6 +659,11 @@ impl ChatHandler<'_> {
             None
         };
 
+        let thread_inventory = self
+            .host
+            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok();
         let Some(threads) = thread_inventory else {
             self.post(
                 ctx,
@@ -1206,20 +1210,17 @@ impl ChatHandler<'_> {
     }
 
     /// Check the source last so a withdrawal during the PR read takes effect.
-    async fn policy_still_current(
+    async fn policy_recommendation_after_refresh(
         &self,
         ctx: ChatContext<'_>,
         pr: &PullRequestSummary,
-        source: u64,
-    ) -> bool {
-        let Ok(current) = self
+    ) -> Option<RecordedRecommendation> {
+        let current = self
             .host
             .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
             .await
-        else {
-            return false;
-        };
-        !current.draft
+            .ok()?;
+        if !current.draft
             && current.state == "open"
             && !current.merged
             && current.title == pr.title
@@ -1228,8 +1229,11 @@ impl ChatHandler<'_> {
             && current.head.sha == pr.head.sha
             && current.base.ref_name == pr.base.ref_name
             && current.base.sha == pr.base.sha
-            && self.policy_recommendation(ctx, pr).await
-                == Some(RecordedRecommendation::Ready(source))
+        {
+            self.policy_recommendation(ctx, pr).await
+        } else {
+            None
+        }
     }
 
     /// Post `body` as a comment on the PR conversation.
