@@ -49,6 +49,38 @@ const PAGINATION_MAX_PAGES: u32 = 100;
 /// (which can be tuned per-instance via `app.ini`).
 const PAGINATION_PAGE_SIZE: usize = 50;
 
+/// Forgejo accepts a count of additional lines, never an absolute end.
+#[derive(Serialize)]
+struct ForgejoComment<'request> {
+    /// Rendered finding.
+    body: &'request str,
+    /// Only present on hosts supporting native ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_lines_count: Option<u32>,
+    /// Start of the range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_position: Option<u32>,
+    /// Deleted line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_position: Option<u32>,
+    /// Repository-relative file.
+    path: &'request str,
+}
+
+/// Forgejo review submission.
+#[derive(Serialize)]
+struct ForgejoReview<'request> {
+    /// Summary.
+    body: &'request str,
+    /// File comments.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<ForgejoComment<'request>>,
+    /// Revision being reviewed.
+    commit_id: &'request str,
+    /// Review verdict.
+    event: ar_forge::ReviewEvent,
+}
+
 /// Forgejo REST client.
 ///
 /// Wraps a `reqwest::Client` with auth + base URL + JSON helpers. Constructed
@@ -256,8 +288,30 @@ impl Client {
         n: u64,
         req: &CreateReviewRequest,
     ) -> Result<CreatedReview, Error> {
+        use ar_forge::ReviewHost as _;
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/{n}/reviews"))?;
-        json_post(&self.http, url, req).await
+        let ranges = req
+            .comments
+            .iter()
+            .any(|comment| extra_lines(comment).is_some())
+            && self.capabilities().await.multi_line_comments;
+        let review = ForgejoReview {
+            body: &req.body,
+            commit_id: &req.commit_id,
+            event: req.event,
+            comments: req
+                .comments
+                .iter()
+                .map(|comment| ForgejoComment {
+                    body: &comment.body,
+                    path: &comment.path,
+                    old_position: comment.old_position,
+                    new_position: comment.new_position,
+                    extra_lines_count: if ranges { extra_lines(comment) } else { None },
+                })
+                .collect(),
+        };
+        json_post(&self.http, url, &review).await
     }
 
     /// Register a webhook on a repository so it POSTs PR events to
@@ -1509,6 +1563,14 @@ struct ReviewPageLinks {
     last: Option<u32>,
 }
 
+/// Respect the default Forgejo limit of fifty additional lines.
+fn extra_lines(comment: &ar_forge::ReviewComment) -> Option<u32> {
+    comment
+        .new_line_end?
+        .checked_sub(comment.new_position?)
+        .filter(|count| (1..=50).contains(count))
+}
+
 /// Chronological order used by Forgejo for native inline review threads.
 #[inline]
 #[must_use = "ordering is absent when the comment has no valid creation time"]
@@ -1966,6 +2028,7 @@ mod tests {
                 path: "src/x.rs".into(),
                 body: "off-by-one?".into(),
                 old_position: None,
+                new_line_end: None,
                 new_position: Some(42),
             }],
         };

@@ -86,10 +86,19 @@ fn at_current_line(mut thread: Value, side: &str) -> Value {
         row.extend([
             ("diffSide".to_owned(), json!(side)),
             ("isOutdated".to_owned(), json!(false)),
-            ("line".to_owned(), json!(LINE)),
+            ("line".to_owned(), json!(LINE + 1)),
+            ("startLine".to_owned(), json!(LINE)),
         ]);
     }
     thread
+}
+
+fn historical_range(id: &str, comments: &Value, start: u32) -> Value {
+    let mut node = at_current_line(thread(id, false, comments), "RIGHT");
+    if let Some(row) = node.as_object_mut() {
+        row.insert("originalStartLine".to_owned(), json!(start));
+    }
+    node
 }
 
 fn threads(nodes: Vec<Value>, count: usize, next: Option<&str>) -> Value {
@@ -279,11 +288,11 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
     let historical_comment = |id: &str, parent: Option<&str>, line: Option<u32>, file: &str| {
         json!({"id": id, "body": BLOCKER, "author": {"__typename": "Bot", "databaseId": BOT_ID},
             "replyTo": parent.map(|parent_id| json!({"id": parent_id})),
-            "originalCommit": {"oid": ORIGINAL}, "originalLine": line, "path": file})
+            "originalCommit": {"oid": ORIGINAL}, "originalLine": line.map(|n| n.saturating_add(1)), "path": file})
     };
     let root = historical_comment("root", None, Some(ORIGINAL_LINE), "src/lib.rs");
     let comments = connection(vec![root], 1, None);
-    let mut outdated = at_current_line(thread("outdated", false, &comments), "RIGHT");
+    let mut outdated = historical_range("outdated", &comments, ORIGINAL_LINE);
     outdated
         .as_object_mut()
         .ok_or("outdated thread fixture")?
@@ -322,7 +331,7 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         threads(
             vec![
                 outdated,
-                at_current_line(thread("current", false, &comments), "RIGHT"),
+                historical_range("current", &comments, ORIGINAL_LINE),
                 at_current_line(thread("left", false, &comments), "LEFT"),
                 at_current_line(thread("missing", false, &missing), "RIGHT"),
                 at_current_line(thread("mismatched", false, &mismatched), "RIGHT"),
@@ -368,6 +377,7 @@ async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup()
         .and_then(Value::as_str)
         .ok_or("inventory query text")?;
     assert!(query.contains("originalCommit { oid } originalLine path"));
+    assert!(query.contains("path line diffSide startLine originalStartLine"));
     Ok(())
 }
 

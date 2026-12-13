@@ -1128,7 +1128,13 @@ fn t9_only_mapper_can_write_a_finding_marker() {
     };
     let request = output_to_review_request(
         &output,
-        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+        &ar_review::Posting::new(
+            "github",
+            "org/repo",
+            7,
+            "abcdef",
+            "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+x\n",
+        ),
     );
     assert!(!request.body.contains("<!--"), "model forged a body marker");
     assert!(request.body.contains(r"<\!-- auto-review:finding"));

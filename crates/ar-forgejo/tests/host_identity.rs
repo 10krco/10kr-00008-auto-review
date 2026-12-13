@@ -3,7 +3,7 @@
 use ar_forge::{HostCapabilities, ReviewHost};
 use ar_forgejo::Client;
 use serde_json::json;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[expect(
@@ -213,4 +213,61 @@ async fn failed_user_lookup_is_an_error() {
         .expect_err("401 must fail");
 
     assert!(error.message().contains("401"), "{error}");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public wire contract with mock server"
+)]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "JSON values are untyped fixture numbers"
+)]
+async fn native_ranges_require_capability_and_at_most_fifty_extra_lines() {
+    for (version, end, ranged) in [
+        ("15.0.1", 52, false),
+        ("16.0.0", 52, true),
+        ("16.0.0", 53, false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version":version})))
+            .mount(&server)
+            .await;
+        let comment = if ranged {
+            json!({"path":"x","body":"check","new_position":2,"extra_lines_count":50})
+        } else {
+            json!({"path":"x","body":"check","new_position":2})
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+            .and(body_json(json!({
+                "body":"review","event":"COMMENT","commit_id":"head","comments":[comment]
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"id":99,"state":"COMMENT"})),
+            )
+            .mount(&server)
+            .await;
+        let client = Client::new(&server.uri(), "tok").expect("client");
+        let request = ar_forge::CreateReviewRequest {
+            body: "review".into(),
+            event: ar_forge::ReviewEvent::Comment,
+            commit_id: "head".into(),
+            comments: vec![ar_forge::ReviewComment {
+                path: "x".into(),
+                body: "check".into(),
+                new_position: Some(2),
+                new_line_end: Some(end),
+                old_position: None,
+            }],
+        };
+        client
+            .create_review("o", "r", 7, &request)
+            .await
+            .expect("review matches Forgejo schema");
+    }
 }

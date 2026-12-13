@@ -1140,6 +1140,7 @@ impl ChatHandler<'_> {
                 path: patch.path.clone(),
                 body: format_suggestion_body(patch),
                 old_position: None,
+                new_line_end: None,
                 new_position: Some(patch.line),
             })
             .collect();

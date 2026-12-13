@@ -12,7 +12,10 @@
 
 use crate::ignored::{extract_diff_path, split_diff_sections};
 use crate::scope::file_edits;
+use alloc::borrow::Cow;
 use core::iter;
+use core::ops::RangeInclusive;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Default cap. Roughly ~25k tokens in worst-case English; well below
@@ -23,6 +26,63 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 100_000;
 /// verifier). Cheap-tier models often have
 /// 32K-token windows; 40 KiB stays comfortably inside.
 pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
+
+/// Inclusive postimage ranges kept separate even for adjacent hunks.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) struct RightSideRanges<'diff>(HashMap<Cow<'diff, str>, Vec<RangeInclusive<u32>>>);
+
+impl RightSideRanges<'_> {
+    /// Both endpoints must fit in the same hunk of this file.
+    pub(super) fn contains(&self, finding: &ar_prompts::ReviewFinding) -> bool {
+        self.0.get(finding.path.as_str()).is_some_and(|ranges| {
+            ranges.iter().any(|range| {
+                range.contains(&finding.line_start)
+                    && range.contains(&finding.line_end.unwrap_or(finding.line_start))
+            })
+        })
+    }
+}
+
+/// Index the right side of a unified diff without expanding declared line counts.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn right_side_ranges(diff: &str) -> RightSideRanges<'_> {
+    let mut files = HashMap::new();
+    for section in split_diff_sections(diff) {
+        if let Some(path) = extract_diff_path(section) {
+            // Preserve the newline of a suppressed blank context line before the next hunk.
+            let ranges = section
+                .split_inclusive("\n@@ ")
+                .skip(1)
+                .filter_map(right_hunk)
+                .collect();
+            files.insert(path, ranges);
+        }
+    }
+    RightSideRanges(files)
+}
+
+/// A truncated patch can contain fewer lines than the hunk header advertises.
+fn right_hunk(hunk: &str) -> Option<RangeInclusive<u32>> {
+    let (header, body) = hunk.split_once('\n')?;
+    let (_, coordinates) = header.split_once(" +")?;
+    let (range, _) = coordinates.split_once(" @@")?;
+    let (start_text, count_text) = range.split_once(',').unwrap_or((range, "1"));
+    let start = start_text.parse::<u32>().ok()?;
+    let declared = count_text.parse::<u32>().ok()?;
+    let actual = body
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with(['+', '-', ' ', '\\']))
+        .filter(|line| line.is_empty() || line.starts_with(['+', ' ']))
+        .count();
+    let count = declared.min(u32::try_from(actual).ok()?);
+    Some(start..=start.checked_add(count.checked_sub(1)?)?)
+}
 
 /// Collect at most three consecutive lines on the posted side, including context.
 /// A patch may end mid-range. Only the new side can use the head checkout.
@@ -205,6 +265,13 @@ fn truncate_flat(diff: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn right_side_ranges_keep_context_but_exclude_deletions_and_missing_lines() {
+        let patch = "diff --git a/x b/x\n@@ -1,2 +1,2 @@ foo\n-old\n+new\n context\n@@ -4 +3,0 @@\n-gone\n@@ -9 +8 @@\n+added\n@@ -10 +10,3 @@\n+partial\n";
+        let ranges = super::right_side_ranges(patch);
+        assert_eq!(ranges.0.get("x"), Some(&vec![1..=2, 8..=8, 10..=10]));
+    }
+
     use super::*;
 
     #[test]
