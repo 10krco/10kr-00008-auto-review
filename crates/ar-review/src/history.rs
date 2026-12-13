@@ -28,6 +28,8 @@ enum State {
 
 /// A prior occurrence while reconciling successive review submissions.
 struct Occurrence<'body> {
+    /// The host supplies a current line independently of the stored marker.
+    has_host_line: bool,
     /// Fingerprints and original comment.
     marker: Marker<'body>,
     /// Position and outcome.
@@ -382,11 +384,10 @@ pub(super) async fn load(
                 }),
             });
         let report = positioned_report(comment, &marker, stored);
-        let line = report.line;
-        let end = report.end;
-        let position = (marker.anchor, marker.text, line, end.or(line));
+        let position = (marker.anchor, marker.text);
         by_id.insert(comment.id, position);
         let next = Occurrence {
+            has_host_line: comment.line.is_some(),
             marker,
             report,
             review: comment
@@ -394,19 +395,12 @@ pub(super) async fn load(
                 .or_else(|| stored.map(|row| row.review_id)),
         };
         let siblings = positions.entry(position).or_default();
-        if let Some(index) = repost_index(siblings, &next) {
+        if let Some(index) =
+            repost_index(siblings, &next).or_else(|| outage_predecessor(siblings, &next))
+        {
             siblings.remove(index);
-            siblings.push(next);
-            continue;
         }
-        if next.marker.history_unavailable && next.marker.predecessor.is_none() && line.is_some() {
-            if let Some(unknown) =
-                positions.get_mut(&(next.marker.anchor, next.marker.text, None, None))
-            {
-                reconcile_positionless(unknown, &next);
-            }
-        }
-        positions.entry(position).or_default().push(next);
+        siblings.push(next);
     }
     let mut current: Vec<_> = positions.into_values().flatten().collect();
     current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
@@ -479,20 +473,22 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
         .push(report);
 }
 
-/// Only a unique prose match can link an outage repost to an older
-/// report for which neither the host nor the store supplies a line.
-fn reconcile_positionless(unknown: &mut Vec<Occurrence<'_>>, next: &Occurrence<'_>) {
+/// A stored range or original marker may be stale after a push.
+/// For outage reposts, accept a unique matching message when no
+/// current host line contradicts it and no exact range matched.
+fn outage_predecessor(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<usize> {
+    if !next.marker.history_unavailable || next.marker.predecessor.is_some() {
+        return None;
+    }
     let message = message_text(next.marker.content);
-    let mut matches = unknown.iter().enumerate().filter(|&(_, prior)| {
-        (next.review.is_none() || prior.review != next.review)
+    let mut matches = siblings.iter().enumerate().filter(|&(_, prior)| {
+        !prior.has_host_line
+            && (next.review.is_none() || prior.review != next.review)
             && !message.is_empty()
             && message_text(prior.marker.content) == message
     });
-    if let Some((index, _)) = matches.next() {
-        if matches.next().is_none() {
-            unknown.remove(index);
-        }
-    }
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 /// Infer a legacy repost only for the same fingerprints and location.
@@ -510,6 +506,12 @@ fn repost_index(siblings: &[Occurrence<'_>], next: &Occurrence<'_>) -> Option<us
             .iter()
             .enumerate()
             .filter_map(|(index, prior)| {
+                if prior.report.line != next.report.line
+                    || prior.report.end.or(prior.report.line)
+                        != next.report.end.or(next.report.line)
+                {
+                    return None;
+                }
                 let same_review = next.review.is_some() && next.review == prior.review;
                 let same_id = prior.marker.id == next.marker.id;
                 // Equal fingerprints alone do not prove a repost. Legacy

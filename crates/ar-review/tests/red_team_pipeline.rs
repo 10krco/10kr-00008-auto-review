@@ -3323,7 +3323,8 @@ fn guideline_files_strict_settings() {
 )]
 async fn repeated_findings_reconcile_reposts_after_an_outage() {
     let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
-    for positionless in [false, true] {
+    for (positionless, moved) in [(false, false), (true, false), (false, true)] {
+        let line = if moved { 2 } else { 1 };
         let (initial, first, _, _) = submit_candidates("", vec![candidate(1)]).await;
         let mut host = with_inline(
             "bot",
@@ -3346,9 +3347,13 @@ async fn repeated_findings_reconcile_reposts_after_an_outage() {
                 original.id, original.fp_anchor, original.fp_text
             );
         }
+        if moved {
+            host.inline.first_mut().expect("original").line = None;
+            host.duplicate_lines = true;
+        }
         host.unavailable_on_head = Some("new-head");
         let (mut recovered, second, _, _) =
-            submit_with_history("", vec![candidate(1)], host, None).await;
+            submit_with_history("", vec![candidate(line)], host, None).await;
         assert_ne!(
             first.posted.first().expect("original").id,
             second.posted.first().expect("outage").id
@@ -3365,6 +3370,9 @@ async fn repeated_findings_reconcile_reposts_after_an_outage() {
             .body;
         let mut repost = with_inline("bot", body, Some(2)).inline.remove(0);
         repost.id = 2;
+        if moved {
+            repost.line = None;
+        }
         recovered.inline.push(repost);
         let (result, outcome, _, _) =
             submit_with_history("", vec![candidate(1), candidate(2)], recovered, None).await;
@@ -3378,7 +3386,7 @@ async fn repeated_findings_reconcile_reposts_after_an_outage() {
                 .comments
                 .remove(0)
                 .new_position,
-            Some(2)
+            Some(if moved { 1 } else { 2 })
         );
     }
 }
