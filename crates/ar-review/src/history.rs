@@ -227,14 +227,18 @@ pub(super) async fn load(
             .or_insert(true);
         reports.push((comment, marker));
     }
-    let retired: HashSet<_> = reports
-        .iter()
-        .filter_map(|entry| entry.1.predecessor.filter(|id| *id < entry.0.id))
-        .collect();
-    let mut positions = HashMap::new();
+    let mut positions: HashMap<_, Vec<Occurrence<'_>>> = HashMap::new();
+    let mut by_id = HashMap::new();
     for (comment, marker) in reports.into_iter().rev() {
-        if retired.contains(&comment.id) {
-            continue;
+        // Replay in order so the linked predecessor first supersedes its
+        // own legacy reports, even when the successor has moved.
+        if let Some(previous) = marker.predecessor {
+            if let Some(siblings) = by_id
+                .remove(&previous)
+                .and_then(|key| positions.get_mut(&key))
+            {
+                siblings.retain(|entry| entry.report.id != previous);
+            }
         }
         // Repeated runs on the same head can reuse the same finding id.
         // Without a host review id, only an unambiguous row can decide state.
@@ -261,7 +265,8 @@ pub(super) async fn load(
             line: comment.line,
             state,
         };
-        let position = (marker.anchor, comment.line, comment.line_end);
+        let position = (marker.anchor, marker.text, comment.line, comment.line_end);
+        by_id.insert(comment.id, position);
         let siblings = positions.entry(position).or_insert_with(Vec::new);
         record_occurrence(
             siblings,
@@ -309,25 +314,16 @@ fn index_report(history: &mut History, occurrence: Occurrence<'_>) {
         .push(report);
 }
 
-/// Replace only the occurrence reposted by a later review. Prefer an
-/// unchanged title, then a previously retired finding at this location.
+/// Infer a legacy repost only for the same fingerprints and location.
+/// Distinct siblings can share an anchor even without host review IDs.
 fn record_occurrence<'body>(siblings: &mut Vec<Occurrence<'body>>, next: Occurrence<'body>) {
-    // A linked repost has already retired its exact predecessor.
-    if next.marker.predecessor.is_some() {
-        siblings.push(next);
-        return;
-    }
-    let previous = siblings
-        .iter()
-        .enumerate()
-        .filter(|entry| next.review.is_none() || entry.1.review != next.review)
-        .filter(|entry| {
-            entry.1.marker.text == next.marker.text || !matches!(entry.1.report.state, State::Open)
-        })
-        .max_by_key(|entry| (entry.1.marker.text == next.marker.text, entry.1.report.id))
-        .map(|entry| entry.0);
-    if let Some(index) = previous {
-        siblings.swap_remove(index);
+    if next.marker.predecessor.is_none() {
+        if let Some(index) = siblings
+            .iter()
+            .rposition(|prior| next.review.is_none() || prior.review != next.review)
+        {
+            siblings.remove(index);
+        }
     }
     siblings.push(next);
 }

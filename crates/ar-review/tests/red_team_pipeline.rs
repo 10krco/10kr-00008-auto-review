@@ -2591,3 +2591,95 @@ async fn repeated_findings_prioritize_the_original_position() {
         Some(2)
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "an addressed sibling without host review IDs"
+)]
+async fn repeated_findings_preserve_unknown_review_siblings() {
+    const LINE: u32 = 1;
+    let candidate = |title: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":title,"message":title});
+    let findings = vec![candidate("Alpha"), candidate("Beta")];
+    let (initial, _, _, _) = submit_candidates("", findings.clone()).await;
+    let mut comments = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let fixed = format!(
+        "\u{2705} **Addressed in abc1234**\n\n{}",
+        comments.remove(0).body
+    );
+    let mut host = with_inline("bot", fixed, None);
+    let mut sibling = with_inline("bot", comments.remove(0).body, None)
+        .inline
+        .remove(0);
+    sibling.id = 2;
+    host.inline.push(sibling);
+    let (result, outcome, _, _) = submit_with_history("", findings, host, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert!(posted.first().expect("repost").body.contains("reappeared"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "legacy repost preceding a linked recurrence"
+)]
+async fn repeated_findings_preserve_legacy_chains() {
+    let candidate = |line: u32| serde_json::json!({"path":"src/lib.rs","line_start":line,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, _, _, _) = submit_candidates("", vec![candidate(1)]).await;
+    let original = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let fixed = format!("\u{2705} **Addressed in abc1234**\n\n{original}");
+    let mut prior = with_inline("bot", original, Some(1));
+    let mut second = with_inline("bot", fixed, Some(2)).inline.remove(0);
+    second.id = 2;
+    prior.inline.push(second);
+    let mut replay = RecordingHost {
+        inline: prior.inline.clone(),
+        duplicate_lines: true,
+        ..RecordingHost::default()
+    };
+    let (third_host, _, _, _) = submit_with_history("", vec![candidate(1)], prior, None).await;
+    let replaced = third_host
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let mut third = with_inline("bot", replaced, Some(3)).inline.remove(0);
+    third.id = 3;
+    replay.inline.push(third);
+    let (result, outcome, _, _) =
+        submit_with_history("", vec![candidate(1), candidate(2)], replay, None).await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let posted = result
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(
+        posted.first().expect("new occurrence").new_position,
+        Some(2)
+    );
+}
