@@ -228,6 +228,7 @@ mod tests {
 
     fn finding(i: u32) -> ReviewFinding {
         ReviewFinding {
+            original_message: None,
             path: format!("f{i}.rs"),
             line_start: i,
             side: FindingSide::New,

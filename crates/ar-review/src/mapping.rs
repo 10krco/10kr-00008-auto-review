@@ -316,15 +316,11 @@ pub(super) fn map_review_with_evidence(
     for finding in &out.findings {
         let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
             .then_some((finding.path.as_str(), finding.side, finding.line_start));
-        // An ellipsis may hide the only difference between two messages.
-        // In that case deduplicate only exact matches, including title and location.
-        let shortened = finding.message.ends_with('\u{2026}').then_some(finding);
-        let key = (
-            finding.severity,
-            finding.message.as_str(),
-            anchor,
-            shortened,
-        );
+        let message = finding
+            .original_message
+            .as_deref()
+            .unwrap_or(&finding.message);
+        let key = (finding.severity, message, anchor);
         if seen_findings.contains(&key) {
             continue;
         }
@@ -489,7 +485,7 @@ fn append_summary_findings(
         if summary.len() >= REVIEW_BODY_MAX_BYTES {
             break;
         }
-        let path = single_line(&finding.path).replace("<!--", r"<\!--");
+        let path = display_path(&finding.path).replace("<!--", r"<\!--");
         let line = finding.line_start;
         let location = if line == 0 {
             path
@@ -647,6 +643,18 @@ fn sanitize_title(raw: &str) -> String {
     let mut title = single_line(raw);
     shorten_title(&mut title);
     title
+}
+
+/// Preserve the summary path budget independently of the headline limit.
+fn display_path(raw: &str) -> String {
+    const LIMIT: usize = 120;
+    let path = single_line(raw);
+    if path.len() <= LIMIT {
+        return path;
+    }
+    let budget = LIMIT.saturating_sub('\u{2026}'.len_utf8());
+    let prefix = char_boundary_prefix(&path, budget).trim_end();
+    format!("{prefix}\u{2026}")
 }
 
 /// Keep paths and headlines on one line in the review body.
@@ -857,6 +865,7 @@ mod tests {
 
     fn finding(severity: ReviewSeverity, line_start: u32, line_end: Option<u32>) -> ReviewFinding {
         ReviewFinding {
+            original_message: None,
             path: "src/x.rs".into(),
             line_start,
             side: FindingSide::New,
@@ -1180,6 +1189,7 @@ mod tests {
     fn oversized_finding_message_is_truncated() {
         let huge = "x".repeat(20_000);
         let finding = ReviewFinding {
+            original_message: None,
             path: "src/x.rs".into(),
             line_start: 1,
             side: FindingSide::New,

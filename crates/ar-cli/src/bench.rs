@@ -1557,6 +1557,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![
                 ReviewFinding {
+                    original_message: None,
                     path: "src/auth.rs".into(),
                     line_start: 42,
                     side: FindingSide::New,
@@ -1567,6 +1568,7 @@ mod tests {
                     category: ar_prompts::FindingCategory::Correctness,
                 },
                 ReviewFinding {
+                    original_message: None,
                     path: "src/util.rs".into(),
                     line_start: 7,
                     side: FindingSide::New,
@@ -1611,6 +1613,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![
                 ReviewFinding {
+                    original_message: None,
                     path: "x.rs".into(),
                     line_start: 1,
                     side: FindingSide::New,
@@ -1621,6 +1624,7 @@ mod tests {
                     category: ar_prompts::FindingCategory::Correctness,
                 },
                 ReviewFinding {
+                    original_message: None,
                     path: "x.rs".into(),
                     line_start: 1,
                     side: FindingSide::New,

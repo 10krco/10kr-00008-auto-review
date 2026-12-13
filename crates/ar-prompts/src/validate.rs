@@ -1,4 +1,5 @@
 use crate::types::ReviewOutput;
+use core::mem::replace;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
@@ -48,7 +49,11 @@ pub fn with_truncation_count(json: &str) -> Result<(ReviewOutput, usize), Valida
     let mut count: usize = 0;
     for finding in &mut output.findings {
         let title = shorten_title(&mut finding.title);
-        let message = shorten_message(&mut finding.message);
+        let mut display = finding.message.clone();
+        let message = shorten_message(&mut display);
+        if message {
+            finding.original_message = Some(replace(&mut finding.message, display));
+        }
         if title || message {
             count = count.saturating_add(1);
         }

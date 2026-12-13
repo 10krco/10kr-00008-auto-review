@@ -2208,6 +2208,7 @@ mod tests {
 
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
+            original_message: None,
             path: path.into(),
             line_start: 1,
             side: FindingSide::New,

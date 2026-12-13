@@ -50,6 +50,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
         mermaid: String::new(),
         findings: vec![
             ReviewFinding {
+                original_message: None,
                 path: "src/first.rs".into(),
                 line_start: 12,
                 side: FindingSide::New,
@@ -60,6 +61,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
                 category: ar_prompts::FindingCategory::Correctness,
             },
             ReviewFinding {
+                original_message: None,
                 path: "src/first.rs".into(),
                 line_start: 34,
                 side: FindingSide::New,
