@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
 /// Source of an automated verdict.
-#[derive(Clone, Copy, Debug, sqlx::Type)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
 pub enum EvaluationSource {
     Deterministic,
@@ -13,7 +13,7 @@ pub enum EvaluationSource {
 }
 
 /// Supported feedback replies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
 pub enum FeedbackVerb {
     Addressed,
@@ -35,7 +35,7 @@ impl FeedbackVerb {
 }
 
 /// Automated verdicts. Human dismissals require a feedback record.
-#[derive(Clone, Copy, Debug, sqlx::Type)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
 pub enum Verdict {
     Addressed,
@@ -45,7 +45,7 @@ pub enum Verdict {
 }
 
 /// Automatic assessment. Feedback is written separately.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "cross-crate callers construct the complete input by name"
@@ -60,7 +60,7 @@ pub struct Evaluation {
 }
 
 /// A human reply and its provenance.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "cross-crate callers construct the complete input by name"
@@ -75,7 +75,7 @@ pub struct Feedback {
 }
 
 /// One inline finding as submitted, before any evaluation.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, sqlx::FromRow)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "cross-crate callers construct the complete input by name"
@@ -105,7 +105,7 @@ pub struct FindingKey {
 }
 
 /// Provider-scoped pull request identity.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, sqlx::FromRow)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "cross-crate callers construct the complete input by name"
@@ -118,7 +118,7 @@ pub struct FindingPr {
 }
 
 /// Usage and posting metadata for a single successful review.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "cross-crate callers construct the complete input by name"
@@ -138,7 +138,7 @@ pub struct ReviewRun {
 }
 
 /// Posted identity, review context and the current evaluation.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, sqlx::FromRow)]
 #[non_exhaustive]
 pub struct StoredFinding {
     pub comment_id: Option<u64>,
