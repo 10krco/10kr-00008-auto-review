@@ -301,7 +301,22 @@ impl FindingStore for DynamoDbFindingStore {
     #[inline]
     async fn record_findings(&self, run: &ReviewRun, findings: &[Finding]) -> Result<(), Error> {
         let base = prefix(&run.pr);
-        let run_key = format!("{base}RUN#{}", run.review_id);
+        let Some(review_id) = run.review_id else {
+            if !findings.is_empty() {
+                return Err(invalid(()));
+            }
+            return self
+                .edit(&run.pr, None, |rows| {
+                    let version = revision(rows, &run.pr).0.saturating_add(1);
+                    rows.insert(
+                        format!("{base}RUN#summary#{version}"),
+                        Item::Run(run.clone(), Phase::Published(version)),
+                    );
+                    Ok(())
+                })
+                .await;
+        };
+        let run_key = format!("{base}RUN#{review_id}");
         let digest: [u8; 32] =
             Sha256::digest(serde_json::to_vec(&(run, findings)).map_err(invalid)?).into();
         let mut started = false;
@@ -336,11 +351,8 @@ impl FindingStore for DynamoDbFindingStore {
                         else {
                             return Err(invalid(()));
                         };
-                        if !group
-                            .iter()
-                            .any(|entry| entry.row.review_id == run.review_id)
-                        {
-                            group.push(pending(run, finding, position));
+                        if !group.iter().any(|entry| entry.row.review_id == review_id) {
+                            group.push(pending(run, review_id, finding, position));
                         }
                     }
                     let phase = if end == findings.len() {
@@ -564,11 +576,11 @@ fn spent(rows: &Rows) -> usize {
 }
 
 /// Keep a retention index in the same transaction as its run.
-fn retention_index(run: &ReviewRun) -> Result<(String, String), Error> {
+fn retention_index(run: &ReviewRun, sk: &str) -> Result<(String, String), Error> {
     let pr = &run.pr;
-    let scope = format!("{}#{}", partition(pr), prefix(pr));
+    let scope = partition(pr);
     let data = serde_json::to_string(pr).map_err(invalid)?;
-    Ok((format!("{scope}RUN#{}", run.review_id), data))
+    Ok((format!("{scope}#{sk}"), data))
 }
 
 /// Diff individual items. Compare the entire previous value on every write,
@@ -588,7 +600,7 @@ fn diff(
             continue;
         }
         if let (None, Item::Run(run, _)) = (before.as_ref(), value) {
-            let (index_sk, data) = retention_index(run)?;
+            let (index_sk, data) = retention_index(run, sk)?;
             changes.push(Change {
                 pk: "RUNS".into(),
                 sk: index_sk,
@@ -605,7 +617,7 @@ fn diff(
     }
     for (sk, before) in old {
         if let Item::Run(run, _) = serde_json::from_str(&before).map_err(invalid)? {
-            let (index_sk, data) = retention_index(&run)?;
+            let (index_sk, data) = retention_index(&run, &sk)?;
             changes.push(Change {
                 pk: "RUNS".into(),
                 sk: index_sk,
@@ -624,14 +636,14 @@ fn diff(
 }
 
 /// Start a new posting without inheriting an earlier review's feedback.
-fn pending(run: &ReviewRun, finding: &Finding, position: usize) -> Posting {
+fn pending(run: &ReviewRun, review_id: u64, finding: &Finding, position: usize) -> Posting {
     Posting {
         position,
         winner: None,
         slots: BTreeMap::new(),
         row: StoredFinding {
             pr: run.pr.clone(),
-            review_id: run.review_id,
+            review_id,
             posted_at: run.posted_at,
             head_sha: run.head_sha.clone(),
             finding: finding.clone(),
@@ -797,7 +809,10 @@ fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, E
         return Ok(Some(false));
     }
     *phase = Phase::Deleting;
-    let id = run.review_id;
+    let Some(id) = run.review_id else {
+        rows.remove(sk);
+        return Ok(Some(true));
+    };
     let mut count: usize = 0;
     rows.retain(|_, item| {
         if count >= BATCH {

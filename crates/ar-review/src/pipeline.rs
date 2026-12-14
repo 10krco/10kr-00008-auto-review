@@ -26,10 +26,7 @@ use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
-use ar_forge::{
-    ChangedFile, CreateReviewRequest, CreatedReview, PrReviewComment, PullReviewSummary,
-    ReviewEvent,
-};
+use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -98,7 +95,8 @@ pub struct ReviewOutcome {
     pub notes: usize,
     /// Inline findings after filtering and deduplication, in submission order.
     pub posted: Vec<PostedFinding>,
-    pub review_id: u64,
+    /// Absent when only the persistent summary was updated.
+    pub review_id: Option<u64>,
     /// Candidates discarded by category, excluded from posted and verifier counts.
     pub suppressed_count: usize,
     /// Generated findings shortened before filtering, counted once per finding.
@@ -907,7 +905,7 @@ async fn prior_discussion(
     args: &ReviewArgs<'_>,
     bot: &str,
     store: Option<&dyn ar_index::FindingStore>,
-) -> (String, Option<u64>, History) {
+) -> (String, Option<PullReviewSummary>, History) {
     let (reviews, complete) = match args
         .host
         .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
@@ -940,10 +938,7 @@ async fn prior_discussion(
             Vec::new()
         }
     };
-    let prior = latest_bot_review(reviews, bot)
-        .filter(|_| complete)
-        .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
-        .map(|review| review.id);
+    let prior = latest_bot_review(reviews, bot).filter(|_| complete);
     let history = history::load(args, bot, store).await;
     let mut discussion = render_prior_pr_discussion(&comments);
     history.add_titles(&mut discussion);
@@ -1043,7 +1038,20 @@ async fn post_summary(args: &ReviewArgs<'_>, bot: &str, body: &str) -> Option<u6
 }
 
 /// Distinguish concurrent attempts even when they review the same commit.
-fn pending_notice(target: &SummaryTarget) -> String {
+fn pending_notice(
+    target: &SummaryTarget,
+    args: &ReviewArgs<'_>,
+    req: &CreateReviewRequest,
+    prior: Option<&PullReviewSummary>,
+) -> String {
+    if !needs_review(
+        req.event,
+        prior.map(|review| review.state.as_str()),
+        !req.comments.is_empty(),
+        title_has_marker(args.pr_title) || body_has_section(args.pr_body),
+    ) {
+        return String::new();
+    }
     if matches!(target, SummaryTarget::Review) {
         tracing::warn!("summary history unconfirmed, keeping review self-contained");
         return String::new();
@@ -1082,6 +1090,18 @@ async fn reconcile_summary(
     }
 }
 
+/// Compare the final policy event with the host-normalized decision.
+fn needs_review(event: ReviewEvent, prior: Option<&str>, inline: bool, marked: bool) -> bool {
+    let state = match event {
+        ReviewEvent::Approved if marked => return true,
+        ReviewEvent::Approved => "APPROVED",
+        ReviewEvent::Comment => "COMMENT",
+        ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        ReviewEvent::Pending => return true,
+    };
+    inline || prior.is_none_or(|old| !old.eq_ignore_ascii_case(state))
+}
+
 /// Keep provisional findings distinguishable until the forge accepts the review.
 async fn submit_with_summary(
     args: &ReviewArgs<'_>,
@@ -1091,7 +1111,7 @@ async fn submit_with_summary(
     blocker: Option<&PrMetadataValidation>,
     pending: &str,
     notice: &str,
-) -> Result<CreatedReview, ReviewError> {
+) -> Result<Option<u64>, ReviewError> {
     let publication = match target {
         SummaryTarget::Conversation(previous) => {
             publish_summary(args, bot, previous.as_ref(), pending)
@@ -1107,11 +1127,16 @@ async fn submit_with_summary(
             .and_then(|body| body.strip_prefix(notice))
             .unwrap_or(pending);
         details.clone_into(&mut req.body);
-        return Ok(args
-            .host
-            .create_review(args.owner, args.repo, args.pr_number, req)
-            .await?);
+        return Ok(Some(
+            args.host
+                .create_review(args.owner, args.repo, args.pr_number, req)
+                .await?
+                .id,
+        ));
     };
+    if notice.is_empty() {
+        return Ok(None);
+    }
     req.body = review_verdict(&req.body, Some(id), blocker);
     let result = args
         .host
@@ -1119,7 +1144,7 @@ async fn submit_with_summary(
         .await;
     if result.as_ref().is_err_and(|error| !error.review_rejected()) {
         // The forge may have accepted the review before the response was lost.
-        return Ok(result?);
+        return Ok(Some(result?.id));
     }
     let replacement = if result.is_ok() {
         pending.replacen(notice, "", 1)
@@ -1132,7 +1157,7 @@ async fn submit_with_summary(
             )
     };
     reconcile_summary(args, bot, id, pending, &replacement).await;
-    Ok(result?)
+    Ok(Some(result?.id))
 }
 
 /// Build the cost footer unless `AR_REVIEW_COST_FOOTER`
@@ -1251,7 +1276,7 @@ pub async fn review_pull_request_with_increment(
 /// Keep blocking events intact. Only trusted policy can promote a comment.
 async fn apply_approval(
     args: &ReviewArgs<'_>,
-    reviewer: (&str, Option<u64>),
+    reviewer: (&str, Option<&PullReviewSummary>),
     mode: Mode,
     recommendation: MergeRecommendation,
     request: &mut CreateReviewRequest,
@@ -1296,7 +1321,11 @@ async fn apply_approval(
         _ => Decision::NotEligible,
     };
 
-    let (bot, Some(review_id)) = reviewer else {
+    let (bot, prior) = reviewer;
+    let Some(review_id) = prior
+        .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
+        .map(|review| review.id)
+    else {
         return comment;
     };
     let dismissal = try_dismiss(
@@ -1485,27 +1514,26 @@ pub async fn review_pull_request_with_history(
         (&config_advisory, inputs, policy),
     );
     let guard = publication_lock(&args).lock_owned().await;
-    let summary_id = summary_target(&args, &bot_login).await;
-    let decision = apply_approval(&args, (&bot_login, prior), policy.mode, rec, &mut req).await;
+    let reviewer = (&*bot_login, prior.as_ref());
+    let target = summary_target(&args, &bot_login).await;
+    let decision = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
-    let notice = pending_notice(&summary_id);
+    let notice = pending_notice(&target, &args, &req, reviewer.1);
     let verdict = review_verdict(&req.body, None, blocker);
     let (body, mut findings) = summary::render(
         &output, &verdict, profile, suppressed, mapped, &footer, &notice,
     );
-    let created = submit_with_summary(
-        &args, &bot_login, summary_id, &mut req, blocker, &body, &notice,
-    )
-    .await?;
+    let review_id =
+        submit_with_summary(&args, &bot_login, target, &mut req, blocker, &body, &notice).await?;
     drop(guard);
-    bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
+    bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
 
     Ok(review_outcome(
-        created.id,
+        review_id,
         (policy.mode, decision),
         labels.deduplicated.len(),
         findings,
@@ -1530,12 +1558,15 @@ fn log_review_target(args: &ReviewArgs<'_>) {
 async fn bind_comment_ids(
     args: &ReviewArgs<'_>,
     bot_login: &str,
-    review_id: u64,
+    submitted: Option<u64>,
     posted: &mut [PostedFinding],
 ) {
     use core::time::Duration;
     use tokio::time::timeout;
 
+    let Some(review_id) = submitted else {
+        return;
+    };
     let bot = bot_login.trim();
     if posted.is_empty() || bot.is_empty() {
         return;
@@ -1573,7 +1604,7 @@ async fn bind_comment_ids(
 
 /// Carry the submitted review counts and usage to the orchestrator.
 fn review_outcome(
-    review_id: u64,
+    review_id: Option<u64>,
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
@@ -2131,7 +2162,7 @@ mod tests {
         .await
         .expect("review through fake host");
 
-        assert_eq!(outcome.review_id, 42);
+        assert_eq!(outcome.review_id, Some(42));
         let posted = host.posted_reviews.lock().unwrap();
         assert_eq!(posted.len(), 1);
         posted[0].clone()
@@ -2324,7 +2355,7 @@ mod tests {
         .await
         .expect("post provider-neutral review");
 
-        assert_eq!(outcome.review_id, 42);
+        assert_eq!(outcome.review_id, Some(42));
         assert_eq!(reasoner.seen_count(), 1);
         assert_eq!(verifier.seen_count(), 1);
         let generation = reasoner.prompt_transcript();
@@ -3030,7 +3061,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1234);
+        assert_eq!(outcome.review_id, Some(1234));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3140,7 +3171,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1235);
+        assert_eq!(outcome.review_id, Some(1235));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3260,7 +3291,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1243);
+        assert_eq!(outcome.review_id, Some(1243));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3383,7 +3414,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1244);
+        assert_eq!(outcome.review_id, Some(1244));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3508,7 +3539,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1245);
+        assert_eq!(outcome.review_id, Some(1245));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3625,7 +3656,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1249);
+        assert_eq!(outcome.review_id, Some(1249));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3743,7 +3774,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1247);
+        assert_eq!(outcome.review_id, Some(1247));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3861,7 +3892,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1248);
+        assert_eq!(outcome.review_id, Some(1248));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -3978,7 +4009,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1246);
+        assert_eq!(outcome.review_id, Some(1246));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -4100,7 +4131,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1247);
+        assert_eq!(outcome.review_id, Some(1247));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -4217,7 +4248,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1248);
+        assert_eq!(outcome.review_id, Some(1248));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -4827,7 +4858,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1244);
+        assert_eq!(outcome.review_id, Some(1244));
         assert_eq!(outcome.findings_count, 0);
         assert_eq!(
             cheap.seen_count(),
@@ -4951,7 +4982,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1245);
+        assert_eq!(outcome.review_id, Some(1245));
         assert_eq!(outcome.findings_count, 0);
         assert_eq!(cheap.seen_count(), 1, "metadata gate remains enabled");
 
@@ -5071,7 +5102,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1246);
+        assert_eq!(outcome.review_id, Some(1246));
         assert_eq!(outcome.findings_count, 0);
         assert_eq!(cheap.seen_count(), 1, "metadata gate remains enabled");
 
@@ -5209,7 +5240,7 @@ mod tests {
         .await
         .expect("review ok");
 
-        assert_eq!(outcome.review_id, 1236);
+        assert_eq!(outcome.review_id, Some(1236));
         assert_eq!(outcome.findings_count, 0);
 
         let received = server.received_requests().await.expect("requests");
@@ -6680,5 +6711,33 @@ mod tests {
         assert!(body.contains("Merge recommendation: Changes requested"));
         assert!(body.contains("#issuecomment-887"));
         assert!(body.contains("PR metadata quality: failed"));
+    }
+    #[test]
+    fn review_submission_truth_table() {
+        for (event, state) in [
+            (ReviewEvent::Approved, "approved"),
+            (ReviewEvent::Comment, "COMMENT"),
+            (ReviewEvent::RequestChanges, "REQUEST_CHANGES"),
+        ] {
+            for prior in [
+                None,
+                Some("approved"),
+                Some("COMMENT"),
+                Some("REQUEST_CHANGES"),
+                Some("DISMISSED"),
+            ] {
+                for (inline, marked) in [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let expected = inline
+                        || prior != Some(state)
+                        || (marked && event == ReviewEvent::Approved);
+                    assert_eq!(
+                        needs_review(event, prior, inline, marked),
+                        expected,
+                        "{event:?} {prior:?} {inline} {marked}"
+                    );
+                }
+            }
+        }
     }
 }

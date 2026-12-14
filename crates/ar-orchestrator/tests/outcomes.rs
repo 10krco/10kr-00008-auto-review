@@ -295,7 +295,7 @@ async fn populate_with(
             repo: "r".into(),
             pr_number: 1,
         },
-        review_id: 1,
+        review_id: Some(1),
         head_sha: "first".into(),
         posted_at: 10,
         incremental: false,
@@ -353,7 +353,7 @@ async fn populate_with(
         (17, "short"),
         (18, "capped"),
     ] {
-        run.review_id = id;
+        run.review_id = Some(id);
         run.head_sha = head.into();
         run.posted_at = id.cast_signed().saturating_add(10);
         if matches!(head, "missing" | "capped" | "lost") {
@@ -965,7 +965,7 @@ async fn judge_persists_each_batch() -> Result<(), Box<dyn Error>> {
             repo: "r".into(),
             pr_number: 1,
         },
-        review_id: 100,
+        review_id: Some(100),
         head_sha: "first".into(),
         posted_at: 100,
         incremental: false,

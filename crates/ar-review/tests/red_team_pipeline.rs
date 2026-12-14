@@ -133,6 +133,7 @@ struct RecordingHost {
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
     prior: Vec<ar_forge::PrReviewComment>,
+    prior_event: Option<&'static str>,
     refuse_edit: bool,
     rejection: Option<Rejection>,
     scenario: DiffScenario,
@@ -444,14 +445,14 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
-        if self.stale.is_some() {
+        if self.stale.is_some() || self.prior_event.is_some() {
             return Ok(vec![ar_forge::PullReviewSummary {
                 body: String::new(),
                 comments_count: Some(0),
                 commit_id: None,
                 dismissed: false,
                 id: 22,
-                state: "REQUEST_CHANGES".to_owned(),
+                state: self.prior_event.unwrap_or("REQUEST_CHANGES").to_owned(),
                 user: ar_forge::PrReviewCommentUser {
                     is_bot: true,
                     login: "bot".to_owned(),
@@ -2780,7 +2781,7 @@ fn prior_run() -> ReviewRun {
             repo: "repo".into(),
             pr_number: 7,
         },
-        review_id: 1,
+        review_id: Some(1),
         head_sha: "head".into(),
         posted_at: 10,
         incremental: false,
@@ -3630,7 +3631,7 @@ async fn repeated_findings_disambiguate_legacy_heads_with_stored_ranges() {
                 ..judge_finding("src/lib.rs")
             };
             let run = ReviewRun {
-                review_id,
+                review_id: Some(review_id),
                 head_sha: format!("head-{review_id}"),
                 ..prior_run()
             };
@@ -4607,4 +4608,37 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
         latest_bot_recommendation(&[review], "bot", &pr),
         Some(RecordedRecommendation::Ready(1))
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe summary-only publication through the public pipeline"
+)]
+async fn unchanged_verdict_updates_only_the_summary() {
+    for denied in [false, true] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            post_failure: denied.then_some("forbidden"),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, "", Vec::new()).await;
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        assert_eq!(reviews.len(), usize::from(denied));
+        assert_eq!(outcome.review_id.is_some(), denied);
+        if denied {
+            assert!(reviews
+                .first()
+                .expect("fallback")
+                .body
+                .contains("Review profile:"));
+        } else {
+            assert!(host.summary().contains("Review profile:"));
+            assert!(!host.summary().contains("Pending"));
+            assert!(host
+                .summary()
+                .starts_with("<!-- auto-review:summary v1 -->"));
+        }
+    }
 }

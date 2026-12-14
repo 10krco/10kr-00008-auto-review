@@ -2155,7 +2155,7 @@ mod tests {
                     repo: repo.into(),
                     pr_number,
                 },
-                review_id,
+                review_id: Some(review_id),
                 head_sha: "head".into(),
                 posted_at: 10,
                 incremental: false,

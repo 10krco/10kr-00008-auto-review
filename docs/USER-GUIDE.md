@@ -84,6 +84,12 @@ defer to a human while preserving the other repository settings.
 
 ## Reading the review
 
+After the first review, a run with the same verdict and no new inline
+comments updates the summary and commit status without submitting another
+review. Usage and costs are still recorded. The bot submits a review if it
+needs to approve an override, cannot confirm its prior verdict or cannot
+publish the summary separately.
+
 Each review gives the merge recommendation, lists failed pre-merge checks
 and links to **Review summary**. On GitHub and Forgejo the bot updates
 the same PR conversation comment after each run. Links in earlier reviews

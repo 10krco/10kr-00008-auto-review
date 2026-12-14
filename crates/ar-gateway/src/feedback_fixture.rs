@@ -17,7 +17,7 @@ pub async fn posted_finding(
             repo: "r".into(),
             pr_number,
         },
-        review_id: 42,
+        review_id: Some(42),
         head_sha: "deadbeef".into(),
         posted_at: 10,
         incremental: false,
@@ -46,7 +46,7 @@ pub async fn posted_finding(
             &FindingKey {
                 pr: run.pr.clone(),
                 finding_id: "abcdef01".repeat(4),
-                review_id: run.review_id,
+                review_id: 42,
             },
             comment_id,
         )

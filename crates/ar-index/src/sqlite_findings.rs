@@ -272,16 +272,20 @@ impl<T: Database> FindingStore for T {
         findings: &[Finding],
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.pool().begin().await?;
+        // Reserve negative local keys for summary-only runs. Allocate in the
+        // insert so concurrent runs on the same commit remain distinct.
         sqlx::query(
             "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
             incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
+            VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MIN(review_id),0)-1 FROM review_runs
+              WHERE provider=?1 AND owner=?2 AND repo=?3 AND pr_number=?4 AND review_id<0)),
+              ?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
         )
         .bind(&run.pr.provider)
         .bind(&run.pr.owner)
         .bind(&run.pr.repo)
         .bind(sql_id(run.pr.pr_number)?)
-        .bind(sql_id(run.review_id)?)
+        .bind(run.review_id.map(sql_id).transpose()?)
         .bind(&run.head_sha)
         .bind(run.posted_at)
         .bind(run.incremental)
@@ -303,7 +307,7 @@ impl<T: Database> FindingStore for T {
             .bind(&run.pr.owner)
             .bind(&run.pr.repo)
             .bind(sql_id(run.pr.pr_number)?)
-            .bind(sql_id(run.review_id)?)
+            .bind(sql_id(run.review_id.ok_or_else(|| sqlx::Error::Protocol("finding without a review".into()))?)?)
             .bind(&run.head_sha)
             .bind(run.posted_at)
             .bind(&finding.finding_id)

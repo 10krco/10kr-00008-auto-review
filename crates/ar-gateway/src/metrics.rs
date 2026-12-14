@@ -876,7 +876,9 @@ impl ReviewObserver for MetricsObserver {
                 verifier_dropped,
                 warnings,
             } => {
-                self.metrics.record_approval(approval);
+                if let Some(decision) = approval {
+                    self.metrics.record_approval(decision);
+                }
                 self.metrics.record_review_succeeded(
                     duration_millis(duration),
                     findings_count as u64,
@@ -1016,7 +1018,7 @@ mod tests {
         approval: (Mode, Decision),
     ) -> ReviewObservation {
         ReviewObservation::Succeeded {
-            approval,
+            approval: Some(approval),
             duration: Duration::from_millis(millis),
             category_counts: FindingCategory::ALL.map(|category| {
                 if category == FindingCategory::Correctness {
@@ -1192,7 +1194,7 @@ mod tests {
         ];
         for (findings_count, errors, warnings, notes, category, estimated_cost_usd) in reviews {
             observer.record(ReviewObservation::Succeeded {
-                approval: (Mode::Shadow, Decision::WouldApprove),
+                approval: Some((Mode::Shadow, Decision::WouldApprove)),
                 duration: Duration::ZERO,
                 category_counts: FindingCategory::ALL.map(|value| {
                     if value == category {

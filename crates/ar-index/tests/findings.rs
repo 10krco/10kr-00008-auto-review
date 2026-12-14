@@ -100,7 +100,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         store.record_findings(&run, &findings).await?;
         store.begin_evaluation(&run.pr, "last", "closed").await?;
         store.begin_evaluation(&run.pr, "reopened", "open").await?;
-        run.review_id = 3;
+        run.review_id = Some(3);
         run.posted_at = 11;
         store.record_findings(&run, &findings).await?;
         let [old, new]: [_; 2] = store
@@ -141,7 +141,7 @@ fn fixture() -> (ReviewRun, [Finding; 1]) {
             repo: "r".into(),
             pr_number: 1,
         },
-        review_id: 2,
+        review_id: Some(2),
         head_sha: "head".into(),
         posted_at: 10,
         incremental: false,
@@ -369,7 +369,7 @@ async fn evaluation_head_is_atomic_on_failure() -> Result<(), Box<dyn Error>> {
     for posted in findings {
         let key = FindingKey {
             pr: run.pr.clone(),
-            review_id: run.review_id,
+            review_id: run.review_id.ok_or("review id")?,
             finding_id: posted.finding_id,
         };
         assert_eq!(store.reserve_judgment(&key, "b", 10).await?, registered);
@@ -421,7 +421,7 @@ async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<
         store.record_findings(&run, &findings).await?;
         let key = FindingKey {
             pr: run.pr.clone(),
-            review_id: run.review_id,
+            review_id: run.review_id.ok_or("review id")?,
             finding_id: "id".into(),
         };
         let mut evaluation = Evaluation {
@@ -509,7 +509,7 @@ async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
     assert!(store.record_findings(&other, &findings).await.is_err());
     let key = FindingKey {
         pr: run.pr.clone(),
-        review_id: run.review_id,
+        review_id: run.review_id.ok_or("review id")?,
         finding_id: "id".into(),
     };
     let other_key = FindingKey {
@@ -552,7 +552,7 @@ async fn purged_posting_cannot_redirect_a_late_judgment() -> Result<(), Box<dyn 
     other.posted_at = 11;
     let key = FindingKey {
         pr: run.pr.clone(),
-        review_id: run.review_id,
+        review_id: run.review_id.ok_or("review id")?,
         finding_id: "id".into(),
     };
     store.record_findings(&run, &findings).await?;
@@ -589,5 +589,31 @@ async fn purged_posting_cannot_redirect_a_late_judgment() -> Result<(), Box<dyn 
     assert_eq!(row.outcome, "pending");
     assert_eq!(row.comment_id, None);
     assert!(!store.reserve_judgment(&key, "last", 1).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions while setup errors propagate"
+)]
+async fn summary_runs_on_the_same_head_have_independent_cost_records() -> Result<(), Box<dyn Error>>
+{
+    let disk = ar_index::InMemoryFindingStore::new().await?;
+    let dynamo =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let stores: [&dyn FindingStore; 2] = [&disk, &dynamo];
+    for store in stores {
+        let (mut run, findings) = fixture();
+        run.review_id = None;
+        run.errors = 0;
+        run.findings_posted = 0;
+        assert!(store.record_findings(&run, &findings).await.is_err());
+        store.record_run(&run).await?;
+        store.record_run(&run).await?;
+        assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+        assert_eq!(store.purge_older_than(11).await?, 2);
+        assert_eq!(store.purge_older_than(11).await?, 0);
+    }
     Ok(())
 }
