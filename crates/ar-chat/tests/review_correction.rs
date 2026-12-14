@@ -815,7 +815,73 @@ mod policy {
         policy_with_first_read("pr-author", commenter, config, inventory, None, None).await
     }
 
-    #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+    #[tokio::test]
+    #[expect(clippy::indexing_slicing, reason = "fixed JSON fixtures")]
+    async fn chat_policy_checks_linked_summary() {
+        use core::slice::from_ref;
+        let mut review = policy_review(7, "Ready");
+        let body = review["body"].as_str().unwrap_or_default();
+        let summary = format!("<!-- auto-review:summary v1 -->\n\n{body}");
+        review["body"] = format!("{body}\n\n[Review summary](#issuecomment-42)").into();
+        let declined = summary.replace("Ready", "Changes requested \u{2014} blocking findings");
+        let linked_id: u64 = 42;
+        for (id, login, content, allowed) in [
+            (linked_id, "auto-review", declined.as_str(), false),
+            (42, "someone", &summary, false),
+            (43, "auto-review", &summary, false),
+            (42, "auto-review", "missing marker", false),
+            (42, "auto-review", &summary, true),
+        ] {
+            let comments =
+                serde_json::json!([{"id": id, "user": {"login":login}, "body": content}]);
+            let (endpoint, response) = policy_with_comments(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                from_ref(&review),
+                None,
+                None,
+                Some(comments),
+            )
+            .await;
+            assert_eq!(endpoint.ends_with("/reviews"), allowed, "{response}");
+        }
+        // A failed read must also veto approval.
+        let (endpoint, _) = policy_with_comments(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            &[review],
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"));
+    }
+
+    #[tokio::test]
+    async fn chat_policy_checks_standalone_summary() {
+        let id: u64 = 42;
+        let withdrawn = serde_json::json!([{
+            "id": id, "user": {"login":"auto-review"},
+            "body": "<!-- auto-review:summary v1 -->\n\nMerge recommendation: Changes requested \u{2014} blocking findings"
+        }]);
+        for comments in [Some(withdrawn), None] {
+            let (endpoint, response) = policy_with_comments(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                &[policy_review(7, "Ready")],
+                None,
+                None,
+                comments,
+            )
+            .await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+        }
+    }
+
     async fn policy_with_first_read(
         author: &str,
         commenter: &'static str,
@@ -824,7 +890,49 @@ mod policy {
         initial: Option<(&[serde_json::Value], Change)>,
         update: Option<(&str, &str, &str)>,
     ) -> (String, serde_json::Value) {
+        policy_with_comments(
+            author,
+            commenter,
+            config,
+            inventory,
+            initial,
+            update,
+            Some(serde_json::json!([])),
+        )
+        .await
+    }
+
+    async fn mount_policy_comments(server: &MockServer, comments: Option<serde_json::Value>) {
+        if let Some(feed) = comments {
+            let limit: u64 = 50;
+            for (url, body) in [
+                (
+                    "/api/v1/settings/api",
+                    serde_json::json!({"max_response_items":limit}),
+                ),
+                ("/api/v1/repos/alice/widgets/issues/42/comments", feed),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(url))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(server)
+                    .await;
+            }
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+    async fn policy_with_comments(
+        author: &str,
+        commenter: &'static str,
+        config: &'static str,
+        inventory: &[serde_json::Value],
+        initial: Option<(&[serde_json::Value], Change)>,
+        update: Option<(&str, &str, &str)>,
+        comments: Option<serde_json::Value>,
+    ) -> (String, serde_json::Value) {
         let server = MockServer::start().await;
+        mount_policy_comments(&server, comments).await;
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
         let llm = Router::new()
             .with(ModelTier::Embedding, Arc::new(ConstantEmbedder))
@@ -1030,6 +1138,28 @@ mod policy {
                 chat_policy_response("carol", "approval: {mode: on}", &reviews).await;
             assert!(endpoint.ends_with("/comments"), "{response}");
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "set the submitted review's state and revision in the JSON fixture"
+    )]
+    async fn chat_policy_explains_summary_only_runs_cannot_authorize_approval() {
+        let mut stale = policy_review(3, "Ready");
+        stale["commit_id"] = "previous".into();
+        stale["state"] = "APPROVED".into();
+        let (endpoint, response) =
+            chat_policy_response("carol", "approval: {mode: on}", &[stale]).await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+        assert!(
+            response
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|message| message.contains("summary-only")
+                    && message.contains("current commit")),
+            "{response}"
+        );
     }
 
     #[tokio::test]

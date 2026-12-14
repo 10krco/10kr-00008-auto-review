@@ -123,16 +123,22 @@ struct RecordingHost {
     changed_code: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
+    during_summary: Option<ar_forge::PullReviewSummary>,
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     history_failure: Option<&'static str>,
+    initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
     prior: Vec<ar_forge::PrReviewComment>,
+    prior_body: String,
+    prior_event: Option<&'static str>,
+    prior_head: Option<String>,
     refuse_edit: bool,
     rejection: Option<Rejection>,
     scenario: DiffScenario,
@@ -444,19 +450,40 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
-        if self.stale.is_some() {
-            return Ok(vec![ar_forge::PullReviewSummary {
-                body: String::new(),
+        // Another process can submit a review during the summary write,
+        // even while this process owns its publication lock.
+        if let Some(review) = self.during_summary.as_ref() {
+            if !self
+                .issue_comments
+                .lock()
+                .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                .is_empty()
+            {
+                return Ok(vec![review.clone()]);
+            }
+        }
+        if self.stale.is_some() || self.prior_event.is_some() {
+            let mut reviews = vec![ar_forge::PullReviewSummary {
+                body: self.prior_body.clone(),
                 comments_count: Some(0),
-                commit_id: None,
+                commit_id: self.prior_head.clone(),
                 dismissed: false,
                 id: 22,
-                state: "REQUEST_CHANGES".to_owned(),
+                state: self
+                    .initial_event
+                    .lock()
+                    .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                    .take()
+                    .or(self.prior_event)
+                    .unwrap_or("REQUEST_CHANGES")
+                    .to_owned(),
                 user: ar_forge::PrReviewCommentUser {
                     is_bot: true,
                     login: "bot".to_owned(),
                 },
-            }]);
+            }];
+            reviews.extend(self.other_review.clone());
+            return Ok(reviews);
         }
         Ok(Vec::new())
     }
@@ -2780,7 +2807,7 @@ fn prior_run() -> ReviewRun {
             repo: "repo".into(),
             pr_number: 7,
         },
-        review_id: 1,
+        review_id: Some(1),
         head_sha: "head".into(),
         posted_at: 10,
         incremental: false,
@@ -3630,7 +3657,7 @@ async fn repeated_findings_disambiguate_legacy_heads_with_stored_ranges() {
                 ..judge_finding("src/lib.rs")
             };
             let run = ReviewRun {
-                review_id,
+                review_id: Some(review_id),
                 head_sha: format!("head-{review_id}"),
                 ..prior_run()
             };
@@ -4606,5 +4633,296 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
     assert_eq!(
         latest_bot_recommendation(&[review], "bot", &pr),
         Some(RecordedRecommendation::Ready(1))
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe summary-only publication through the public pipeline"
+)]
+async fn unchanged_verdict_updates_only_the_summary() {
+    for denied in [false, true] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            post_failure: denied.then_some("forbidden"),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, "", Vec::new()).await;
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        assert_eq!(reviews.len(), usize::from(denied));
+        assert_eq!(outcome.review_id.is_some(), denied);
+        if denied {
+            assert!(reviews
+                .first()
+                .expect("fallback")
+                .body
+                .contains("Review profile:"));
+        } else {
+            assert!(host.summary().contains("Review profile:"));
+            assert!(!host.summary().contains("Pending"));
+            assert!(host
+                .summary()
+                .starts_with("<!-- auto-review:summary v1 -->"));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe the decision at publication through the public pipeline"
+)]
+async fn summary_rechecks_the_latest_decision_before_skipping() {
+    let fixture = RecordingHost {
+        initial_event: Mutex::new(Some("COMMENT")),
+        prior_event: Some("APPROVED"),
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(fixture, "", Vec::new()).await;
+    assert!(outcome.review_id.is_some());
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert_eq!(
+        reviews.first().expect("review").event,
+        ar_forge::ReviewEvent::Comment
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "scripted approval history"
+)]
+async fn approval_is_effective_only_on_the_reviewed_head() {
+    let mode = "approval: {mode: on}";
+    let (first, _, _, _) = submit_to(RecordingHost::default(), mode, Vec::new()).await;
+    let ready = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    assert_eq!(ready.event, ar_forge::ReviewEvent::Approved);
+    for head in [Some("previous"), None, Some("head")] {
+        let fixture = RecordingHost {
+            prior_event: Some("APPROVED"),
+            prior_head: head.map(str::to_owned),
+            prior_body: ready.body.clone(),
+            ..Default::default()
+        };
+        let (_, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+        assert_eq!(
+            outcome.review_id.is_some(),
+            head != Some("head"),
+            "{head:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "scripted approval history"
+)]
+async fn summary_cannot_leave_a_withdrawn_ready_on_the_record() {
+    let (first, _, _, _) =
+        submit_to(RecordingHost::default(), "approval: {mode: on}", Vec::new()).await;
+    let ready = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    let fixture = RecordingHost {
+        prior_event: Some("COMMENT"),
+        prior_head: Some("head".to_owned()),
+        prior_body: ready.body,
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(
+        fixture,
+        "approval: {mode: on, exclude_authors: [alice]}",
+        Vec::new(),
+    )
+    .await;
+    assert!(outcome.review_id.is_some());
+    let review = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(review.event, ar_forge::ReviewEvent::Comment);
+    assert!(
+        review.body.contains("Needs human review"),
+        "{}",
+        review.body
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "scripted shadow-mode recommendation history"
+)]
+async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
+    let declined = "approval: {mode: shadow, exclude_authors: [alice]}";
+    let (first, _, _, _) = submit_to(RecordingHost::default(), declined, Vec::new()).await;
+    let previous = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::Comment);
+    let class = "Merge recommendation: Needs human review";
+    assert!(previous.body.contains(class), "{}", previous.body);
+    let shadow = "approval: {mode: shadow}";
+    let reworded = previous.body.replace(
+        class,
+        "Merge recommendation: Needs human review \u{2014} old reason",
+    );
+    let (clean, _, _, _) = submit_to(RecordingHost::default(), shadow, Vec::new()).await;
+    let ready = clean
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    for (head, mode, prior_body, changed) in [
+        ("head", declined, reworded.as_str(), false),
+        ("head", shadow, reworded.as_str(), true),
+        (
+            "head",
+            shadow,
+            "Legacy comment without a recommendation",
+            true,
+        ),
+        ("older", declined, reworded.as_str(), false),
+        ("older", shadow, ready.body.as_str(), false),
+        ("older", shadow, reworded.as_str(), true),
+        ("older", declined, ready.body.as_str(), true),
+        (
+            "older",
+            shadow,
+            "Legacy comment without a recommendation",
+            true,
+        ),
+    ] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            prior_head: Some(head.to_owned()),
+            prior_body: prior_body.to_owned(),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+        assert_eq!(outcome.review_id.is_some(), changed, "{}", host.summary());
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        assert_eq!(reviews.len(), usize::from(changed));
+        let expected = if mode == shadow {
+            "Merge recommendation: Ready"
+        } else {
+            class
+        };
+        assert!(host.summary().contains(expected));
+        if changed {
+            let submitted = reviews.first().expect("updated recommendation");
+            assert_eq!(submitted.event, ar_forge::ReviewEvent::Comment);
+            assert!(submitted.body.contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "compare live and dismissed requests against subsequent comments"
+)]
+async fn summary_respects_comments_after_dismissal() {
+    let mode = "approval: {mode: shadow}";
+    let (first, _, _, _) = submit_to(RecordingHost::default(), mode, Vec::new()).await;
+    let previous = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    for (id, state, dismissed, submit) in [
+        (21, "REQUEST_CHANGES", true, false),
+        (21, "DISMISSED", false, false),
+        (23, "DISMISSED", true, true),
+    ] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            prior_head: Some("older".to_owned()),
+            prior_body: previous.body.clone(),
+            other_review: Some(ar_forge::PullReviewSummary {
+                id,
+                state: state.to_owned(),
+                dismissed,
+                commit_id: Some("older".to_owned()),
+                comments_count: Some(0),
+                body: String::new(),
+                user: ar_forge::PrReviewCommentUser {
+                    is_bot: true,
+                    login: "bot".to_owned(),
+                },
+            }),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+        assert_eq!(outcome.review_id.is_some(), submit, "{id} {state}");
+        assert_eq!(
+            host.posted_reviews.lock().expect("reviews").len(),
+            usize::from(submit)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "scripted concurrent publication"
+)]
+async fn summary_rechecks_concurrent_ready_before_finishing() {
+    let (first, _, _, _) = submit_to(
+        RecordingHost::default(),
+        "approval: {mode: shadow}",
+        Vec::new(),
+    )
+    .await;
+    let ready = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    assert!(ready.body.contains("Merge recommendation: Ready"));
+    let fixture = RecordingHost {
+        prior_event: Some("COMMENT"),
+        prior_head: Some("head".to_owned()),
+        during_summary: Some(ar_forge::PullReviewSummary {
+            body: ready.body,
+            comments_count: Some(0),
+            commit_id: Some("head".to_owned()),
+            dismissed: false,
+            id: 23,
+            state: "COMMENT".to_owned(),
+            user: ar_forge::PrReviewCommentUser {
+                is_bot: true,
+                login: "bot".to_owned(),
+            },
+        }),
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(
+        fixture,
+        "approval: {mode: shadow, exclude_authors: [alice]}",
+        Vec::new(),
+    )
+    .await;
+    assert!(outcome.review_id.is_some());
+    let review = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(review.event, ar_forge::ReviewEvent::Comment);
+    assert!(
+        review.body.contains("Needs human review"),
+        "{}",
+        review.body
     );
 }

@@ -118,7 +118,7 @@ pub(super) async fn try_dismiss(
             tracing::warn!(owner, repo, pr, "could not look up stale change request");
         })
         .map_err(DismissFailure::Unconfirmed)?;
-    let Some(review) = latest_bot_review(reviews, &bot_login) else {
+    let Some(review) = latest_bot_review(&reviews, &bot_login) else {
         return Ok(Cleared::Unchanged);
     };
     if review.id != assessed_review_id || !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
@@ -152,14 +152,26 @@ pub(super) async fn try_dismiss(
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn latest_bot_review(
-    reviews: Vec<PullReviewSummary>,
+    reviews: &[PullReviewSummary],
     bot_login: &str,
 ) -> Option<PullReviewSummary> {
+    let mut latest = latest_bot_entry(reviews, bot_login).cloned();
+    if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
+        review.state = "DISMISSED".into();
+    }
+    latest
+}
+
+/// Rank decisions before comments, including dismissed decisions.
+fn latest_bot_entry<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot_login: &str,
+) -> Option<&'reviews PullReviewSummary> {
     if bot_login.trim().is_empty() {
         return None;
     }
-    let mut latest = reviews
-        .into_iter()
+    reviews
+        .iter()
         .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(bot_login))
         // A comment, draft or review request does not withdraw a submitted decision.
         .max_by_key(|candidate| {
@@ -167,11 +179,28 @@ pub(super) fn latest_bot_review(
                 && !candidate.state.eq_ignore_ascii_case("PENDING")
                 && !candidate.state.eq_ignore_ascii_case("REQUEST_REVIEW");
             (decision, candidate.id)
-        });
-    if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
-        review.state = "DISMISSED".into();
+        })
+}
+
+/// Only for publication, a later comment can supersede a dismissed decision.
+/// Active change requests still take precedence over every comment.
+fn submission_baseline<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot: &str,
+) -> Option<&'reviews PullReviewSummary> {
+    let latest = latest_bot_entry(reviews, bot)?;
+    if !latest.dismissed && !latest.state.eq_ignore_ascii_case("DISMISSED") {
+        return Some(latest);
     }
-    latest
+    reviews
+        .iter()
+        .filter(|review| {
+            review.id > latest.id
+                && !review.dismissed
+                && review.user.login.eq_ignore_ascii_case(bot)
+                && review.state.eq_ignore_ascii_case("COMMENT")
+        })
+        .max_by_key(|review| review.id)
 }
 
 /// Bind the generated verdict to the diff and base policy it assessed.
@@ -209,25 +238,7 @@ pub fn latest_bot_recommendation(
     if bot_login.trim().is_empty() || head.trim().is_empty() {
         return None;
     }
-    let review = reviews
-        .iter()
-        .filter(|review| {
-            // A dismissed approval withdraws consent until a new review.
-            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
-                && review.commit_id.as_deref() == Some(head)
-                && !review.dismissed
-                && review.state.eq_ignore_ascii_case("APPROVED");
-            review.user.login.eq_ignore_ascii_case(bot_login)
-                && !live_receipt
-                && review
-                    .commit_id
-                    .as_deref()
-                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
-        })
-        .max_by_key(|review| review.id)?;
-    if review.dismissed || review.commit_id.as_deref() != Some(head) {
-        return None;
-    }
+    let review = recommendation_review(reviews, bot_login, head)?;
     let verdict = recommendation_paragraph(&review.body)?;
     match verdict.lines().next()? {
         "Ready"
@@ -250,9 +261,88 @@ pub fn latest_bot_recommendation(
     }
 }
 
+/// Chat ignores its own approval receipts, but honors later withdrawals.
+fn recommendation_review<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot_login: &str,
+    head: &str,
+) -> Option<&'reviews PullReviewSummary> {
+    let review = reviews
+        .iter()
+        .filter(|review| {
+            // A dismissed approval withdraws consent until a new review.
+            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
+                && review.commit_id.as_deref() == Some(head)
+                && !review.dismissed
+                && review.state.eq_ignore_ascii_case("APPROVED");
+            review.user.login.eq_ignore_ascii_case(bot_login)
+                && !live_receipt
+                && review
+                    .commit_id
+                    .as_deref()
+                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
+        })
+        .max_by_key(|review| review.id)?;
+    if review.dismissed || review.commit_id.as_deref() != Some(head) {
+        return None;
+    }
+    Some(review)
+}
+
+/// Only the policy result changes the verdict. The summary carries updated reasons.
+fn recommendation_class(paragraph: &str) -> Option<&str> {
+    match paragraph.lines().next()?.split_once(" \u{2014} ") {
+        Some((class @ ("Changes requested" | "Needs human review"), _)) => Some(class),
+        None if paragraph.lines().next() == Some("Ready") => Some("Ready"),
+        _ => None,
+    }
+}
+
+/// An approval covers one head. Two distinct recommendations can both be
+/// comments in shadow mode. Ready also binds the base and PR metadata.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn effective_bot_review(
+    reviews: &[PullReviewSummary],
+    bot: &str,
+    head: &str,
+    verdict: &str,
+) -> Option<PullReviewSummary> {
+    let ready = recommendation_review(reviews, bot, head)
+        .and_then(|review| recommendation_paragraph(&review.body))
+        .filter(|value| value.lines().next() == Some("Ready"));
+    let next = recommendation_paragraph(verdict);
+    if ready.is_some() && ready != next {
+        return None;
+    }
+    let same_ready = ready == next.filter(|value| value.lines().next() == Some("Ready"));
+    let latest = submission_baseline(reviews, bot)?.clone();
+    if latest.state.eq_ignore_ascii_case("APPROVED") {
+        return (latest.commit_id.as_deref() == Some(head) && same_ready).then_some(latest);
+    }
+    // Compare verdicts across pushes. Only fall back to the forge event
+    // when a legacy entry provides neither a revision nor a recommendation.
+    let previous = recommendation_paragraph(&latest.body).and_then(recommendation_class);
+    let comparable = previous.is_some() || latest.commit_id.is_some();
+    if comparable
+        && next
+            .and_then(recommendation_class)
+            .is_some_and(|after| previous != Some(after))
+    {
+        return None;
+    }
+    Some(latest)
+}
+
 /// Only the generated preamble is authoritative. Later paragraphs can
 /// contain quoted text, model output or an override explanation.
-fn recommendation_paragraph(body: &str) -> Option<&str> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn recommendation_paragraph(body: &str) -> Option<&str> {
     let mut paragraphs = body.split("\n\n");
     let mut paragraph = paragraphs.next()?;
     if paragraph.starts_with("**This approval only clears the earlier change request") {
@@ -292,7 +382,8 @@ pub async fn latest_bot_review_state(
     pr: u64,
     bot_login: &str,
 ) -> Result<Option<BotReviewState>, HostError> {
-    let Some(review) = latest_bot_review(host.list_pull_reviews(owner, repo, pr).await?, bot_login)
+    let Some(review) =
+        latest_bot_review(&host.list_pull_reviews(owner, repo, pr).await?, bot_login)
     else {
         return Ok(None);
     };

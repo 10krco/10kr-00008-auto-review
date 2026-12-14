@@ -27,12 +27,18 @@ AgentCore runtime state can use DynamoDB:
 - `AGENTCORE_HISTORY_DYNAMODB_TABLE` for last-reviewed SHA history.
 - `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` for remembered guidance.
 - `AGENTCORE_FINDINGS_DYNAMODB_TABLE` (or `--findings-dynamodb-table`) for
-  posted reviews, findings, feedback and outcomes.
+  review runs, findings, feedback and outcomes.
 
 For durable measurement, provision a dedicated findings table with string
 partition key `pk` and string sort key `sk`. Leave TTL disabled. Without this
 setting the runtime keeps its existing local store (in memory by default).
 The table takes precedence over `AR_FINDINGS_DB`.
+
+Before enabling summary-only runs, drain in-flight invocations and upgrade
+all workers sharing the findings table together. A summary-only run stores
+a null review ID. Older binaries require a numeric ID and can fail to read
+the affected PR or complete retention across the table. Once the table
+contains these runs, roll back only to a build that accepts null review IDs.
 
 For close events, copy the commented workflow into a separate file. Use
 a trusted repository and runner with jq and a recent [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/bedrock-agentcore/invoke-agent-runtime.html).

@@ -59,13 +59,13 @@ pub async fn record(
         return;
     }
     for item in &outcome.posted {
-        let Some(comment_id) = item.comment_id else {
+        let (Some(review_id), Some(comment_id)) = (run.review_id, item.comment_id) else {
             continue;
         };
         let key = FindingKey {
             pr: run.pr.clone(),
             finding_id: item.id.clone(),
-            review_id: run.review_id,
+            review_id,
         };
         if let Err(err) = store.set_comment_id(&key, comment_id).await {
             tracing::warn!(error = %err, provider, review_id = run.review_id, comment_id, "failed to bind finding comment");

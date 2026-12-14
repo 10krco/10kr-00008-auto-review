@@ -133,7 +133,8 @@ pub struct ReviewRun {
     pub notes: u32,
     pub posted_at: i64,
     pub pr: FindingPr,
-    pub review_id: u64,
+    /// None for a summary-only run without a forge review.
+    pub review_id: Option<u64>,
     pub verifier_dropped: u32,
     pub warnings: u32,
 }

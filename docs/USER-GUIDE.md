@@ -18,11 +18,13 @@ configured prerequisites pass. Once review is triggered, the bot:
    guidelines and any RAG context) to a reasoning-tier language model.
 4. Verifies the model's findings against the actual code, dropping
    the ones the diff doesn't corroborate.
-5. Posts a single review with inline comments and an overall
-   summary.
+5. Updates the summary and submits a review for the first verdict,
+   a changed verdict, new inline comments or a required override approval.
+   If the bot cannot confirm the summary update, it includes the full
+   summary in a review instead.
 
 The status badge `auto_review` on the commit reflects the result:
-**success** = review posted (zero or more findings), **failure** =
+**success** = review completed (including summary-only updates), **failure** =
 the bot couldn't complete the review (LLM unhealable, etc.),
 **error** = transport-level failure (Forgejo / workspace).
 
@@ -83,6 +85,15 @@ config, it defers to a human. Unknown approval keys and invalid values also
 defer to a human while preserving the other repository settings.
 
 ## Reading the review
+
+After the first review, a run with the same verdict and no new inline
+comments updates the summary and commit status without submitting another
+review. Usage and costs are still recorded. The bot submits a review if it
+needs to approve an override, cannot confirm its prior verdict or cannot
+publish the summary separately. An approval only counts for the head it
+reviewed, so a new push can require a fresh approval. A run that withdraws
+a recorded Ready recommendation also submits a new review so chat cannot
+act on the earlier recommendation.
 
 Each review gives the merge recommendation, lists failed pre-merge checks
 and links to **Review summary**. On GitHub and Forgejo the bot updates
@@ -275,6 +286,9 @@ review of the current head commit. To approve, it needs a Ready recommendation
 that matches the base branch, base commit, title and description. The
 review records a SHA-256 digest of the title and description. Request a new
 review if any of these fields change or an older review lacks this information.
+If a rerun only updates the summary, that update cannot authorize chat
+approval. Ask a maintainer to review the PR if no matching Ready review
+exists and the verdict stays the same.
 For a negative recommendation the bot replies with the recorded reasons.
 
 If the recommendation changes during approval, the bot tries to withdraw

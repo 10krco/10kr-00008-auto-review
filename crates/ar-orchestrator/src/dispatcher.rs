@@ -91,7 +91,7 @@ pub enum ReviewObservation {
     /// model hallucinating.
     Succeeded {
         /// Effective approval policy and posted decision.
-        approval: (Mode, Decision),
+        approval: Option<(Mode, Decision)>,
         /// Posted findings in [`FindingCategory::ALL`] order.
         category_counts: [usize; FindingCategory::ALL.len()],
         duration: Duration,
@@ -1117,10 +1117,10 @@ async fn run_review_input(
                 pr = job.pr_number,
                 review_id = outcome.review_id,
                 findings = outcome.findings_count,
-                "review posted"
+                "review completed"
             );
             observe(ReviewObservation::Succeeded {
-                approval: outcome.approval,
+                approval: outcome.review_id.map(|_| outcome.approval),
                 category_counts: outcome.category_counts,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
@@ -2000,6 +2000,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_fetches: Mutex<usize>,
         pr_head_sha: Mutex<Option<String>>,
         pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
+        prior_event: Option<&'static str>,
         readback: Readback,
         reject_review: bool,
         resolved_threads: Mutex<Vec<String>>,
@@ -2347,7 +2348,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
-            if self.stale_request.is_none() {
+            if self.stale_request.is_none() && self.prior_event.is_none() {
                 return Ok(Vec::new());
             }
             Ok(vec![ar_forge::PullReviewSummary {
@@ -2356,7 +2357,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 commit_id: None,
                 dismissed: false,
                 id: 22,
-                state: "REQUEST_CHANGES".to_owned(),
+                state: self.prior_event.unwrap_or("REQUEST_CHANGES").to_owned(),
                 user: ar_forge::PrReviewCommentUser {
                     is_bot: true,
                     login: "review-bot".to_owned(),
@@ -5340,6 +5341,78 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_posted_observation(&observer, cost);
     }
 
+    #[tokio::test]
+    async fn summary_only_run_records_status_and_cost_without_a_posted_decision() {
+        let host = RecordingReviewHost {
+            prior_event: Some("COMMENT"),
+            ..RecordingReviewHost::default()
+        }
+        .with_pr_head_sha("deadbeef");
+        let llm = router_with(Arc::new(CannedProvider {
+            input_tokens: 1000,
+            ..CannedProvider::new(vec![
+                r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"}]}"#,
+                r#"{"summary":"suggestion","findings":[{"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"SUMMARY-FINDING"}]}"#,
+            ])
+        }));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("history.db");
+        let history = SqliteReviewHistory::open(&path).await.unwrap();
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let observer = RecordingObserver::default();
+        run_review_job(
+            &host,
+            &llm,
+            "",
+            "",
+            &history,
+            Some(&store),
+            None,
+            None,
+            Some(&observer),
+            job_at("deadbeef"),
+        )
+        .await;
+        assert!(host.review_requests.lock().unwrap().is_empty());
+        assert!(host
+            .issue_comments
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|comment| comment.contains("SUMMARY-FINDING")));
+        assert_eq!(
+            host.status_requests.lock().unwrap().last().unwrap().3.state,
+            CommitStatusState::Success
+        );
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let (history_cost, run_cost): (f64, f64) = sqlx::query_as(
+            "SELECT per_review_cost_usd,cost_usd FROM review_history
+             CROSS JOIN review_runs WHERE review_runs.head_sha='deadbeef'
+             AND review_runs.warnings=1 AND review_runs.findings_posted=0",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(history_cost > f64::default());
+        assert_eq!(history_cost, run_cost);
+        assert!(observer.seen.lock().unwrap().iter().any(|event| matches!(
+            event,
+            ReviewObservation::Succeeded {
+                approval: None,
+                duration: _duration,
+                category_counts: _counts,
+                errors: 0,
+                estimated_cost_usd: _cost,
+                findings_count: 1,
+                notes: 0,
+                verifier_dropped: 0,
+                warnings: 1
+            }
+        )));
+    }
+
     fn priced_review_with_capped_suggestions() -> CannedProvider {
         // Thirteen complete security suggestions fit in the summary. A duplicate and
         // the reliability suggestion beyond the cap must not inflate posted counts.
@@ -5385,7 +5458,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    approval: (Mode::Shadow, Decision::ChangesRequested), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
+                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
                 } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -5845,7 +5918,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             posted: Vec::new(),
             category_counts: [0; FindingCategory::ALL.len()],
             findings_count: errors.saturating_add(warnings).saturating_add(notes),
-            review_id: 1,
+            review_id: Some(1),
             errors,
             warnings,
             notes,
