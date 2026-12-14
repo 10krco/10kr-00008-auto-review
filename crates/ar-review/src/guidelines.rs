@@ -2,6 +2,18 @@
 
 use crate::config::{GuidelineFiles, Source};
 use alloc::collections::BTreeSet;
+use globset::GlobBuilder;
+use serde::Deserialize;
+
+/// Only these two fields affect review selection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrontMatter {
+    /// Comma-separated repository-relative globs.
+    apply_to: Option<String>,
+    /// Copilot agent that should skip this file.
+    exclude_agent: Option<String>,
+}
 
 /// Metadata for one regular file at a pinned revision.
 #[derive(Debug)]
@@ -18,6 +30,94 @@ pub struct GuidelineSource {
 pub trait BaseTree {
     /// A regular file if present.
     fn lookup(&self, path: &str) -> Option<&GuidelineSource>;
+}
+
+/// Strip complete delimiter lines, leaving Markdown unchanged.
+fn split_header(text: &str) -> Option<(&str, &str)> {
+    let (first, rest) = text.split_once('\n')?;
+    if first.trim_end_matches('\r') != "---" {
+        return None;
+    }
+    let mut header_len: usize = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\n', '\r']) == "---" {
+            return Some((
+                rest.get(..header_len)?,
+                rest.get(header_len.saturating_add(line.len())..)?,
+            ));
+        }
+        header_len = header_len.saturating_add(line.len());
+    }
+    None
+}
+
+/// Separate applyTo patterns without splitting globset alternations,
+/// character classes or escaped commas. `GlobBuilder` validates each pattern.
+fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        ClassStart,
+        Escaped,
+        Member,
+        Negated,
+        Pattern,
+    }
+    let mut braces: usize = 0;
+    let mut state = State::Pattern;
+    patterns.split(move |ch| {
+        state = match (state, ch) {
+            (State::Pattern, ',') => return braces == 0,
+            (State::Pattern, '\\') => State::Escaped,
+            (State::Pattern, '[') => State::ClassStart,
+            (State::Pattern, '{') => {
+                braces = braces.saturating_add(1);
+                State::Pattern
+            }
+            (State::Pattern, '}') => {
+                braces = braces.saturating_sub(1);
+                State::Pattern
+            }
+            (State::ClassStart, '!' | '^') => State::Negated,
+            // A leading ']' after the optional negation is a class member.
+            (State::Member, ']') | (State::Pattern | State::Escaped, _) => State::Pattern,
+            (State::ClassStart | State::Negated | State::Member, _) => State::Member,
+        };
+        false
+    })
+}
+
+/// Return just the instruction body, or the recorded skip reason.
+pub fn scoped_instructions<'file>(
+    text: &'file str,
+    changed: &[String],
+) -> Result<&'file str, &'static str> {
+    let (header, body) = split_header(text).ok_or("missing or unterminated front matter")?;
+    let mapping: serde_yaml::Mapping =
+        serde_yaml::from_str(header).map_err(|_error| "malformed front matter")?;
+    let fields: FrontMatter = serde_yaml::from_value(serde_yaml::Value::Mapping(mapping))
+        .map_err(|_error| "malformed front matter")?;
+    if fields.exclude_agent.as_deref() == Some("code-review") {
+        return Err("excludeAgent");
+    }
+    let patterns = fields.apply_to.ok_or("missing applyTo")?;
+    let mut matched = false;
+    for pattern in split_globs(&patterns).map(str::trim) {
+        if pattern.is_empty() {
+            return Err("invalid applyTo");
+        }
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()
+            .map_err(|_error| "invalid applyTo")?
+            .compile_matcher();
+        matched |= changed.iter().any(|path| glob.is_match(path));
+    }
+    if matched {
+        Ok(body)
+    } else {
+        Err("no matching path")
+    }
 }
 
 /// REVIEW.md alone omits test, example and vendored subtrees.
@@ -102,6 +202,9 @@ pub fn candidates(changed: &[String], cfg: &GuidelineFiles) -> Vec<String> {
             files.push(format!("{prefix}.cursor/BUGBOT.md"));
         }
     }
+    if cfg.sources.contains(&Source::Copilot) {
+        files.push(".github/copilot-instructions.md".to_owned());
+    }
     if changed.is_empty() {
         return files;
     }
@@ -127,6 +230,57 @@ mod tests {
     impl BaseTree for Vec<GuidelineSource> {
         fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
             self.iter().find(|entry| entry.path == path)
+        }
+    }
+
+    #[test]
+    fn copilot_guidelines_match_each_glob_at_path_boundaries() {
+        let text = "---\r\napplyTo: '**/*.ts, **/*.tsx, src/*.py'\r\nother: ok\r\nexcludeAgent: cloud-agent\r\n---\r\nrule";
+        for path in ["app.ts", "web/app.tsx", "src/a.py"] {
+            assert_eq!(scoped_instructions(text, &[path.into()]), Ok("rule"));
+        }
+        assert_eq!(
+            scoped_instructions(text, &["src/sub/a.py".into()]),
+            Err("no matching path")
+        );
+        assert_eq!(scoped_instructions(text, &[]), Err("no matching path"));
+    }
+
+    #[test]
+    fn copilot_guidelines_keep_commas_within_globs() {
+        let text =
+            "---\napplyTo: 'src/**/*.{ts,tsx}, docs/*.md, a[,]b, c\\,d, e[],]f, g[!,]h'\n---\nrule";
+        for path in [
+            "src/app.ts",
+            "src/web/app.tsx",
+            "docs/index.md",
+            "a,b",
+            "c,d",
+            "e,f",
+            "gxh",
+        ] {
+            assert_eq!(scoped_instructions(text, &[path.into()]), Ok("rule"));
+        }
+        assert_eq!(
+            scoped_instructions(text, &["src/web/app.js".into()]),
+            Err("no matching path")
+        );
+    }
+
+    #[test]
+    fn copilot_guidelines_record_skip_reasons() {
+        for (text, reason) in [
+            ("no delimiters", "missing or unterminated front matter"),
+            (
+                "---\napplyTo: '**'\n---extra",
+                "missing or unterminated front matter",
+            ),
+            ("---\napplyTo: [\n---", "malformed front matter"),
+            ("---\nother: ok\n---", "missing applyTo"),
+            ("---\napplyTo: '['\n---", "invalid applyTo"),
+            ("---\nexcludeAgent: code-review\n---", "excludeAgent"),
+        ] {
+            assert_eq!(scoped_instructions(text, &["file.ts".into()]), Err(reason));
         }
     }
 

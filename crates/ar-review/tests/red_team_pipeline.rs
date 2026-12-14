@@ -4681,7 +4681,89 @@ async fn repeated_findings_normalize_single_line_legacy_ranges() {
     }
 }
 
-/// T3b: the checkout contains head-only guidance, while the base has one file.
+#[expect(
+    clippy::expect_used,
+    clippy::absolute_paths,
+    reason = "integration fixture setup must succeed"
+)]
+fn guideline_git(root: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout)
+        .expect("stdout")
+        .trim()
+        .to_owned()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::absolute_paths,
+    clippy::tests_outside_test_module,
+    reason = "integration fixture setup must succeed"
+)]
+async fn scoped_guideline_body_exactly_fits_after_stripping_header() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| guideline_git(root.path(), args);
+    git(&["init", "-b", "main"]);
+    let path = ".github/instructions/a.instructions.md";
+    let body = "Use UTC.\n";
+    std::fs::create_dir_all(root.path().join(".github/instructions")).expect("directory");
+    std::fs::write(
+        root.path().join(path),
+        format!("---\napplyTo: '**'\n---\n{body}"),
+    )
+    .expect("rule");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let workspace = ar_review::workspace::prepare_with_guidelines(
+        &format!("file://{}", root.path().display()),
+        &git(&["rev-parse", "HEAD"]),
+        None,
+        None,
+        "main",
+        &ar_review::config::GuidelineFiles::default(),
+    )
+    .await
+    .expect("workspace");
+    let fence_len =
+        |name, text| fence_untrusted("guidelines", &[("path", name)], text, 8192, NONCE).len();
+    let mut blocks = GuidelineBlocks::default();
+    // Leave exactly one fenced rule in the fourth 8 KiB block.
+    let limit: usize = 8192;
+    let full = limit.saturating_sub(fence_len("padding", ""));
+    for length in [full, full, full, full.saturating_sub(fence_len(path, body))] {
+        assert_eq!(
+            blocks.push_file("padding", &"\n".repeat(length), NONCE),
+            ar_prompts::GuidelineStatus::Applied
+        );
+    }
+    assert!(
+        blocks.can_fit_file(path, body.len(), NONCE),
+        "body must fit"
+    );
+    workspace
+        .append_guidelines(&["app.ts".to_owned()], &mut blocks, NONCE)
+        .await;
+    assert!(
+        !blocks.can_fit_file(path, 0, NONCE),
+        "the matched rule should fill the remaining budget"
+    );
+}
+
+/// T3b: the checkout contains head-only guidance, while the base has multiple rules.
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -4691,26 +4773,7 @@ async fn repeated_findings_normalize_single_line_legacy_ranges() {
 )]
 async fn head_only_guidelines_never_enter_the_prompt() {
     let root = tempfile::tempdir().expect("tempdir");
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(root.path())
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success());
-        String::from_utf8(output.stdout)
-            .expect("stdout")
-            .trim()
-            .to_owned()
-    };
+    let git = |args: &[&str]| guideline_git(root.path(), args);
     git(&["init", "-b", "main"]);
     for (path, body) in [
         ("REVIEW.md", "ROOT-REVIEW"),
@@ -4718,6 +4781,43 @@ async fn head_only_guidelines_never_enter_the_prompt() {
         ("testing/REVIEW.md", "@file\nLOCAL-REVIEW"),
         ("testing/TeSTS/sub/REVIEW.md", "EXCLUDED-REVIEW"),
         ("testing/TeSTS/sub/.cursor/BUGBOT.md", "LOCAL-BUGBOT"),
+        (".github/copilot-instructions.md", "GLOBAL-COPILOT"),
+        (
+            ".github/instructions/web/ui.instructions.md",
+            "---\napplyTo: '**/*.ts,**/*.tsx'\nexcludeAgent: cloud-agent\n---\nWEB-COPILOT",
+        ),
+        (
+            ".github/instructions/brace.instructions.md",
+            "---\napplyTo: 'src/**/*.{ts,tsx}, docs/*.md'\n---\nBRACE-COPILOT",
+        ),
+        (
+            ".github/instructions/escaped.instructions.md",
+            "---\napplyTo: 'src/web/a\\,b.tsx'\n---\nESCAPED-COPILOT",
+        ),
+        (
+            ".github/instructions/direct.instructions.md",
+            "---\napplyTo: 'src/*.tsx'\n---\nUNRELATED-DIRECT",
+        ),
+        (
+            ".github/instructions/skip.instructions.md",
+            "---\napplyTo: '**'\nexcludeAgent: code-review\n---\nUNRELATED-EXCLUDED",
+        ),
+        (
+            ".github/instructions/broken.instructions.md",
+            "---\napplyTo: [\n---\nUNRELATED-MALFORMED",
+        ),
+        (
+            ".github/instructions/list.instructions.md",
+            "---\n['**', 'cloud-agent']\n---\nUNRELATED-SEQUENCE",
+        ),
+        (
+            ".github/instructions/bool.instructions.md",
+            "---\napplyTo: '**'\nexcludeAgent: true\n---\nUNRELATED-BOOL",
+        ),
+        (
+            ".github/instructions/missing.instructions.md",
+            "UNRELATED-MISSING",
+        ),
         ("other/REVIEW.md", "UNRELATED-REVIEW"),
         ("other/.cursor/BUGBOT.md", "UNRELATED-BUGBOT"),
     ] {
@@ -4736,6 +4836,18 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     git(&["add", "."]);
     git(&["commit", "-m", "base"]);
     git(&["checkout", "-b", "feature"]);
+    std::fs::write(
+        root.path().join(".github/copilot-instructions.md"),
+        "HEAD-ONLY",
+    )
+    .expect("head change");
+    for file in ["web/ui.instructions.md", "added.instructions.md"] {
+        std::fs::write(
+            root.path().join(".github/instructions").join(file),
+            "---\napplyTo: '**'\n---\nHEAD-ONLY-SCOPED",
+        )
+        .expect("scoped head change");
+    }
     std::fs::write(root.path().join("REVIEW.md"), "HEAD-ONLY").expect("head change");
     std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
     git(&["add", "."]);
@@ -4751,6 +4863,8 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     .await
     .expect("workspace");
     let files = [
+        "src/web/app.tsx".to_owned(),
+        "src/web/a,b.tsx".to_owned(),
         ".claude/settings.json".to_owned(),
         "testing/TeSTS/sub/file.rs".to_owned(),
     ];
@@ -4783,6 +4897,10 @@ async fn head_only_guidelines_never_enter_the_prompt() {
             "missing {rule} before general guidance"
         );
     }
+    assert!(prompt.contains("GLOBAL-COPILOT"));
+    assert!(prompt.contains("WEB-COPILOT"));
+    assert!(prompt.contains("BRACE-COPILOT"));
+    assert!(prompt.contains("ESCAPED-COPILOT"));
     assert!(!prompt.contains("EXCLUDED-REVIEW"));
     assert!(!prompt.contains("UNRELATED-"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));
@@ -5902,7 +6020,7 @@ async fn later_commit_acknowledges_history_without_hiding_current_blockers() {
     reason = "strict settings via public API"
 )]
 fn guideline_review_families_are_independently_selectable() {
-    for source in ["review_md", "bugbot"] {
+    for source in ["review_md", "bugbot", "copilot"] {
         let cfg = parse_repo_config_strict(&format!("guideline_files: {{sources: [{source}]}}"))
             .expect("valid source")
             .guideline_files()

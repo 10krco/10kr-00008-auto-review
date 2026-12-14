@@ -5,9 +5,11 @@
 //! checks it out, and removes the credential-bearing `origin` remote. The
 //! returned [`PreparedWorkspace`] auto-deletes its tempdir when dropped.
 
-use crate::config::GuidelineFiles;
+use crate::config::{GuidelineFiles, Source};
 use crate::error::ReviewError;
-use crate::guidelines::{candidates, select_guidelines, BaseTree, GuidelineSource};
+use crate::guidelines::{
+    candidates, scoped_instructions, select_guidelines, BaseTree, GuidelineSource,
+};
 use alloc::borrow::Cow;
 use ar_forge::ChangedFile;
 use ar_prompts::{GuidelineBlocks, GuidelineStatus};
@@ -244,8 +246,13 @@ impl PreparedWorkspace {
             tracing::warn!("guideline metadata unavailable");
             return;
         };
-        for entry in select_guidelines(&files, changed, &tree.config) {
-            let Ok(status) = append_guideline(self.path(), entry, blocks, nonce).await else {
+        let scoped = scoped_metadata(self.path(), tree, changed).await;
+        for entry in select_guidelines(&files, changed, &tree.config)
+            .into_iter()
+            .chain(&scoped)
+        {
+            let Ok(status) = append_guideline(self.path(), entry, blocks, nonce, changed).await
+            else {
                 tracing::warn!(path = ?entry.path, "guideline blob unavailable");
                 continue;
             };
@@ -672,15 +679,29 @@ async fn append_guideline(
     entry: &GuidelineSource,
     blocks: &mut GuidelineBlocks,
     nonce: &str,
+    changed: &[String],
 ) -> Result<GuidelineStatus, WorkspaceError> {
     if entry.size > 64 * 1024 {
         return Ok(GuidelineStatus::TooLarge);
     }
-    if !blocks.can_fit_file(&entry.path, entry.size, nonce) {
+    // A scoped file's Markdown can be shorter than its header. Preflight
+    // only the fence here and let push_file budget the parsed body.
+    let scoped = entry.path.ends_with(".instructions.md");
+    let minimum = if scoped { 0 } else { entry.size };
+    if !blocks.can_fit_file(&entry.path, minimum, nonce) {
         return Ok(GuidelineStatus::OverBudget);
     }
     let bytes = git_stdout_in(root, &["cat-file", "blob", &entry.oid]).await?;
-    Ok(blocks.push_file(&entry.path, &String::from_utf8_lossy(&bytes), nonce))
+    let text = String::from_utf8_lossy(&bytes);
+    let body = if scoped {
+        match scoped_instructions(&text, changed) {
+            Ok(body) => body,
+            Err(reason) => return Ok(GuidelineStatus::Skipped(reason)),
+        }
+    } else {
+        &text
+    };
+    Ok(blocks.push_file(&entry.path, body, nonce))
 }
 
 /// Check the accepted branch name subset before constructing a refspec.
@@ -701,10 +722,12 @@ fn valid_branch(name: &str) -> bool {
 /// Decode one NUL-delimited ls-tree record.
 fn regular_guideline(record: &[u8]) -> Option<GuidelineSource> {
     let (meta, path) = str::from_utf8(record).ok()?.split_once('\t')?;
-    if !matches!(
-        path.rsplit('/').next()?,
-        "AGENTS.md" | "CLAUDE.md" | "REVIEW.md" | "BUGBOT.md"
-    ) {
+    if !path.ends_with(".instructions.md")
+        && !matches!(
+            path.rsplit('/').next()?,
+            "AGENTS.md" | "CLAUDE.md" | "REVIEW.md" | "BUGBOT.md" | "copilot-instructions.md"
+        )
+    {
         return None;
     }
     let mut fields = meta.split_ascii_whitespace();
@@ -716,6 +739,40 @@ fn regular_guideline(record: &[u8]) -> Option<GuidelineSource> {
         path: path.to_owned(),
         size: fields.next()?.parse().ok()?,
     })
+}
+
+/// Only the Copilot instructions directory needs recursive discovery.
+async fn scoped_metadata(
+    root: &Path,
+    tree: &GitBaseTree,
+    changed: &[String],
+) -> Vec<GuidelineSource> {
+    if !tree.config.sources.contains(&Source::Copilot) || changed.is_empty() {
+        return Vec::new();
+    }
+    let sha = tree.sha.as_str();
+    let args = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-rz",
+        "--long",
+        sha,
+        "--",
+        ".github/instructions/",
+    ];
+    let Ok((listing, truncated)) = git_stdout_bounded_in(root, 1024 * 1024, &args).await else {
+        tracing::warn!("Copilot instruction metadata unavailable");
+        return Vec::new();
+    };
+    if truncated {
+        tracing::warn!("Copilot instruction metadata exceeded 1 MiB, skipping scoped files");
+        return Vec::new();
+    }
+    listing
+        .split(|byte| *byte == 0)
+        .filter_map(regular_guideline)
+        .filter(|entry| entry.path.ends_with(".instructions.md"))
+        .collect()
 }
 
 /// Read only the exact candidate paths. Batches keep Git arguments bounded.

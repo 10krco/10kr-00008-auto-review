@@ -571,8 +571,20 @@ twice so that review rules get space first.
    and agentic verifiers receive up to 8 KiB of these rules in total,
    including the fences. An `@file` line stays literal. It does not load
    another file.
-2. Read `AGENTS.md` followed by `CLAUDE.md` at each level. At the root also
+2. Read `.github/copilot-instructions.md` once for the repository.
+3. Read `AGENTS.md` followed by `CLAUDE.md` at each level. At the root also
    check `.claude/CLAUDE.md` after `CLAUDE.md`.
+4. Read matching `*.instructions.md` files anywhere under
+   `.github/instructions/` in Git tree order. The reviewer skips this step
+   if the directory listing exceeds 1 MiB.
+
+Start each scoped file with YAML between two `---` lines. For example,
+`applyTo: "**/*.ts,**/*.tsx"` selects a file when any changed path matches
+either glob. A single `*` stays within one directory, so `src/*.py` skips
+`src/web/app.py`. Only the Markdown after the header goes into the prompt.
+The reviewer records a debug log entry when it skips missing or malformed
+headers, missing or invalid globs, or `excludeAgent: code-review`.
+`excludeAgent: cloud-agent` still allows review.
 
 Each file appears once. Directories at the same depth sort by path. Closer
 guidance wins for its own paths.
@@ -588,12 +600,12 @@ without regard to case. For example, `Tests/api/REVIEW.md` is skipped while
   `bower_components`, `external`, `extern`, `deps`, `godeps`, `pods`,
   `carthage`, `site-packages`, `contrib`
 
-The default configuration enables all four file families.
+The default configuration enables all five file families.
 
 ```yaml
 guideline_files:
   enabled: true
-  sources: [review_md, bugbot, agents_md, claude_md]
+  sources: [review_md, bugbot, copilot, agents_md, claude_md]
   agents_md: full
 ```
 

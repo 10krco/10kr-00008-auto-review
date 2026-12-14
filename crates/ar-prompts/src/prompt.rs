@@ -114,6 +114,8 @@ pub enum GuidelineStatus {
     Applied,
     /// No space for another complete fence.
     OverBudget,
+    /// Source-specific reason for omitting a file.
+    Skipped(&'static str),
     /// File exceeds the input size limit.
     TooLarge,
     /// Included a prefix and a truncation marker.
