@@ -55,6 +55,7 @@ const CANDIDATES: [&str; 8] = [
 ];
 
 const NONCE: &str = "0123456789abcdef";
+const RECHECK_POLICY: &str = "approval: {mode: on, max_changed_lines: 10}";
 
 /// Every code point `fence_untrusted` must strip, including the range
 /// endpoints.
@@ -5549,16 +5550,114 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
     );
 }
 
-#[tokio::test]
 #[expect(
     clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "set up a recheck through the public boundary"
+)]
+async fn recheck_receipt(
+    prior: &'static str,
+    body: String,
+    name: &str,
+    sha: &str,
+    passed: bool,
+) -> Vec<ar_forge::CreateReviewRequest> {
+    let config: ar_review::RepoConfig = serde_yaml::from_str(RECHECK_POLICY).expect("policy");
+    let host = RecordingHost {
+        prior_event: Some(prior),
+        prior_head: Some("head".to_owned()),
+        prior_body: body,
+        ..Default::default()
+    };
+    let base_ref = ar_review::trusted_files::BaseRef {
+        name: name.to_owned(),
+        sha: sha.to_owned(),
+    };
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::new(ScriptedProvider::new(vec![if passed {
+            r#"{"passed":true,"rationale":"ok","offending_text":""}"#
+        } else {
+            r#"{"passed":false,"rationale":"unclear","offending_text":"fix"}"#
+        }])),
+    );
+    ar_review::pipeline::recheck_metadata(ar_review::ReviewArgs {
+        review: config.review(),
+        provider: "forgejo",
+        finding_feedback_hint: true,
+        approval: config.approval().map_err(|_invalid| "invalid config"),
+        increment_truncated: host.delta_truncated,
+        author_login: "alice",
+        host: &host,
+        llm: &llm,
+        owner: "owner",
+        repo: "repo",
+        pr_number: 7,
+        head_sha: host.unavailable_on_head.unwrap_or("head"),
+        base_ref: &base_ref,
+        pr_title: host.title.as_deref().unwrap_or("fix: something"),
+        pr_body: "body",
+        ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
+        config_path: ".auto_review.yaml",
+        guidelines: "",
+        repo_context: &ar_review::ReviewContext::default(),
+        changed_files_override: None,
+        diff_override: None,
+        previous_review_sha: host.previous,
+        verify_mode: ar_review::VerifyMode::Simple,
+        workspace_path: None,
+        min_severity: ReviewSeverity::Warning,
+        pr_metadata_check: ar_review::config::PrMetadataCheck {
+            enabled: true,
+            ..Default::default()
+        },
+    })
+    .await
+    .expect("recheck");
+    host.posted_reviews.into_inner().expect("reviews")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the standalone receipt through the public pipeline"
+)]
+async fn metadata_recheck_after_clean_standalone_approval() {
+    let first = RecordingHost {
+        title: Some("fix: clarify output".into()),
+        post_failure: Some("forbidden"),
+        ..Default::default()
+    };
+    let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
+    let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::Approved);
+    let failed = recheck_receipt("APPROVED", previous.body, "main", "base", false).await;
+    let blocked = failed
+        .first()
+        .expect("standalone approval must allow a failing recheck");
+    assert_eq!(blocked.event, ar_forge::ReviewEvent::RequestChanges);
+    let fixed = recheck_receipt(
+        "REQUEST_CHANGES",
+        blocked.body.clone(),
+        "main",
+        "base",
+        true,
+    )
+    .await;
+    assert_eq!(
+        fixed.first().expect("corrected title").event,
+        ar_forge::ReviewEvent::Approved
+    );
+}
+
+#[tokio::test]
+#[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
     reason = "observe eligibility through a full review and a passing recheck"
 )]
 async fn metadata_recheck_preserves_increment_eligibility() {
-    const YAML: &str = "approval: {mode: on, max_changed_lines: 10}";
-    let config: ar_review::RepoConfig = serde_yaml::from_str(YAML).expect("policy");
     for (truncated, name, sha) in [
         (true, "main", "base"),
         (false, "main", "base"),
@@ -5572,59 +5671,10 @@ async fn metadata_recheck_preserves_increment_eligibility() {
             delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"),
             ..Default::default()
         };
-        let (full, _, _, _) = submit_to(first, YAML, Vec::new()).await;
+        let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
         let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
         assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
-        let host = RecordingHost {
-            prior_event: Some("REQUEST_CHANGES"),
-            prior_head: Some("head".to_owned()),
-            prior_body: previous.body,
-            ..Default::default()
-        };
-        let base_ref = ar_review::trusted_files::BaseRef {
-            name: name.to_owned(),
-            sha: sha.to_owned(),
-        };
-        let llm = ar_llm::Router::new().with(
-            ar_llm::ModelTier::Cheap,
-            Arc::new(ScriptedProvider::new(vec![
-                r#"{"passed":true,"rationale":"ok","offending_text":""}"#,
-            ])),
-        );
-        ar_review::pipeline::recheck_metadata(ar_review::ReviewArgs {
-            review: config.review(),
-            provider: "forgejo",
-            finding_feedback_hint: true,
-            approval: config.approval().map_err(|_invalid| "invalid config"),
-            increment_truncated: host.delta_truncated,
-            author_login: "alice",
-            host: &host,
-            llm: &llm,
-            owner: "owner",
-            repo: "repo",
-            pr_number: 7,
-            head_sha: host.unavailable_on_head.unwrap_or("head"),
-            base_ref: &base_ref,
-            pr_title: host.title.as_deref().unwrap_or("fix: something"),
-            pr_body: "body",
-            ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
-            config_path: ".auto_review.yaml",
-            guidelines: "",
-            repo_context: &ar_review::ReviewContext::default(),
-            changed_files_override: None,
-            diff_override: None,
-            previous_review_sha: host.previous,
-            verify_mode: ar_review::VerifyMode::Simple,
-            workspace_path: None,
-            min_severity: ReviewSeverity::Warning,
-            pr_metadata_check: ar_review::config::PrMetadataCheck {
-                enabled: true,
-                ..Default::default()
-            },
-        })
-        .await
-        .expect("recheck");
-        let mut reviews = host.posted_reviews.into_inner().expect("reviews");
+        let mut reviews = recheck_receipt("REQUEST_CHANGES", previous.body, name, sha, true).await;
         if name != "main" || sha != "base" {
             assert!(
                 reviews.is_empty(),

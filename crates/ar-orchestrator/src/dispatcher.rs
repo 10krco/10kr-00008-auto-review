@@ -3390,6 +3390,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             dispatcher.dispatch_metadata_recheck(job.clone()).await;
             let review = host.review_requests.lock().unwrap()[0].3.clone();
             assert_eq!(review.event, expected);
+            assert!(review.body.contains("Non-blocking findings: 1."));
+            assert!(!review.body.contains("Notes: 1."));
             receipt = review.body;
             prior = "REQUEST_CHANGES";
         }

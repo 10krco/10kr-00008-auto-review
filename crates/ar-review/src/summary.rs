@@ -4,6 +4,7 @@ use crate::config::ReviewSettings;
 use crate::diff::char_boundary_prefix;
 use crate::mapping::{render_body, MappedFindings, PublishedFindings};
 use crate::noise::Suppressed;
+use crate::outstanding::decision_receipt;
 use ar_forge::ChangedFile;
 use ar_prompts::ReviewOutput;
 use core::cmp::Reverse;
@@ -420,13 +421,15 @@ pub(crate) fn render(
 ) -> (String, String, PublishedFindings) {
     let mut fallback = preamble(mapped.counts(), header);
     let mut summary = format!("{SUMMARY_MARKER}\n\n{notice}{fallback}");
-    // Preserve the machine-readable blocker count for metadata-only overrides
-    // even when the visible verdict gives the metadata failure precedence.
-    if header.decision == Decision::ChangesRequested || mapped.counts().advisory > 0 {
-        if let Some((receipt, _)) = header.verdict.split_once('\n') {
-            if let Some(end) = fallback.find('\n') {
-                fallback.insert_str(end, &format!("\n<!-- {receipt} -->"));
-            }
+    // Preserve the policy evidence even for a clean verdict and skip
+    // any clearing-approval disclaimer above the decision line.
+    let (_, receipt) = decision_receipt(header.verdict);
+    if header.decision == Decision::ChangesRequested
+        || mapped.counts().advisory > 0
+        || receipt.contains(" Base: `")
+    {
+        if let Some(end) = fallback.find('\n') {
+            fallback.insert_str(end, &format!("\n<!-- {receipt} -->"));
         }
     }
     let available = REVIEW_BODY_MAX_BYTES
