@@ -1068,12 +1068,26 @@ mod identifier_lookups {
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn jsx_text_is_not_a_call() {
+        for path in ["app.jsx", "app.js", "app.mjs", "app.cjs"] {
+            let dir = tempdir().expect("workspace");
+            let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:2 in <module>")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn rust_impl_headers_refer_to_existing_types() {
         let dir = tempdir().expect("workspace");
-        let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
-        fs::write(dir.path().join("app.jsx"), source).expect("source");
+        let source = "struct Target;\nimpl Target {}\nimpl Trait for Target {}";
+        fs::write(dir.path().join("lib.rs"), source).expect("source");
         assert_eq!(
-            Toolbox::new(dir.path()).find_callers("target"),
-            "app.jsx:2 in <module>"
+            Toolbox::new(dir.path()).find_references("Target"),
+            "lib.rs:2\nlib.rs:3"
         );
     }
 

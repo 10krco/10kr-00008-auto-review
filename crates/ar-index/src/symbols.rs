@@ -279,6 +279,14 @@ pub fn definition_lines(
                 {
                     continue;
                 }
+                // An impl uses its type as a label for caller attribution.
+                if capture
+                    .node
+                    .parent()
+                    .is_some_and(|node| node.kind() == "impl_item")
+                {
+                    continue;
+                }
                 // Python binds a bare name on its first assignment in a
                 // scope. A global or nonlocal declaration redirects writes.
                 if assignment.is_some() {
@@ -393,19 +401,25 @@ pub(crate) fn grammar_for_path(
         Some((tree_sitter_python::LANGUAGE.into(), python_query))
     } else if lower.ends_with(".go") {
         Some((tree_sitter_go::LANGUAGE.into(), go_query))
-    } else if lower.ends_with(".tsx")
-        || (matches!(purpose, QueryPurpose::Verifier) && lower.ends_with(".jsx"))
+    } else if [".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
     {
+        // JavaScript may contain JSX. Preserve the historical embedding grammar.
+        match purpose {
+            QueryPurpose::Verifier => {
+                Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
+            }
+            QueryPurpose::Index => {
+                Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
+            }
+        }
+    } else if lower.ends_with(".tsx") {
         Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
     } else if lower.ends_with(".ts")
-        || lower.ends_with(".js")
-        || lower.ends_with(".jsx")
-        || lower.ends_with(".cjs")
-        || lower.ends_with(".mjs")
         || (matches!(purpose, QueryPurpose::Verifier)
             && (lower.ends_with(".mts") || lower.ends_with(".cts")))
     {
-        // tree-sitter-typescript also parses JS sources (TS is a superset).
         Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
     } else {
         None
