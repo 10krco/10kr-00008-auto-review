@@ -9,6 +9,7 @@ use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::GuidelineFiles;
 use ar_review::pipeline::PublicationCounts;
+use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
@@ -757,6 +758,8 @@ struct WorkspacePrepOutput {
     /// Repository config read from the base branch through
     /// [`load_repo_config_from_base`]; defaults when absent or unreadable.
     config: RepoConfig,
+    /// Selected base-branch configuration filename.
+    config_path: String,
     /// Why the local diff was unavailable and the host's diff was used,
     /// for [`ReviewObservation::LocalDiffFallback`]. `None` when the local
     /// diff was used, or was never attempted (no workspace, no base SHA).
@@ -1022,6 +1025,7 @@ async fn run_review_input(
         approval,
         changed_files: local_changed_files,
         config,
+        config_path,
         raw_diff,
         repo_context,
         diff_fallback,
@@ -1089,6 +1093,7 @@ async fn run_review_input(
             pr_body: &snapshot.body,
             ignored_paths: &ignored_paths,
             min_severity: severity_floor_from_env(),
+            config_path: &config_path,
             guidelines: &config.guidelines,
             repo_context: &repo_context,
             // The locally computed file list, when available.
@@ -1262,6 +1267,13 @@ async fn prepare_workspace_context(
         provenance = ?loaded.provenance,
         "loaded repo config"
     );
+    let config_path = match loaded.provenance {
+        ConfigProvenance::BaseBranch {
+            path,
+            ref_name: _config_ref,
+        } => path,
+        ConfigProvenance::Default => String::new(),
+    };
     let config = loaded.config;
     let approval = if loaded.warning.is_some() {
         Err("base configuration unavailable")
@@ -1301,6 +1313,7 @@ async fn prepare_workspace_context(
                     approval,
                     changed_files: None,
                     config,
+                    config_path,
                     diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
                     raw_diff: String::new(),
                     repo_context: ar_review::ReviewContext::default(),
@@ -1349,6 +1362,7 @@ async fn prepare_workspace_context(
         approval,
         changed_files,
         config,
+        config_path,
         diff_fallback,
         raw_diff,
         repo_context,
@@ -4125,6 +4139,21 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     #[tokio::test]
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
+        let summary = guidance_summary(".auto_review.yaml").await;
+        assert!(summary.contains("`services/billing/**/*.rs`"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn base_branch_guidelines_reach_the_summary_with_the_selected_config_path() {
+        let summary = guidance_summary(".auto_review.yml").await;
+        assert_eq!(
+            summary.matches("`.auto_review.yml`").count(),
+            3,
+            "{summary}"
+        );
+    }
+
+    async fn guidance_summary(config_path: &str) -> String {
         let (store, learning_id) = learned_rule().await;
         let pr = pr_repo_with(
             &[("README.md", "base")],
@@ -4137,6 +4166,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 ("services/CLAUDE.md", "SERVICE-RULE"),
                 ("services/billing/AGENTS.md", "BILLING-RULE"),
                 ("other/AGENTS.md", "UNRELATED-RULE"),
+                (
+                    ".github/instructions/billing.instructions.md",
+                    "---\napplyTo: 'services/billing/**/*.rs'\n---\nSCOPED-RULE",
+                ),
                 (
                     ".github/instructions/test.instructions.md",
                     "---\nexcludeAgent: code-review\n---\nUNRELATED-RULE",
@@ -4158,7 +4191,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .with_pr_base_sha(&pr.base_sha)
         .with_base_file(
             "trunk",
-            ".auto_review.yaml",
+            config_path,
             "guidelines: YAML-RULE
 path_instructions:
   - {path: 'services/*.rs', instructions: UNRELATED-RULE}
@@ -4198,6 +4231,7 @@ path_instructions:
             "HIDDEN-CLAUDE",
             "SERVICE-RULE",
             "BILLING-RULE",
+            "SCOPED-RULE",
         ] {
             remaining = remaining
                 .split_once(rule)
@@ -4212,13 +4246,13 @@ path_instructions:
         );
         assert!(summary.contains("services/billing/AGENTS.md"));
         assert!(summary.contains(pr.base_sha.get(..7).unwrap()));
-        assert!(summary.contains(".auto_review.yaml"));
         assert!(!summary.contains("BILLING-RULE"));
         assert!(summary.contains("`repository` | 9 | applied"));
         assert!(summary.contains("skipped: excludeAgent"), "{summary}");
         assert!(prompt.contains("LEARNED-RULE"));
         assert!(summary.contains(&format!("Learning IDs: {learning_id}")));
         assert!(!summary.contains("LEARNED-RULE"));
+        summary.clone()
     }
 
     #[tokio::test]

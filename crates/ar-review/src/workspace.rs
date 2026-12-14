@@ -291,19 +291,28 @@ impl PreparedWorkspace {
             .chain(rules.map(|entry| (entry, true)))
             .chain(rest.chain(&scoped).map(|entry| (entry, false)))
         {
-            let status = append_guideline(self.path(), entry, blocks, nonce, changed, sections)
-                .await
-                .unwrap_or_else(|_error| {
-                    tracing::warn!(path = ?entry.path, "guideline blob unavailable");
-                    GuidelineStatus::Skipped("unavailable")
-                });
+            let mut patterns = None;
+            let status = append_guideline(
+                self.path(),
+                entry,
+                blocks,
+                nonce,
+                changed,
+                sections,
+                &mut patterns,
+            )
+            .await
+            .unwrap_or_else(|_error| {
+                tracing::warn!(path = ?entry.path, "guideline blob unavailable");
+                GuidelineStatus::Skipped("unavailable")
+            });
             let scope = if sections
                 || entry.path.ends_with("REVIEW.md")
                 || entry.path.ends_with("BUGBOT.md")
             {
                 "review rules"
             } else if entry.path.ends_with(".instructions.md") {
-                "applyTo"
+                patterns.as_deref().unwrap_or("applyTo")
             } else if entry.path == ".github/copilot-instructions.md" {
                 "repository"
             } else {
@@ -735,6 +744,7 @@ async fn append_guideline(
     nonce: &str,
     changed: &[String],
     sections: bool,
+    patterns: &mut Option<String>,
 ) -> Result<GuidelineStatus, WorkspaceError> {
     if entry.size > 64 * 1024 {
         return Ok(GuidelineStatus::TooLarge);
@@ -778,7 +788,7 @@ async fn append_guideline(
         return Ok(blocks.push_file(&entry.path, &general, nonce));
     }
     let body = if scoped {
-        match scoped_instructions(&text, changed) {
+        match scoped_instructions(&text, changed, patterns) {
             Ok(body) => body,
             Err(reason) => return Ok(GuidelineStatus::Skipped(reason)),
         }

@@ -1078,6 +1078,7 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
         pr_title: "fix: something",
         pr_body: "body",
         ignored_paths: &ignored_paths,
+        config_path: ".auto_review.yaml",
         guidelines: "",
         repo_context: &ar_review::ReviewContext::default(),
         changed_files_override: None,
@@ -1159,7 +1160,6 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             calls: Mutex::new(0),
         }),
     );
-    let base_ref = review_base();
     for (delta, blocks) in [
         (
             "similarity index 100%\nrename from src/old.rs\nrename to src/lib.rs\n",
@@ -1189,10 +1189,11 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             repo: "repo",
             pr_number: 7,
             head_sha: "head",
-            base_ref: &base_ref,
+            base_ref: &review_base(),
             pr_title: "fix: something",
             pr_body: "body",
             ignored_paths: &ar_review::GlobSet::empty(),
+            config_path: ".auto_review.yaml",
             guidelines: "",
             repo_context: &ar_review::ReviewContext::default(),
             changed_files_override: None,
@@ -1544,6 +1545,7 @@ async fn submit_policy_review(
         pr_title: "fix: something",
         pr_body: "body",
         ignored_paths: &ar_review::GlobSet::empty(),
+        config_path: ".auto_review.yaml",
         guidelines: "",
         repo_context: &ar_review::ReviewContext::default(),
         changed_files_override: None,
@@ -2078,6 +2080,7 @@ async fn try_submit(
             pr_title: host.title.as_deref().unwrap_or("fix: something"),
             pr_body: "body",
             ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
+            config_path: ".auto_review.yaml",
             guidelines: "",
             repo_context: &ar_review::ReviewContext::default(),
             changed_files_override: None,
