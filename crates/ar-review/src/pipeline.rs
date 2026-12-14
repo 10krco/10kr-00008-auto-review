@@ -13,13 +13,13 @@ use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
-    finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
+    decision_line, finding_to_comment, map_review_with_evidence, PostedFinding, Posting,
+    PublishedFindings,
 };
 use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
     bot_review_state, effective_bot_review, latest_bot_review, ready_verdict,
     recommendation_paragraph, submission_baseline, try_dismiss, Cleared, DismissFailure,
-    FAILED_METADATA,
 };
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -47,6 +47,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
+
+/// A later delivery can complete the status write after a transient host error.
+const RECHECK: &str = "\n\nPR metadata rechecked.";
 
 /// One LLM call's usage: tier, provider base URL, model, input tokens,
 /// output tokens.
@@ -1118,6 +1121,17 @@ async fn submission_required(args: &ReviewArgs<'_>, req: &CreateReviewRequest, b
     } else {
         None
     };
+    // A metadata edit must be able to recover this head's policy evidence.
+    if args.pr_metadata_check.enabled
+        && prior.as_ref().is_some_and(|old| {
+            old.commit_id
+                .as_deref()
+                .is_some_and(|sha| sha != args.head_sha)
+                || (old.commit_id.is_some() && old.body.lines().next() != req.body.lines().next())
+        })
+    {
+        return true;
+    }
     needs_review(
         req.event,
         prior.as_ref().map(|review| review.state.as_str()),
@@ -1360,6 +1374,52 @@ pub async fn review_pull_request_with_increment(
     review_pull_request_with_workspace(args, increment, None).await
 }
 
+/// Active change requests take precedence. A newer comment can follow an
+/// approval on a previous head, for example after a change to shadow mode.
+fn metadata_baseline<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot: &str,
+) -> Option<&'reviews PullReviewSummary> {
+    let baseline = submission_baseline(reviews, bot)?;
+    if !baseline.state.eq_ignore_ascii_case("APPROVED") {
+        return Some(baseline);
+    }
+    reviews
+        .iter()
+        .filter(|review| {
+            review.id > baseline.id
+                && !review.dismissed
+                && review.state.eq_ignore_ascii_case("COMMENT")
+                && review.user.login.eq_ignore_ascii_case(bot)
+        })
+        .max_by_key(|review| review.id)
+        .or(Some(baseline))
+}
+
+/// Preserve the full review below the updated verdict.
+async fn refresh_summary(args: &ReviewArgs<'_>, bot: &str, verdict: &str) {
+    const PREVIOUS: &str = "\n\n---\n\n### Earlier full review\n\n";
+    let SummaryTarget::Conversation(Some(current)) =
+        summary_target(args.host, args.owner, args.repo, args.pr_number, bot).await
+    else {
+        return;
+    };
+    let Some(body) = current
+        .body
+        .strip_prefix(SUMMARY_MARKER)
+        .map(str::trim_start)
+    else {
+        return;
+    };
+    if body.starts_with("**Pending until") || body.starts_with(verdict) {
+        return;
+    }
+    let original = body.split_once(PREVIOUS).map_or(body, |(_, full)| full);
+    let mut replacement = format!("{SUMMARY_MARKER}\n\n{verdict}{PREVIOUS}{original}");
+    bounded_review(&mut replacement, summary::REVIEW_BODY_MAX_BYTES);
+    reconcile_summary(args, bot, current.id, &current.body, &replacement).await;
+}
+
 /// Publish only transitions into or out of a metadata-only block.
 ///
 /// # Errors
@@ -1374,7 +1434,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let bot = host.bot_login().await?;
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
     let reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    let Some(prior) = submission_baseline(&reviews, &bot) else {
+    let Some(prior) = metadata_baseline(&reviews, &bot) else {
         return Ok(None);
     };
     if prior.commit_id.as_deref() != Some(args.head_sha) {
@@ -1400,15 +1460,17 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     )
     .await;
     let blocker = match verdict {
-        MetadataVerdict::Passed if state.metadata_failed => None,
-        MetadataVerdict::Failed(validation) if !state.metadata_failed => Some(validation),
-        MetadataVerdict::Failed(_) | MetadataVerdict::Passed | MetadataVerdict::Unavailable => {
-            return Ok(None)
-        }
+        MetadataVerdict::Failed(validation) => Some(validation),
+        MetadataVerdict::Passed => None,
+        MetadataVerdict::Unavailable => return Ok(None),
     };
+    let failed = blocker.is_some();
+    if failed == state.metadata_failed && !prior.body.contains(RECHECK) {
+        return Ok(None);
+    }
     let guard = publication_lock(&args).lock_owned().await;
     let current = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    if submission_baseline(&current, &bot).is_none_or(|review| {
+    if metadata_baseline(&current, &bot).is_none_or(|review| {
         review.id != prior.id
             || review.state != prior.state
             || review.body != prior.body
@@ -1420,24 +1482,28 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     {
         return Ok(None);
     }
+    if failed == state.metadata_failed {
+        refresh_summary(&args, &bot, &prior.body).await;
+        return Ok(Some(if failed {
+            Decision::ChangesRequested
+        } else {
+            Decision::NotEligible
+        }));
+    }
     let files = review_files(&args).await?;
     let (mut inputs, _) = evidence(&args, &files, &bot, None, policy).await;
-    // Earlier summaries do not distinguish warnings from notes. Retain
-    // the stricter classification for a policy that disallows warnings.
-    inputs.warnings = state.advisory;
-    let (event, label, marker) = if blocker.is_some() {
+    inputs.notes = state.notes;
+    inputs.warnings = state.advisory.saturating_sub(state.notes);
+    let (event, label) = if failed {
         inputs.flags.push("PR metadata requires changes");
-        (
-            ReviewEvent::RequestChanges,
-            "Changes requested",
-            FAILED_METADATA,
-        )
+        (ReviewEvent::RequestChanges, "Changes requested")
     } else {
-        (ReviewEvent::Comment, "Comment", "")
+        (ReviewEvent::Comment, "Comment")
     };
+    let receipt = decision_line(label, &inputs, failed);
     let recommendation = recommend(&inputs, policy);
     let mut request = CreateReviewRequest {
-        body: format!("**{label}** \u{2014} Blocking findings: 0. Non-blocking findings: {}.{marker}\n\nMerge recommendation: {recommendation}", state.advisory),
+        body: format!("{receipt}\n\nMerge recommendation: {recommendation}{RECHECK}"),
         commit_id: args.head_sha.to_owned(),
         event,
         comments: Vec::new(),
@@ -1455,6 +1521,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     }
     request.body = review_verdict(&request.body, None, blocker.as_ref());
     host.create_review(owner, repo, pr, &request).await?;
+    refresh_summary(&args, &bot, &request.body).await;
     drop(guard);
     Ok(Some(decision))
 }

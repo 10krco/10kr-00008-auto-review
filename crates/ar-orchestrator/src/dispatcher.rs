@@ -2293,6 +2293,18 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(())
         }
 
+        async fn edit_issue_comment(
+            &self,
+            _: &str,
+            _: &str,
+            comment_id: u64,
+            body: &str,
+        ) -> Result<(), ar_forge::HostError> {
+            assert_eq!(comment_id, 887);
+            self.issue_comments.lock().unwrap().push(body.to_owned());
+            Ok(())
+        }
+
         async fn get_compare_diff(
             &self,
             owner: &str,
@@ -2474,6 +2486,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
+            if self.prior_metadata.is_some() {
+                return Ok(vec![serde_json::from_value(serde_json::json!({
+                    "id": 887, "user": {"login": "review-bot"},
+                    "body": "<!-- auto-review:summary v1 -->\n\nOld verdict\n\nCode review details"
+                }))
+                .unwrap()]);
+            }
             Ok(Vec::new())
         }
 
@@ -2496,7 +2515,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if self.stale_request.is_none() && self.prior_event.is_none() {
                 return Ok(Vec::new());
             }
-            Ok(vec![ar_forge::PullReviewSummary {
+            let prior = ar_forge::PullReviewSummary {
                 body: self.prior_metadata.clone().unwrap_or_default(),
                 comments_count: Some(0),
                 commit_id: self.prior_metadata.as_ref().map(|_| "head".to_owned()),
@@ -2507,7 +2526,18 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                     is_bot: true,
                     login: "review-bot".to_owned(),
                 },
-            }])
+            };
+            let mut reviews = Vec::new();
+            if prior.state == "COMMENT" && self.prior_metadata.is_some() {
+                reviews.push(ar_forge::PullReviewSummary {
+                    commit_id: Some("old".to_owned()),
+                    state: "APPROVED".to_owned(),
+                    id: 21,
+                    ..prior.clone()
+                });
+            }
+            reviews.push(prior);
+            Ok(reviews)
         }
 
         async fn list_pull_reviews_for_update(
@@ -3260,6 +3290,52 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    fn metadata_host(prior: &'static str, errors: usize, config: &str) -> RecordingReviewHost {
+        let advisory = if config.contains("max_finding_severity") {
+            "1. Notes: 1"
+        } else {
+            "0"
+        };
+        let mut fake = RecordingReviewHost {
+                prior_event: Some(prior),
+                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: {advisory}. The pre-merge PR metadata check also requires changes.")),
+                ..RecordingReviewHost::default()
+            };
+        if !config.is_empty() {
+            fake.base_files
+                .insert(("trunk".into(), ".auto_review.yaml".into()), config.into());
+        }
+        fake
+    }
+
+    async fn replay_failed_metadata(
+        receipt: String,
+        history: Arc<InMemoryReviewHistory>,
+        failure: &'static str,
+    ) {
+        let replay = Arc::new(RecordingReviewHost {
+            prior_event: Some("REQUEST_CHANGES"),
+            prior_metadata: Some(receipt),
+            ..RecordingReviewHost::default()
+        });
+        let retry = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&replay),
+            Arc::new(Router::new().with(
+                ModelTier::Cheap,
+                Arc::new(CannedProvider::new(vec![failure])),
+            )),
+        )
+        .with_history(history);
+        retry
+            .dispatch_metadata_recheck(job_at("head").pr_key())
+            .await;
+        assert!(replay.review_requests.lock().unwrap().is_empty());
+        assert_eq!(
+            replay.status_requests.lock().unwrap()[0].3.state,
+            CommitStatusState::Failure
+        );
+    }
+
     #[tokio::test]
     async fn metadata_recheck_updates_only_the_reviewed_head_without_reasoning() {
         use ar_forge::ReviewEvent::{Approved, Comment, RequestChanges};
@@ -3283,6 +3359,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 Some(Approved),
                 false,
             ),
+            (
+                "REQUEST_CHANGES",
+                0,
+                PASS,
+                "approval: {mode: on, max_finding_severity: note}",
+                Some(Approved),
+                false,
+            ),
             ("REQUEST_CHANGES", 1, PASS, "", None, false),
             ("REQUEST_CHANGES", 0, "broken", "", None, false),
             ("REQUEST_CHANGES", 0, FAIL, "", None, false),
@@ -3296,16 +3380,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 false,
             ),
             ("COMMENT", 0, PASS, "", None, false),
+            ("COMMENT", 0, FAIL, "", Some(RequestChanges), false),
         ] {
-            let mut fake = RecordingReviewHost {
-                prior_event: Some(prior),
-                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: 0. The pre-merge PR metadata check also requires changes.")),
-                ..RecordingReviewHost::default()
-            };
-            if !config.is_empty() {
-                fake.base_files
-                    .insert(("trunk".into(), ".auto_review.yaml".into()), config.into());
-            }
+            let fake = metadata_host(prior, errors, config);
             let host = Arc::new(fake);
             let cheap = Arc::new(CannedProvider::new(vec![response]));
             let history = Arc::new(InMemoryReviewHistory::new());
@@ -3323,7 +3400,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             dispatcher.dispatch_metadata_recheck(job.clone()).await;
             assert!(cheap.seen.lock().unwrap().is_empty());
             history.record(&job, "head").await.unwrap();
-            dispatcher.dispatch_metadata_recheck(job).await;
+            dispatcher.dispatch_metadata_recheck(job.clone()).await;
+            if expected == Some(RequestChanges) {
+                let receipt = host.review_requests.lock().unwrap()[0].3.body.clone();
+                replay_failed_metadata(receipt, history, FAIL).await;
+            }
             assert!(host.clone_url_requests.lock().unwrap().is_empty());
             assert_eq!(!host.dismissals.lock().unwrap().is_empty(), dismissed);
             let reviews = host.review_requests.lock().unwrap();
@@ -3336,6 +3417,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             assert_eq!(statuses.len(), usize::from(expected.is_some()));
             if let Some(event) = expected {
                 assert_eq!(cheap.seen.lock().unwrap().len(), 1);
+                let summaries = host.issue_comments.lock().unwrap();
+                let updated = summaries.last().expect("updated verdict");
+                assert!(updated.contains("Code review details"));
+                assert!(updated.contains(&reviews[0].3.body));
                 if event == RequestChanges {
                     assert!(reviews[0].3.body.contains("## Pre-merge checks"));
                     assert_eq!(statuses[0].3.state, CommitStatusState::Failure);

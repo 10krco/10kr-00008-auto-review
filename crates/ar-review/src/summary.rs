@@ -422,7 +422,7 @@ pub(crate) fn render(
     let mut summary = format!("{SUMMARY_MARKER}\n\n{notice}{fallback}");
     // Preserve the machine-readable blocker count for metadata-only overrides
     // even when the visible verdict gives the metadata failure precedence.
-    if header.decision == Decision::ChangesRequested {
+    if header.decision == Decision::ChangesRequested || mapped.counts().advisory > 0 {
         if let Some((receipt, _)) = header.verdict.split_once('\n') {
             if let Some(end) = fallback.find('\n') {
                 fallback.insert_str(end, &format!("\n<!-- {receipt} -->"));

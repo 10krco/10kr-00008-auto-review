@@ -487,10 +487,6 @@ pub(super) fn map_review_with_evidence(
         (ReviewEvent::Comment, "Comment")
     };
     let advisory = suggestions.len();
-    let metadata = if metadata_blocks { FAILED_METADATA } else { "" };
-    let mut summary = format!(
-        "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
-    );
     let (config_advisory, mut inputs, policy) = context;
     inputs.errors = blockers;
     inputs.warnings = suggestions
@@ -501,7 +497,13 @@ pub(super) fn map_review_with_evidence(
     if metadata_blocks {
         inputs.flags.push("PR metadata requires changes");
     }
-    include_open_matches(&mut summary, &mut inputs, labels);
+    include_open_matches(&mut inputs, labels);
+    let mut summary = decision_line(verdict, &inputs, metadata_blocks);
+    if !labels.deduplicated.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&labels.deduplicated.len().to_string());
+        summary.push_str(" previously reported findings still open");
+    }
     findings.counts = Counts {
         by_path,
         blockers: inputs.errors,
@@ -549,24 +551,37 @@ pub(super) fn map_review_with_evidence(
     )
 }
 
+/// Keep the counts needed for approval on later metadata-only edits.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn decision_line(verdict: &str, inputs: &ApprovalInputs<'_>, metadata: bool) -> String {
+    let advisory = inputs.warnings.saturating_add(inputs.notes);
+    let mut line = format!(
+        "**{verdict}** \u{2014} Blocking findings: {}. Non-blocking findings: {advisory}.",
+        inputs.errors
+    );
+    if inputs.notes > 0 {
+        line.push_str(" Notes: ");
+        line.push_str(&inputs.notes.to_string());
+        line.push('.');
+    }
+    if metadata {
+        line.push_str(FAILED_METADATA);
+    }
+    line
+}
+
 /// Count matched candidates for approval without treating them as newly posted.
-fn include_open_matches(
-    summary: &mut String,
-    inputs: &mut ApprovalInputs<'_>,
-    labels: &Annotations,
-) {
-    if !labels.deduplicated.is_empty() {
-        for severity in &labels.deduplicated {
-            let count = match *severity {
-                ReviewSeverity::Error => &mut inputs.errors,
-                ReviewSeverity::Warning => &mut inputs.warnings,
-                ReviewSeverity::Note => &mut inputs.notes,
-            };
-            *count = count.saturating_add(1);
-        }
-        summary.push_str("\n\n");
-        summary.push_str(&labels.deduplicated.len().to_string());
-        summary.push_str(" previously reported findings still open");
+fn include_open_matches(inputs: &mut ApprovalInputs<'_>, labels: &Annotations) {
+    for severity in &labels.deduplicated {
+        let count = match *severity {
+            ReviewSeverity::Error => &mut inputs.errors,
+            ReviewSeverity::Warning => &mut inputs.warnings,
+            ReviewSeverity::Note => &mut inputs.notes,
+        };
+        *count = count.saturating_add(1);
     }
 }
 

@@ -27,6 +27,8 @@ pub struct BotReviewState {
     pub has_error_findings: bool,
     /// The review reports a failed PR metadata check.
     pub metadata_failed: bool,
+    /// Notes within the advisory count.
+    pub notes: usize,
     /// Host review identifier.
     pub review_id: u64,
 }
@@ -425,27 +427,47 @@ pub(super) async fn bot_review_state(
         .map(|comment| comment.body)
         .filter(|body| body.contains("Error:"))
         .collect();
-    // Standalone summaries retain the same receipt below the visible verdict.
     let mut lines = review.body.lines();
-    let summary = lines.next().and_then(|first| {
-        let receipt = if first.starts_with("\u{1f534} Changes requested \u{2014} ") {
-            lines.next()?.strip_prefix("<!-- ")?.strip_suffix(" -->")?
-        } else {
-            first
-        };
-        receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ")
-    });
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("**This approval only clears") {
+        first = lines.find(|line| !line.is_empty()).unwrap_or_default();
+    }
+    let receipt = if first.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix("<!-- ")?.strip_suffix(" -->"))
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    let summary = receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ");
     let summary_errors = summary
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(count, _)| count.parse::<usize>().is_ok_and(|n| n > 0));
-    let advisory = review
-        .body
-        .split_once("Non-blocking findings: ")
-        .and_then(|(_, text)| text.split_once('.'))
-        .and_then(|(count, _)| count.parse().ok())
+    let count = |field: &str| {
+        receipt
+            .split_once(field)?
+            .1
+            .split_once('.')?
+            .0
+            .parse::<usize>()
+            .ok()
+    };
+    // Older standalone reviews expose only the total, so assume warnings.
+    let advisory = count("Non-blocking findings: ")
+        .or_else(|| {
+            first
+                .strip_prefix("\u{1f7e1} No blocking findings \u{2014} ")?
+                .strip_suffix(" advisory findings")?
+                .parse()
+                .ok()
+        })
         .unwrap_or_default();
     BotReviewState {
         advisory,
+        notes: count(" Notes: ")
+            .filter(|notes| *notes <= advisory)
+            .unwrap_or_default(),
         review_id: review.id,
         event: review.state.clone(),
         has_error_findings: blocking

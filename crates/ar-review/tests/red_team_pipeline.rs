@@ -5553,6 +5553,33 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
+    reason = "exercise public review with two heads"
+)]
+async fn metadata_rechecks_have_a_current_review_after_a_repeated_failure() {
+    let title = Some("x".repeat(90));
+    let first = RecordingHost {
+        title: title.clone(),
+        ..Default::default()
+    };
+    let (host, _, _, _) = submit_to(first, "", Vec::new()).await;
+    let previous = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
+    let second = RecordingHost {
+        title,
+        prior_event: Some("REQUEST_CHANGES"),
+        prior_head: Some("old".to_owned()),
+        prior_body: previous.body,
+        ..Default::default()
+    };
+    let (current, _, _, _) = submit_to(second, "", Vec::new()).await;
+    let reviews = current.posted_reviews.lock().expect("reviews");
+    assert_eq!(reviews.first().expect("head receipt").commit_id, "head");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
     reason = "observe summary-only publication through the public pipeline"
 )]
 async fn unchanged_verdict_updates_only_the_summary() {
