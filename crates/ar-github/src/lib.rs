@@ -588,7 +588,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
                 repo,
                 pr_number,
                 comment_id,
-                token,
+                (token, None),
                 self.identity_timeout,
             )
             .await?;

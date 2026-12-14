@@ -73,8 +73,10 @@ The App-level grant is broader than thread resolution: **Contents: write** can
 also modify repository contents. Limit the installation to repositories you
 intend to grant that access to. auto_review still requests **Contents: read**
 for normal review and uses a separate, single-repository **Contents: write**
-token only for the native `resolveReviewThread` mutation. Inventory and
-verification after resolution still use the normal token.
+token for the native `resolveReviewThread` mutation. For an addressed finding,
+it first uses that same token to check `viewerCanResolve` on the identified
+bot thread. Inventory, ownership checks and verification after resolution
+still use the normal token.
 
 If a review says it could not confirm thread resolution, check the service logs
 for `could not confirm bot thread resolution`. If the token request was denied

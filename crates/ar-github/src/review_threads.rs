@@ -43,6 +43,15 @@ const THREAD_QUERIES: &str = "
     }
 ";
 
+/// Only the selected node's permission and resolution state need elevated access.
+const THREAD_PERMISSION: &str = "
+    query ThreadPermission($id: ID!) {
+        node(id: $id) {
+            ... on PullRequestReviewThread { id isResolved viewerCanResolve }
+        }
+    }
+";
+
 /// Mutation returning both the target thread ID and its resolution state.
 const RESOLVE_THREAD: &str = "
     mutation ResolveThread($id: ID!) {
@@ -325,6 +334,24 @@ struct ThreadCommentsData {
     node: ThreadComments,
 }
 
+/// Result of the selected thread permission query.
+#[derive(Deserialize)]
+struct PermissionData {
+    /// Only a matching, unresolved node with an explicit grant is eligible.
+    node: ThreadPermission,
+}
+
+/// Permission scoped to one token and thread.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadPermission {
+    /// Opaque node ID and native resolution state.
+    #[serde(flatten)]
+    state: ThreadState,
+    /// Grant for the token that will perform the mutation.
+    viewer_can_resolve: bool,
+}
+
 /// Opaque thread identity and native resolution state.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -350,25 +377,42 @@ impl<'client> ThreadClient<'client> {
         repo: &str,
         number: u64,
         comment_id: u64,
-        token: &str,
+        tokens: (&str, Option<&str>),
         identity_limit: Duration,
     ) -> Result<String, HostError> {
+        let (token, resolution_token) = tokens;
         let bot_id = self.authenticated_bot_id(token, identity_limit).await?;
         let (_, threads) = self.open_threads(owner, repo, number, token).await?;
-        threads
+        let selected = threads
             .into_iter()
             .find(|thread| {
-                thread.viewer_can_resolve == Some(true)
-                    && thread.comments.nodes.first().is_some_and(|root| {
-                        root.reply_to.is_none()
-                            && root.comment_id() == Some(comment_id)
-                            && root.author.as_ref().is_some_and(|author| {
-                                author.kind == "Bot" && author.database_id == Some(bot_id)
-                            })
-                    })
+                thread.comments.nodes.first().is_some_and(|root| {
+                    root.reply_to.is_none()
+                        && root.comment_id() == Some(comment_id)
+                        && root.author.as_ref().is_some_and(|author| {
+                            author.kind == "Bot" && author.database_id == Some(bot_id)
+                        })
+                })
             })
-            .map(|thread| thread.state.id)
-            .ok_or_else(|| incomplete("no resolvable bot root for addressed comment"))
+            .ok_or_else(|| incomplete("no bot root for addressed comment"))?;
+        let id = selected.state.id;
+        let allowed = if let Some(elevated) = resolution_token {
+            let data: PermissionData = self
+                .graphql(
+                    THREAD_PERMISSION,
+                    "ThreadPermission",
+                    json!({"id": id}),
+                    elevated,
+                )
+                .await?;
+            data.node.state.id == id && !data.node.state.is_resolved && data.node.viewer_can_resolve
+        } else {
+            selected.viewer_can_resolve == Some(true)
+        };
+        if !allowed {
+            return Err(incomplete("cannot resolve addressed thread"));
+        }
+        Ok(id)
     }
 
     /// Bind the authenticated App's slug to the distinct numeric bot user ID.

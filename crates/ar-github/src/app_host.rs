@@ -217,7 +217,7 @@ impl AppReviewHost {
         }
     }
 
-    /// Scope elevated access to the native mutation for both resolution paths.
+    /// Scope elevated access to the selected thread permission check and mutation.
     async fn thread_tokens(
         &self,
         owner: &str,
@@ -711,7 +711,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
                 repo,
                 pr_number,
                 comment_id,
-                &token,
+                (&token, Some(&resolution_token)),
                 self.identity_timeout,
             )
             .await?;

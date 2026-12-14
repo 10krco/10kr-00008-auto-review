@@ -5,7 +5,7 @@ use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
 use serde_json::{json, Value};
-use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "Bearer installation-token";
@@ -696,6 +696,19 @@ async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
 async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -> TestResult {
     for per_repository in [false, true] {
         let server = MockServer::start().await;
+        if per_repository {
+            Mock::given(method("POST"))
+                .and(path("/app/installations/42/access_tokens"))
+                .and(body_partial_json(
+                    json!({"permissions":{"contents":"write"}}),
+                ))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                    "token":"resolution-token", "expires_at":"2099-01-01T00:00:00Z"
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
         let host = review_host(&server, per_repository).await?;
         let body = "\u{2705} Addressed in deadbeef";
         Mock::given(method("POST"))
@@ -727,18 +740,37 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
                 resolved,
                 &connection(vec![root], 1, None),
             );
-            row["viewerCanResolve"] = json!(allowed);
+            // Inventory and mutation tokens can report opposite permissions.
+            row["viewerCanResolve"] = json!(allowed != per_repository);
+            if per_repository && matches!(id, 10 | 12) {
+                let node = format!("thread-{id}");
+                Mock::given(method("POST"))
+                    .and(path("/graphql"))
+                    .and(header("authorization", "Bearer resolution-token"))
+                    .and(body_partial_json(
+                        json!({"operationName":"ThreadPermission","variables":{"id":node}}),
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "data":{"node":{"id":node,"isResolved":false,"viewerCanResolve":allowed}}
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
             rows.push(row);
         }
         inventory(&server, None, threads(rows, 6, None), 6).await;
-        graphql(
-            &server,
-            "mutation ResolveThread",
-            json!({"id":"thread-12"}),
-            json!({"data":{"resolveReviewThread":{"thread":{"id":"thread-12","isResolved":true}}}}),
-            1,
-        )
-        .await;
+        let auth = if per_repository {
+            "Bearer resolution-token"
+        } else {
+            TOKEN
+        };
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(header("authorization", auth))
+            .and(body_partial_json(json!({"operationName":"ResolveThread","variables":{"id":"thread-12"}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"resolveReviewThread":{"thread":{"id":"thread-12","isResolved":true}}}})))
+            .expect(1).mount(&server).await;
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(|request: &Request| {
