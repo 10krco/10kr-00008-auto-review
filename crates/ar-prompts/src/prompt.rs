@@ -192,9 +192,7 @@ impl GuidelineBlocks {
             let available = GUIDELINES_MAX_BYTES
                 .saturating_sub(self.rules.len())
                 .min(limit);
-            if available > 0 {
-                Self::append(&mut self.rules, available, attrs, body, nonce);
-            }
+            Self::append(&mut self.rules, available, attrs, body, nonce);
         }
         status
     }
@@ -995,6 +993,29 @@ mod tests {
 #[cfg(test)]
 mod guideline_tests {
     use super::*;
+
+    #[test]
+    fn guideline_digest_contains_only_review_file_families() {
+        let nonce = &crate::fence_nonce("fixture", crate::process_nonce_salt());
+        let mut blocks = GuidelineBlocks::new("general", nonce).0;
+        for path in [
+            "REVIEW.md",
+            ".cursor/BUGBOT.md",
+            "src/REVIEW.md",
+            "src/.cursor/BUGBOT.md",
+        ] {
+            assert_eq!(
+                blocks.push_file(path, path, nonce),
+                GuidelineStatus::Applied
+            );
+            assert!(blocks.rules_digest().contains(path));
+        }
+        assert_eq!(
+            blocks.push_file("AGENTS.md", "general", nonce),
+            GuidelineStatus::Applied
+        );
+        assert!(!blocks.rules_digest().contains("general"));
+    }
 
     #[test]
     fn nearly_full_guideline_budget_requires_room_for_a_truncation_notice() {
