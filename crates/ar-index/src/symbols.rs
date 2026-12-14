@@ -24,14 +24,14 @@ const GO_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const GO_VERIFIER: &str = "
-(var_spec_list (var_spec name: (identifier) @name) @static)
+(var_spec name: (identifier) @binding)
+(const_spec name: (identifier) @binding)
+[(var_spec value: (expression_list)) (const_spec value: (expression_list))] @initializer
 ; Multi-name short declarations may reassign existing variables.
 (short_var_declaration left: (expression_list . (identifier) @binding .))
 (function_declaration name: (identifier) @name)              @function
 (method_declaration   name: (field_identifier) @name)        @function
 (type_spec name: (type_identifier) @name) @struct
-(const_spec name: (identifier) @name) @constant
-(var_declaration   (var_spec   name: (identifier) @name))    @static
 ";
 
 /// Tree-sitter query capturing Python definitions and their names.
@@ -447,6 +447,46 @@ fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symb
     Ok(symbols)
 }
 
+/// Go declares several names in a single spec. Only assign ownership
+/// when every name has a distinct expression. A multi-result call with
+/// several destinations belongs to the surrounding function or module.
+fn go_initializers(spec: Node<'_>, source: &str, visit: &mut impl FnMut(Symbol, Range<usize>)) {
+    let Some(values) = spec.child_by_field_name("value") else {
+        return;
+    };
+    let mut cursor = spec.walk();
+    let names: Vec<_> = spec
+        .children_by_field_name("name", &mut cursor)
+        .filter(|node| node.kind() == "identifier")
+        .collect();
+    let expressions: Vec<_> = values
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra())
+        .collect();
+    if names.len() != expressions.len() {
+        return;
+    }
+    for (name, value) in names.into_iter().zip(expressions) {
+        let line = |row: usize| u32::try_from(row.saturating_add(1)).unwrap_or(u32::MAX);
+        visit(
+            Symbol {
+                kind: if spec.kind() == "const_spec" {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Static
+                },
+                name: name
+                    .utf8_text(source.as_bytes())
+                    .unwrap_or_default()
+                    .to_owned(),
+                line_start: line(value.start_position().row),
+                line_end: line(value.end_position().row),
+            },
+            value.byte_range(),
+        );
+    }
+}
+
 /// Preserve exact containment when multiple symbols share the same line.
 #[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
 #[expect(
@@ -481,6 +521,10 @@ pub(crate) fn visit_symbols(
         let mut node_for_range: Option<Node> = None;
         for cap in query_match.captures() {
             let cap_name = capture_names[cap.index as usize];
+            if cap_name == "initializer" {
+                go_initializers(cap.node, source, &mut visit);
+                continue;
+            }
             if cap_name == "name" {
                 name = Some(
                     cap.node

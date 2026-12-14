@@ -1125,6 +1125,28 @@ def reset(target: int):
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn callers_pair_go_initializers_by_position() {
+        let dir = tempdir().expect("workspace");
+        let source = "package main\nvar (\nfirst, second = loadFirst(), /* next */ loadSecond()\n)\nvar a, b = pair()\nconst A, B = len(\"a\"), len(\"bb\")\nvar c, d = loadFirst(), loadSecond()";
+        fs::write(dir.path().join("value.go"), source).expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("loadFirst"),
+            "value.go:3 in first\nvalue.go:7 in c"
+        );
+        assert_eq!(
+            toolbox.find_callers("loadSecond"),
+            "value.go:3 in second\nvalue.go:7 in d"
+        );
+        assert_eq!(toolbox.find_callers("pair"), "value.go:5 in <module>");
+        assert_eq!(
+            toolbox.find_callers("len"),
+            "value.go:6 in A\nvalue.go:6 in B"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
         let dir = tempdir().expect("workspace");
         fs::write(
