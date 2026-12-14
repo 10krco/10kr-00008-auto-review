@@ -5192,6 +5192,26 @@ path_instructions:
     }
 
     #[tokio::test]
+    async fn review_generation_skips_linked_issue_when_base_config_is_unavailable() {
+        let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
+        let host = RecordingReviewHost {
+            file_error: Some("API error 500: upstream unavailable".to_owned()),
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&head.url);
+        host.set_pr_head_sha(&head.sha);
+        let mut live = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        live.body = "Fixes #12".to_owned();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        let provider = Arc::new(CannedProvider::new(vec![]));
+
+        run_with(&host, Arc::clone(&provider), None, &head.sha).await;
+
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(!prompt.contains("Linked issues"));
+    }
+
+    #[tokio::test]
     async fn review_generation_uses_base_branch_guidelines_and_ignored_paths() {
         let head = head_repo_with(&[
             (".auto_review.yaml", HEAD_KEYS_CONFIG),

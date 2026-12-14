@@ -573,6 +573,16 @@ impl RepoConfig {
         });
         settings
     }
+
+    /// A failed base read cannot establish whether the repository opted out.
+    pub(crate) fn unavailable() -> Self {
+        let mut policy = serde_yaml::Mapping::new();
+        policy.insert("enabled".into(), false.into());
+        Self {
+            linked_issues: serde_yaml::Value::Mapping(policy),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for RepoConfig {

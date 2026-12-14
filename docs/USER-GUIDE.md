@@ -589,6 +589,8 @@ linked_issues:
 ```
 
 Set `enabled: false` to skip all lookups and omit the section.
+The reviewer also skips lookups when the base configuration cannot be read
+or parsed. A missing configuration file uses the defaults above.
 Enabling `allow_cross_repo` also accepts `Fixes owner/repo#12` on the same
 host. Enable it only when issue text from every repository the bot can read
 may be shared with the model provider and readers of the PR review.

@@ -104,7 +104,11 @@ impl LoadedRepoConfig {
     /// Built-in defaults with an optional fallback `warning`.
     fn defaults(warning: Option<String>) -> Self {
         Self {
-            config: RepoConfig::default(),
+            config: if warning.is_some() {
+                RepoConfig::unavailable()
+            } else {
+                RepoConfig::default()
+            },
             provenance: ConfigProvenance::Default,
             warning,
         }
