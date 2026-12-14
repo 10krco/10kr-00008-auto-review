@@ -17,6 +17,7 @@ use core::time::Duration;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -100,6 +101,8 @@ pub struct Client {
     capabilities: Arc<OnceCell<ar_forge::HostCapabilities>>,
     /// HTTP client carrying the token auth and JSON default headers.
     http: reqwest::Client,
+    /// Issue transfers may redirect to a repository outside the approved pair.
+    issue_http: reqwest::Client,
     /// Actual token account, independent of a configured review bot login.
     pat_login: Arc<OnceCell<String>>,
     /// Successful version probe, shared by every clone.
@@ -512,7 +515,7 @@ impl Client {
             title: String,
         }
         let url = self.url(&format!("repos/{owner}/{repo}/issues/{n}"))?;
-        let resp = self.http.get(url).send().await?;
+        let resp = self.issue_http.get(url).send().await?;
         let status = resp.status();
         if status.as_u16() == 404 {
             return Ok(None);
@@ -802,11 +805,16 @@ impl Client {
             USER_AGENT,
             HeaderValue::from_static(concat!("auto_review/", env!("CARGO_PKG_VERSION"))),
         );
+        let issue_http = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .redirect(RedirectPolicy::none())
+            .build()?;
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .build()?;
         Ok(Self {
             http,
+            issue_http,
             base,
             token: token.to_owned(),
             capabilities: Arc::new(OnceCell::new()),

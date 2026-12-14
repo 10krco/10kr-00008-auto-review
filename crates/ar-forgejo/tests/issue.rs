@@ -227,3 +227,31 @@ async fn get_issue_treats_other_4xx_as_errors() {
 
     assert!(err.message().contains("403"), "{}", err.message());
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "integration test assertions"
+)]
+#[expect(clippy::expect_used, reason = "a transfer must return a lookup error")]
+async fn get_issue_rejects_transferred_issue() {
+    let (server, client) = mock_host().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/api/v1/repos/other/r/issues/13"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/other/r/issues/13"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(serde_json::Value::Null)))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let host: &dyn ReviewHost = &client;
+    host.get_issue("o", "r", 12)
+        .await
+        .expect_err("transferred issue");
+}

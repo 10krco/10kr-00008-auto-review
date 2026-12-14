@@ -317,3 +317,33 @@ async fn app_review_host_get_issue_returns_none_on_404() -> TestResult {
     assert!(issue.is_none());
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "integration test assertions"
+)]
+#[expect(clippy::expect_used, reason = "a transfer must return a lookup error")]
+async fn get_issue_rejects_transferred_issue() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/other/repo/issues/13"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/other/repo/issues/13"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = Client::new(&server.uri(), "app-jwt")?;
+    let host = InstallationReviewHost::new(client, "installation-token");
+    host.get_issue("owner", "repo", 12)
+        .await
+        .expect_err("transferred issue");
+    Ok(())
+}

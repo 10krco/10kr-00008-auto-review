@@ -617,7 +617,8 @@ false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
 
 PR authors can choose which issues the reviewer fetches with the bot's
-repository access. GitHub local lookups are enabled by default. Forgejo
+repository access. Issue lookups never follow redirects to a transferred issue.
+GitHub local lookups are enabled by default. Forgejo
 can grant different access to Issues and Pull Requests, so local
 lookups require an operator approval listing the repository as both
 source and destination. Other

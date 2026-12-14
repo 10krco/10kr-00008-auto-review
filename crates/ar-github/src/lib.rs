@@ -26,6 +26,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -747,6 +748,8 @@ pub struct Client {
     http: reqwest::Client,
     /// Installation tokens reused until shortly before they expire.
     installation_tokens: Mutex<HashMap<InstallationTokenCacheKey, CachedInstallationToken>>,
+    /// Issue transfers may redirect to a repository outside the approved pair.
+    issue_http: reqwest::Client,
 }
 
 /// The authenticated GitHub App, as returned by `GET /app`.
@@ -802,12 +805,17 @@ impl Client {
             USER_AGENT,
             HeaderValue::from_static(concat!("auto_review/", env!("CARGO_PKG_VERSION"))),
         );
+        let issue_http = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .redirect(RedirectPolicy::none())
+            .build()?;
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .build()?;
 
         Ok(Self {
             http,
+            issue_http,
             base,
             app_auth,
             installation_tokens: Mutex::new(HashMap::new()),
@@ -1224,7 +1232,7 @@ impl Client {
         let url = self.url(&format!("repos/{owner}/{repo}/issues/{issue_number}"))?;
         let auth_value = Self::installation_auth_header(installation_token)?;
         let response = self
-            .http
+            .issue_http
             .get(url)
             .header(AUTHORIZATION, auth_value)
             .send()

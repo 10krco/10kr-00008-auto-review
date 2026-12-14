@@ -576,7 +576,8 @@ and links made only in the GitHub sidebar are excluded.
 
 By default the reviewer tries up to three distinct references, title first.
 Missing issues, failed lookups and references to PRs count toward this limit
-and are skipped. All lookups share a five-second deadline. When time runs
+and are skipped. Redirects, including transferred issues, are skipped too.
+All lookups share a five-second deadline. When time runs
 out, the review continues with the issues already fetched.
 Each issue title and body shares a 4 KiB fence in an 8 KiB
 section. The reviewer treats this text as untrusted.
