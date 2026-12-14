@@ -30,7 +30,7 @@ use core::fmt::Write as _;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use tokio::task;
+use tokio::runtime::Handle;
 
 /// Cap on the bytes returned to the model from a single `read_file`
 /// call. Tunes how aggressively long files get truncated.
@@ -199,18 +199,25 @@ impl Toolbox {
     /// Run the tool `action.tool` names and format its result for the
     /// model. `None` means the tool is unknown.
     async fn run(&self, action: &AgentAction) -> Option<String> {
+        // Directory scans, searches and indexing can visit a whole checkout.
+        let Ok(runtime) = Handle::try_current() else {
+            return self.run_blocking(action);
+        };
+        let toolbox = self.clone();
+        let call = action.clone();
+        runtime
+            .spawn_blocking(move || toolbox.run_blocking(&call))
+            .await
+            .unwrap_or_else(|_| Some("Tool error: workspace operation failed.".into()))
+    }
+
+    /// Execute a single synchronous workspace operation.
+    fn run_blocking(&self, action: &AgentAction) -> Option<String> {
         match action.tool.as_str() {
-            "find_symbol" => {
-                // Parsing a whole checkout must not block the async worker.
-                let toolbox = self.clone();
-                let name = action.name.clone().unwrap_or_default();
-                let kind = action.kind.clone();
-                Some(
-                    task::spawn_blocking(move || toolbox.find_symbol(&name, kind.as_deref()))
-                        .await
-                        .unwrap_or_else(|_| "Tool error: symbol lookup failed.".into()),
-                )
-            }
+            "find_symbol" => Some(self.find_symbol(
+                action.name.as_deref().unwrap_or_default(),
+                action.kind.as_deref(),
+            )),
             "list_dir" => Some(
                 list_dir(
                     &self.root,
@@ -795,5 +802,32 @@ mod tests {
                 .expect("instruction");
             assert!(prompt.content.contains("Give your terminal answer"));
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "runtime and workspace are required fixtures"
+    )]
+    fn directory_listing_uses_a_blocking_worker() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use tokio::runtime::Builder;
+        let started = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&started);
+        let runtime = Builder::new_current_thread()
+            .on_thread_start(move || seen.store(true, Ordering::Release))
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("workspace");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"tool":"list_dir","path":"."}"#,
+            r#"{"tool":"verdict","keep":true}"#,
+        ]));
+        let out = runtime.block_on(run(&provider, &Toolbox::new(dir.path()), 2));
+        assert_eq!(out.end, LoopEnd::Terminal(true));
+        assert!(
+            started.load(Ordering::Acquire),
+            "listing occupied the only async worker"
+        );
     }
 }
