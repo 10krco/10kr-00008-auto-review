@@ -530,6 +530,27 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn reply_to_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.client
+            .reply_to_review_comment(
+                owner,
+                repo,
+                pr_number,
+                comment_id,
+                body,
+                &self.installation_token,
+            )
+            .await
+    }
+
+    #[inline]
     async fn resolve_owned_review_thread(
         &self,
         owner: &str,
@@ -548,6 +569,30 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
                 self.identity_timeout,
             )
             .await
+    }
+
+    #[inline]
+    async fn resolve_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        _review_id: Option<u64>,
+    ) -> Result<(), ar_forge::HostError> {
+        let token = &self.installation_token;
+        let threads = crate::review_threads::ThreadClient::new(&self.client);
+        let id = threads
+            .addressed_thread(
+                owner,
+                repo,
+                pr_number,
+                comment_id,
+                (token, None),
+                self.identity_timeout,
+            )
+            .await?;
+        threads.resolve(&id, token).await
     }
 
     #[inline]
@@ -1927,6 +1972,28 @@ impl Client {
         }
 
         Ok(serde_json::from_str(&response_body)?)
+    }
+
+    /// Post a reply within the original review thread using the review token.
+    async fn reply_to_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &str,
+        token: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/pulls/{pr_number}/comments/{comment_id}/replies"
+            ))
+            .map_err(|error| host_error(&error))?;
+        let _: CreatedIssueComment = self
+            .post_with_installation_token(url, &CreateIssueComment { body }, token)
+            .await
+            .map_err(|error| host_error(&error))?;
+        Ok(())
     }
 
     /// Read every page or fail without returning a partial list.

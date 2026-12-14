@@ -5,7 +5,7 @@ use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "Bearer installation-token";
@@ -56,7 +56,11 @@ async fn graphql(
                     && body
                         .get("query")
                         .and_then(Value::as_str)
-                        .is_some_and(|query| query.contains(operation))
+                        .is_some_and(|query| {
+                            query.contains(operation)
+                                && (operation != "query ReviewThreads"
+                                    || query.contains("databaseId: fullDatabaseId"))
+                        })
                     && body.get("variables") == Some(&variables)
             })
         })
@@ -678,6 +682,127 @@ async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
         let last = reactions.last().ok_or("missing reaction")?;
         assert_eq!(last.user_login, "bob");
         assert_eq!(last.content, "-1");
+    }
+    Ok(())
+}
+
+async fn resolution_token(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .and(body_partial_json(
+            json!({"permissions":{"contents":"write"}}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "token":"resolution-token", "expires_at":"2099-01-01T00:00:00Z"
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::indexing_slicing,
+    clippy::default_numeric_fallback,
+    reason = "mock wire values and known JSON fields"
+)]
+#[tokio::test]
+async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        if per_repository {
+            resolution_token(&server).await;
+        }
+        let host = review_host(&server, per_repository).await?;
+        let body = "\u{2705} Addressed in deadbeef";
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/pulls/5/comments/12/replies"))
+            .and(header("authorization", TOKEN))
+            .and(body_json(json!({"body":body})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":99})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        host.reply_to_review_comment("o", "r", 5, 12, body).await?;
+        let mut rows = Vec::new();
+        for (id, kind, account, allowed, resolved, parent) in [
+            (8, "User", 77, true, false, None),
+            (9, "Bot", 78, true, false, None),
+            (10, "Bot", 77, false, false, None),
+            (11, "Bot", 77, true, true, None),
+            (13, "Bot", 77, true, false, Some("other")),
+            (14, "Bot", 77, true, false, None),
+            (12, "Bot", 77, true, false, None),
+        ] {
+            let finding = if id == 14 {
+                "advisory"
+            } else {
+                "\u{2705} **Addressed in deadbeef**\n\nadvisory"
+            };
+            let mut root = comment("root", kind, account, finding, parent);
+            root["databaseId"] = if id == 12 && per_repository {
+                json!("4904597513")
+            } else {
+                json!(id)
+            };
+            let mut row = thread(
+                &format!("thread-{id}"),
+                resolved,
+                &connection(vec![root], 1, None),
+            );
+            // Inventory and mutation tokens can report opposite permissions.
+            row["viewerCanResolve"] = json!(allowed != per_repository);
+            if per_repository && matches!(id, 10 | 12) {
+                let node = format!("thread-{id}");
+                Mock::given(method("POST"))
+                    .and(path("/graphql"))
+                    .and(header("authorization", "Bearer resolution-token"))
+                    .and(body_partial_json(
+                        json!({"operationName":"ThreadPermission","variables":{"id":node}}),
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "data":{"node":{"id":node,"isResolved":false,"viewerCanResolve":allowed}}
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            rows.push(row);
+        }
+        inventory(&server, None, threads(rows, 7, None), 7).await;
+        let auth = if per_repository {
+            "Bearer resolution-token"
+        } else {
+            TOKEN
+        };
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(header("authorization", auth))
+            .and(body_partial_json(json!({"operationName":"ResolveThread","variables":{"id":"thread-12"}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"resolveReviewThread":{"thread":{"id":"thread-12","isResolved":true}}}})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(|request: &Request| {
+                request.body_json::<Value>().is_ok_and(|payload| {
+                    payload["operationName"] == "ResolveThread"
+                        && payload["variables"]["id"] != "thread-12"
+                })
+            })
+            .respond_with(ResponseTemplate::new(403))
+            .expect(0)
+            .mount(&server)
+            .await;
+        for id in [8, 9, 10, 11, 13, 14] {
+            host.resolve_review_thread("o", "r", 5, id, None)
+                .await
+                .err()
+                .ok_or("unexpected success")?;
+        }
+        let target = if per_repository { 4_904_597_513 } else { 12 };
+        host.resolve_review_thread("o", "r", 5, target, None)
+            .await?;
+        server.verify().await;
     }
     Ok(())
 }

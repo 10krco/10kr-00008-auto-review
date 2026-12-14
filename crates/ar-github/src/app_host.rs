@@ -217,6 +217,34 @@ impl AppReviewHost {
         }
     }
 
+    /// Scope elevated access to the selected thread permission check and mutation.
+    async fn thread_tokens(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(String, String), ar_forge::HostError> {
+        let installation_id = self
+            .installation_id(owner, repo)
+            .await
+            .map_err(|error| host_error(&error))?;
+        let token = self
+            .review_token_for_installation(owner, repo, installation_id)
+            .await
+            .map_err(|error| host_error(&error))?;
+        // GitHub treats resolution as a merge-level operation. Don't elevate
+        // the inventory or any other review request to Contents: write.
+        let request = InstallationTokenRequest::for_repository(repo)
+            .with_permission("contents", Permission::Write)
+            .with_permission("pull_requests", Permission::Write);
+        // A denial of this scope doesn't invalidate the ordinary installation mapping.
+        let resolution_token = self
+            .client
+            .installation_token(installation_id, request)
+            .await
+            .map_err(|error| resolution_token_error(&error))?;
+        Ok((token, resolution_token.token))
+    }
+
     /// An installation token for `owner/repo`, as a host error on failure.
     async fn token(&self, owner: &str, repo: &str) -> Result<String, ar_forge::HostError> {
         self.installation_token_for(owner, repo)
@@ -624,6 +652,27 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn reply_to_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.client
+            .reply_to_review_comment(
+                owner,
+                repo,
+                pr_number,
+                comment_id,
+                body,
+                &self.token(owner, repo).await?,
+            )
+            .await
+    }
+
+    #[inline]
     async fn resolve_owned_review_thread(
         &self,
         owner: &str,
@@ -631,25 +680,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         pr_number: u64,
         thread: &ar_forge::OwnedReviewThread,
     ) -> Result<(), ar_forge::HostError> {
-        let installation_id = self
-            .installation_id(owner, repo)
-            .await
-            .map_err(|error| host_error(&error))?;
-        let token = self
-            .review_token_for_installation(owner, repo, installation_id)
-            .await
-            .map_err(|error| host_error(&error))?;
-        // GitHub treats resolution as a merge-level operation. Don't elevate
-        // the inventory or any other review request to Contents: write.
-        let request = InstallationTokenRequest::for_repository(repo)
-            .with_permission("contents", Permission::Write)
-            .with_permission("pull_requests", Permission::Write);
-        // A denial of this scope doesn't invalidate the ordinary installation mapping.
-        let resolution_token = self
-            .client
-            .installation_token(installation_id, request)
-            .await
-            .map_err(|error| resolution_token_error(&error))?;
+        let (token, resolution_token) = self.thread_tokens(owner, repo).await?;
         crate::review_threads::ThreadClient::new(&self.client)
             .resolve_owned_review_thread(
                 owner,
@@ -657,10 +688,34 @@ impl ar_forge::ReviewHost for AppReviewHost {
                 pr_number,
                 thread,
                 &token,
-                &resolution_token.token,
+                &resolution_token,
                 self.identity_timeout,
             )
             .await
+    }
+
+    #[inline]
+    async fn resolve_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        _review_id: Option<u64>,
+    ) -> Result<(), ar_forge::HostError> {
+        let (token, resolution_token) = self.thread_tokens(owner, repo).await?;
+        let threads = crate::review_threads::ThreadClient::new(&self.client);
+        let id = threads
+            .addressed_thread(
+                owner,
+                repo,
+                pr_number,
+                comment_id,
+                (&token, Some(&resolution_token)),
+                self.identity_timeout,
+            )
+            .await?;
+        threads.resolve(&id, &resolution_token).await
     }
 
     #[inline]

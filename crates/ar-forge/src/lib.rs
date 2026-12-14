@@ -203,6 +203,18 @@ pub struct OwnedReviewThread {
 }
 
 impl OwnedReviewThread {
+    /// Recover the original finding only from the bot's addressed edit, never a reply.
+    #[inline]
+    #[must_use = "only an edited finding is eligible for addressed thread resolution"]
+    pub fn addressed_finding(body: &str) -> Option<&str> {
+        body.strip_prefix("\u{2705} **Addressed in ")
+            .and_then(|tail| tail.split_once("**\n\n"))
+            .filter(|&(sha, _)| {
+                !sha.is_empty() && sha.len() <= 8 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
+            })
+            .map(|(_, original)| original)
+    }
+
     /// Iterate over every blocker in the native conversation.
     #[inline]
     pub fn findings(&self) -> impl Iterator<Item = &str> {
@@ -214,13 +226,7 @@ impl OwnedReviewThread {
     #[inline]
     #[must_use = "the result determines which owned conversations block approval"]
     pub fn is_blocker(body: &str) -> bool {
-        let original = body
-            .strip_prefix("\u{2705} **Addressed in ")
-            .and_then(|tail| tail.split_once("**\n\n"))
-            .filter(|&(sha, _)| {
-                !sha.is_empty() && sha.len() <= 8 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
-            })
-            .map_or(body, |(_, original)| original);
+        let original = Self::addressed_finding(body).unwrap_or(body);
         original.starts_with("\u{1f534} **Error:** ")
     }
 
@@ -518,6 +524,19 @@ pub trait ReviewHost: Send + Sync {
         None
     }
 
+    /// Reply to the bot's newly addressed root comment on this pull request.
+    #[inline]
+    async fn reply_to_review_comment(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _comment_id: u64,
+        _body: &str,
+    ) -> Result<(), HostError> {
+        Err(HostError::new("review comment replies are unavailable"))
+    }
+
     /// Resolve a previously inventoried bot-owned thread. Return an error
     /// if the mutation or ownership cannot be confirmed.
     #[inline]
@@ -531,6 +550,20 @@ pub trait ReviewHost: Send + Sync {
         Err(HostError::new(
             "bot review thread resolution is unavailable",
         ))
+    }
+
+    /// Resolve an addressed comment's conversation only after verifying bot ownership
+    /// of the root. Supply the enclosing review id when known to scope the lookup.
+    #[inline]
+    async fn resolve_review_thread(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _comment_id: u64,
+        _review_id: Option<u64>,
+    ) -> Result<(), HostError> {
+        Err(HostError::new("review thread resolution is unavailable"))
     }
 
     /// List all unresolved bot-owned blocking threads, or report why the

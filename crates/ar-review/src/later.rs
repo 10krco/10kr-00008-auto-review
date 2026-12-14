@@ -14,8 +14,13 @@ use ar_index::FindingStore;
 use ar_llm::{ModelTier, Router};
 use ar_prompts::ReviewOutput;
 use core::fmt::Write as _;
+use core::time::Duration;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::{timeout, Instant};
+
+/// Time spent on optional native thread operations across one publication.
+const THREAD_BUDGET: Duration = Duration::from_secs(30);
 
 /// Only created from the active, bot-authored marker set.
 #[expect(clippy::pub_with_shorthand, reason = "history internal")]
@@ -32,6 +37,8 @@ pub(super) struct Open {
     id: u64,
     /// Unambiguous durable posting.
     key: Option<FindingKey>,
+    /// Enclosing review for hosts that group comments by review.
+    review_id: Option<u64>,
 }
 
 /// Cache misses as well as successful reads for this assessment only.
@@ -73,6 +80,7 @@ impl From<&Occurrence<'_>> for Open {
             finding,
             head: prior.stored.map(|row| row.head_sha.clone()),
             id: prior.report.id,
+            review_id: prior.comment.review_id,
             key: prior.stored.map(|row| FindingKey {
                 pr: row.pr.clone(),
                 finding_id: marker.id.into(),
@@ -83,6 +91,53 @@ impl From<&Occurrence<'_>> for Open {
 }
 
 impl Open {
+    /// Native acknowledgments are best effort after the durable comment edit.
+    async fn acknowledge_thread(&self, args: &ReviewArgs<'_>) -> Result<(), &'static str> {
+        let host = args.host;
+        let capabilities = host.capabilities().await;
+        if !capabilities.thread_replies || !capabilities.resolve_threads {
+            tracing::warn!(
+                comment = self.id,
+                replies = capabilities.thread_replies,
+                resolve = capabilities.resolve_threads,
+                "limited native review thread support"
+            );
+        }
+        if capabilities.thread_replies {
+            let reply = format!("\u{2705} Addressed in {:.8}", args.head_sha);
+            host.reply_to_review_comment(args.owner, args.repo, args.pr_number, self.id, &reply)
+                .await
+                .map_err(|_error| "could not reply to addressed finding")?;
+        }
+        if capabilities.resolve_threads {
+            host.resolve_review_thread(
+                args.owner,
+                args.repo,
+                args.pr_number,
+                self.id,
+                self.review_id,
+            )
+            .await
+            .map_err(|_error| "could not resolve addressed finding")?;
+        }
+        Ok(())
+    }
+
+    /// A stalled host must not hold the publication lock indefinitely.
+    async fn bounded_acknowledgment(
+        &self,
+        args: &ReviewArgs<'_>,
+        remaining: &mut Duration,
+    ) -> Result<(), &'static str> {
+        if remaining.is_zero() {
+            return Err("no time left for native thread operations");
+        }
+        let start = Instant::now();
+        let result = timeout(*remaining, self.acknowledge_thread(args)).await;
+        *remaining = remaining.saturating_sub(start.elapsed());
+        result.unwrap_or(Err("native thread operation timed out"))
+    }
+
     /// Persist only after the snapshot-guarded edit succeeds.
     async fn edit(
         &self,
@@ -246,11 +301,19 @@ pub(crate) async fn since(
     let mut open = String::new();
     let mut new = String::new();
     let mut again = String::new();
+    let mut remaining = THREAD_BUDGET;
     for prior in &history.open {
         let mut section = &mut open;
         if let Some(source) = fixes.get(&prior.id) {
             if prior.edit(args, store, *source).await {
                 section = &mut addressed;
+                if let Err(reason) = prior.bounded_acknowledgment(args, &mut remaining).await {
+                    tracing::warn!(
+                        comment = prior.id,
+                        reason,
+                        "addressed finding retained its comment edit"
+                    );
+                }
             }
         }
         list(

@@ -3,6 +3,7 @@
 use super::{decode_json_response, host_error, Client, PAGINATION_MAX_PAGES, PAGINATION_PAGE_SIZE};
 use alloc::collections::BTreeMap;
 use ar_forge::{HostError, OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
+use core::iter::once;
 use core::time::Duration;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -201,10 +202,18 @@ async fn strict_reviews(client: &Client, pull: &str) -> Result<Vec<ReviewRow>, H
 }
 
 /// Fetch and validate each review's whole comment snapshot.
-async fn unresolved(client: &Client, pull: &str, actor: i64) -> Result<Vec<Thread>, HostError> {
+async fn unresolved(
+    client: &Client,
+    pull: &str,
+    actor: i64,
+    addressed: Option<(u64, Option<u64>)>,
+) -> Result<Vec<Thread>, HostError> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     for review in strict_reviews(client, pull).await? {
+        if matches!(addressed, Some((_, Some(id))) if id != review.id) {
+            continue;
+        }
         let url = client
             .url(&format!("{pull}/reviews/{}/comments", review.id))
             .map_err(|error| host_error(&error))?;
@@ -224,7 +233,14 @@ async fn unresolved(client: &Client, pull: &str, actor: i64) -> Result<Vec<Threa
                 "incomplete Forgejo per-review comment snapshot",
             ));
         }
-        collect_owned_roots(&review, comments, actor, &mut seen, &mut result)?;
+        collect_owned_roots(
+            &review,
+            comments,
+            actor,
+            addressed.map(|(id, _)| id),
+            &mut seen,
+            &mut result,
+        )?;
     }
     Ok(result)
 }
@@ -234,6 +250,7 @@ fn collect_owned_roots(
     review: &ReviewRow,
     comments: Vec<CommentRow>,
     actor: i64,
+    addressed: Option<u64>,
     seen: &mut HashSet<u64>,
     result: &mut Vec<Thread>,
 ) -> Result<(), HostError> {
@@ -262,7 +279,26 @@ fn collect_owned_roots(
         let Some(root) = ordered.next() else {
             continue;
         };
-        if root.is_owned_blocker(actor) && !root.is_resolved()? {
+        // A single addressed finding cannot clear another bot report sharing its anchor.
+        let selected = match addressed {
+            None => root.is_owned_blocker(actor),
+            Some(id) => {
+                let members = once(&root).chain(ordered.as_slice());
+                root.user.id == actor
+                    && members.clone().any(|row| {
+                        row.id == id
+                            && row.user.id == actor
+                            && OwnedReviewThread::addressed_finding(&row.body).is_some()
+                    })
+                    && members
+                        .filter(|row| row.user.id == actor && row.id != id)
+                        .all(|row| {
+                            row.body.starts_with("\u{2705} Addressed in ")
+                                || OwnedReviewThread::addressed_finding(&row.body).is_some()
+                        })
+            }
+        };
+        if selected && !root.is_resolved()? {
             // Forgejo uses the same native thread for independent inline
             // findings posted at this anchor. Resolving its root clears them all.
             let review_head = review.commit_id.as_deref();
@@ -313,7 +349,7 @@ pub(super) async fn inventory(
 ) -> Result<Vec<OwnedReviewThread>, HostError> {
     let actor = checked_actor(client).await?;
     let pull = format!("repos/{owner}/{repo}/pulls/{pr}");
-    Ok(unresolved(client, &pull, actor)
+    Ok(unresolved(client, &pull, actor, None)
         .await?
         .into_iter()
         .map(|thread| thread.owned)
@@ -334,17 +370,50 @@ pub(super) async fn resolve(
 ) -> Result<(), HostError> {
     let actor = checked_actor(client).await?;
     let pull = format!("repos/{owner}/{repo}/pulls/{pr}");
-    let current = unresolved(client, &pull, actor)
+    let current = unresolved(client, &pull, actor, None)
         .await?
         .into_iter()
         .find(|candidate| candidate.owned == *thread)
         .ok_or_else(|| {
             HostError::new("Forgejo review thread is not the same unresolved bot-owned root")
         })?;
+    resolve_root(client, owner, repo, &current.root).await
+}
+
+/// Resolve a newly addressed root even when the finding was advisory.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared only with the parent client"
+)]
+pub(super) async fn resolve_addressed(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    id: u64,
+    review_id: Option<u64>,
+) -> Result<(), HostError> {
+    let actor = checked_actor(client).await?;
+    let pull = format!("repos/{owner}/{repo}/pulls/{pr}");
+    let current = unresolved(client, &pull, actor, Some((id, review_id)))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| HostError::new("Forgejo could not confirm a fully addressed bot thread"))?;
+    resolve_root(client, owner, repo, &current.root).await
+}
+
+/// Use the verified root id and check the exact response.
+async fn resolve_root(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    current: &CommentRow,
+) -> Result<(), HostError> {
     let url = client
         .url(&format!(
             "repos/{owner}/{repo}/pulls/comments/{}/resolve",
-            current.root.id
+            current.id
         ))
         .map_err(|error| host_error(&error))?;
     let response = client
@@ -357,7 +426,7 @@ pub(super) async fn resolve(
     let root: CommentRow = decode_json_response(response)
         .await
         .map_err(|error| host_error(&error))?;
-    if !root.same_root(&current.root) || !root.is_resolved()? {
+    if !root.same_root(current) || !root.is_resolved()? {
         return Err(HostError::new(
             "Forgejo did not confirm resolution of the expected review root",
         ));
