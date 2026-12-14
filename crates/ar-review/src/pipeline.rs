@@ -2,7 +2,9 @@
 //! changed files, run the host-free review core, add PR metadata checks and
 //! the usage footer, and post the review.
 
-use crate::approval::{ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode};
+use crate::approval::{
+    recommend, ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode,
+};
 use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, delta_files, DEFAULT_MAX_DIFF_BYTES};
@@ -15,8 +17,9 @@ use crate::mapping::{
 };
 use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
-    effective_bot_review, latest_bot_review, ready_verdict, recommendation_paragraph, try_dismiss,
-    DismissFailure,
+    bot_review_state, effective_bot_review, latest_bot_review, ready_verdict,
+    recommendation_paragraph, submission_baseline, try_dismiss, Cleared, DismissFailure,
+    FAILED_METADATA,
 };
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -50,6 +53,16 @@ use tokio::sync::Mutex as AsyncMutex;
 type UsageEntry = (ModelTier, String, String, u32, u32);
 /// Shared sink the usage collector closure appends to.
 type UsageLog = Arc<Mutex<Vec<UsageEntry>>>;
+
+/// An unavailable check cannot withdraw a previous change request.
+enum MetadataVerdict {
+    /// Actionable metadata failure.
+    Failed(PrMetadataValidation),
+    /// Accepted, including repository waivers.
+    Passed,
+    /// Disabled or missing a reliable answer.
+    Unavailable,
+}
 
 /// Only a complete issue listing establishes that no summary exists.
 enum SummaryTarget {
@@ -883,39 +896,35 @@ async fn review_files<'args>(
     ))
 }
 
-/// Run the configured PR metadata checks: the deterministic title-length
-/// check first, then the cheap-tier quality check.
-async fn validate_pr_metadata(
-    args: &ReviewArgs<'_>,
+/// Apply the same deterministic checks and Cheap-tier waivers for both review paths.
+async fn evaluate_pr_metadata(
     llm: &LlmRouter,
-    fence_nonce: &str,
-) -> Option<PrMetadataValidation> {
-    if !args.pr_metadata_check.enabled {
-        return None;
+    title: &str,
+    body: &str,
+    cfg: &PrMetadataCheck,
+) -> MetadataVerdict {
+    if !cfg.enabled {
+        return MetadataVerdict::Unavailable;
     }
-    if let Some(validation) = validate_pr_metadata_title_length(args.pr_title) {
-        return Some(validation);
+    let validation = if let Some(validation) = validate_pr_metadata_title_length(title) {
+        validation
+    } else {
+        let nonce = fence_nonce(title, process_nonce_salt());
+        let Some(validation) =
+            validate_pr_metadata_quality(llm, title, body, &cfg.additional_rules, &nonce).await
+        else {
+            return MetadataVerdict::Unavailable;
+        };
+        validation
+    };
+    let waived_empty_body = body.trim().is_empty()
+        && !cfg.checks.body_required
+        && is_empty_body_specific_metadata_failure(&validation);
+    if validation.passed || has_clearly_acceptable_pr_metadata(title, body) || waived_empty_body {
+        MetadataVerdict::Passed
+    } else {
+        MetadataVerdict::Failed(validation)
     }
-    validate_pr_metadata_quality(
-        llm,
-        args.pr_title,
-        args.pr_body,
-        &args.pr_metadata_check.additional_rules,
-        fence_nonce,
-    )
-    .await
-}
-
-/// Whether a failed metadata verdict should block the review: not when
-/// the metadata is clearly acceptable, and not for a missing-body-only
-/// failure on a repository that does not require a body.
-fn metadata_failure_blocks(args: &ReviewArgs<'_>, validation: &PrMetadataValidation) -> bool {
-    let waived_empty_body = args.pr_body.trim().is_empty()
-        && !args.pr_metadata_check.checks.body_required
-        && is_empty_body_specific_metadata_failure(validation);
-    !validation.passed
-        && !has_clearly_acceptable_pr_metadata(args.pr_title, args.pr_body)
-        && !waived_empty_body
 }
 
 /// Reverse a prior human-override marker once the PR passes cleanly. If this
@@ -948,6 +957,7 @@ async fn strip_override_marker_after_clean_review(args: &ReviewArgs<'_>, event: 
 
 /// The full PR diff (override or host), before prompt filtering.
 async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> {
+    log_review_target(args);
     match args.diff_override {
         Some(override_diff) => Ok(override_diff.to_owned()),
         None => Ok(args
@@ -1350,6 +1360,105 @@ pub async fn review_pull_request_with_increment(
     review_pull_request_with_workspace(args, increment, None).await
 }
 
+/// Publish only transitions into or out of a metadata-only block.
+///
+/// # Errors
+///
+/// Returns a host error if the current decision cannot be verified or updated.
+#[inline]
+pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, ReviewError> {
+    let Ok(policy) = args.approval.as_ref() else {
+        return Ok(None);
+    };
+    let host = args.host;
+    let bot = host.bot_login().await?;
+    let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
+    let reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
+    let Some(prior) = submission_baseline(&reviews, &bot) else {
+        return Ok(None);
+    };
+    if prior.commit_id.as_deref() != Some(args.head_sha) {
+        return Ok(None);
+    }
+    let state = bot_review_state(host, owner, repo, pr, prior).await;
+    if state.has_error_findings
+        || (state.metadata_failed
+            && recommendation_paragraph(&prior.body).is_some_and(|value| {
+                value.starts_with("Changes requested \u{2014} blocking findings")
+            }))
+        || !(state.metadata_failed
+            || state.event.eq_ignore_ascii_case("COMMENT")
+            || state.event.eq_ignore_ascii_case("APPROVED"))
+    {
+        return Ok(None);
+    }
+    let verdict = evaluate_pr_metadata(
+        args.llm,
+        args.pr_title,
+        args.pr_body,
+        &args.pr_metadata_check,
+    )
+    .await;
+    let blocker = match verdict {
+        MetadataVerdict::Passed if state.metadata_failed => None,
+        MetadataVerdict::Failed(validation) if !state.metadata_failed => Some(validation),
+        MetadataVerdict::Failed(_) | MetadataVerdict::Passed | MetadataVerdict::Unavailable => {
+            return Ok(None)
+        }
+    };
+    let guard = publication_lock(&args).lock_owned().await;
+    let current = host.list_pull_reviews_for_update(owner, repo, pr).await?;
+    if submission_baseline(&current, &bot).is_none_or(|review| {
+        review.id != prior.id
+            || review.state != prior.state
+            || review.body != prior.body
+            || review.commit_id != prior.commit_id
+    }) || !host
+        .unresolved_owned_review_threads(owner, repo, pr)
+        .await?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let files = review_files(&args).await?;
+    let (mut inputs, _) = evidence(&args, &files, &bot, None, policy).await;
+    // Earlier summaries do not distinguish warnings from notes. Retain
+    // the stricter classification for a policy that disallows warnings.
+    inputs.warnings = state.advisory;
+    let (event, label, marker) = if blocker.is_some() {
+        inputs.flags.push("PR metadata requires changes");
+        (
+            ReviewEvent::RequestChanges,
+            "Changes requested",
+            FAILED_METADATA,
+        )
+    } else {
+        (ReviewEvent::Comment, "Comment", "")
+    };
+    let recommendation = recommend(&inputs, policy);
+    let mut request = CreateReviewRequest {
+        body: format!("**{label}** \u{2014} Blocking findings: 0. Non-blocking findings: {}.{marker}\n\nMerge recommendation: {recommendation}", state.advisory),
+        commit_id: args.head_sha.to_owned(),
+        event,
+        comments: Vec::new(),
+    };
+    let (decision, confirmed) = apply_approval(
+        &args,
+        (&bot, Some(prior)),
+        policy.mode,
+        recommendation,
+        &mut request,
+    )
+    .await;
+    if !confirmed {
+        return Ok(None);
+    }
+    request.body = review_verdict(&request.body, None, blocker.as_ref());
+    host.create_review(owner, repo, pr, &request).await?;
+    drop(guard);
+    Ok(Some(decision))
+}
+
 /// Keep blocking events intact. Only trusted policy can promote a comment.
 async fn apply_approval(
     args: &ReviewArgs<'_>,
@@ -1357,10 +1466,10 @@ async fn apply_approval(
     mode: Mode,
     recommendation: MergeRecommendation,
     request: &mut CreateReviewRequest,
-) -> Decision {
+) -> (Decision, bool) {
     tracing::info!(pr = args.pr_number, mode = ?mode, %recommendation, "evaluated approval policy");
     if request.event != ReviewEvent::Comment {
-        return Decision::ChangesRequested;
+        return (Decision::ChangesRequested, true);
     }
     if recommendation == MergeRecommendation::Ready {
         let verdict = ready_verdict(
@@ -1380,7 +1489,7 @@ async fn apply_approval(
         (Mode::On, MergeRecommendation::Ready) => {
             request.event = ReviewEvent::Approved;
             request.body = request.body.replacen("**Comment**", "**Approved**", 1);
-            return Decision::Approved;
+            return (Decision::Approved, true);
         }
         (Mode::Shadow, MergeRecommendation::Ready) => {
             request
@@ -1403,7 +1512,7 @@ async fn apply_approval(
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
         .map(|review| review.id)
     else {
-        return comment;
+        return (comment, true);
     };
     let dismissal = try_dismiss(
         args.host,
@@ -1431,9 +1540,9 @@ async fn apply_approval(
             .body
             .replacen("**Comment**", "**Clearing approval**", 1);
         request.body.insert_str(0, "**This approval only clears the earlier change request and is not a merge-readiness approval.**\n\n");
-        return Decision::ClearedStale;
+        return (Decision::ClearedStale, true);
     }
-    comment
+    (comment, matches!(dismissal, Ok(Cleared::Dismissed)))
 }
 
 /// Collect the same eligibility evidence for all posting modes.
@@ -1596,42 +1705,63 @@ async fn core_args<'run>(
     (core, guidance)
 }
 
-/// Only surface metadata failures that prevent approval.
-async fn blocking_metadata(
-    args: &ReviewArgs<'_>,
+/// Pin publication to the metadata evaluated after the reasoning pass.
+async fn metadata_snapshot(args: &ReviewArgs<'_>) -> Option<ar_forge::PullRequestSummary> {
+    if args.pr_metadata_check.enabled {
+        args.host
+            .get_metadata_snapshot(args.owner, args.repo, args.pr_number)
+            .await
+            .ok()
+    } else {
+        None
+    }
+}
+
+/// Use the same refreshed values for the gate and the Ready receipt.
+async fn gate_metadata<'review>(
+    input: ReviewArgs<'review>,
     llm: &LlmRouter,
-    nonce: &str,
-) -> Option<PrMetadataValidation> {
-    validate_pr_metadata(args, llm, nonce)
-        .await
-        .filter(|validation| metadata_failure_blocks(args, validation))
+    live: Option<&'review ar_forge::PullRequestSummary>,
+) -> (ReviewArgs<'review>, Option<PrMetadataValidation>) {
+    let args = ReviewArgs {
+        pr_title: live.map_or(input.pr_title, |pr| pr.title.as_str()),
+        pr_body: live.map_or(input.pr_body, |pr| pr.body.as_str()),
+        ..input
+    };
+    let metadata_blocker =
+        match evaluate_pr_metadata(llm, args.pr_title, args.pr_body, &args.pr_metadata_check).await
+        {
+            MetadataVerdict::Failed(validation) => Some(validation),
+            MetadataVerdict::Passed | MetadataVerdict::Unavailable => None,
+        };
+
+    (args, metadata_blocker)
 }
 
 /// A caller supplying a standalone compare patch can request incremental
 /// guidance. Full review callers may know the previous head for history alone.
 async fn review_with_walkthrough(
-    args: ReviewArgs<'_>,
+    input: ReviewArgs<'_>,
     increment: Option<&str>,
     workspace: Option<&PreparedWorkspace>,
     store: Option<&dyn ar_index::FindingStore>,
     walkthrough_base: Option<&str>,
 ) -> Result<ReviewOutcome, ReviewError> {
-    log_review_target(&args);
-    let (llm, usage) = router_with_usage_log(args.llm);
+    let (llm, usage) = router_with_usage_log(input.llm);
 
-    let raw_diff = full_review_diff(&args).await?;
-    let changed_files = review_files(&args).await?;
+    let raw_diff = full_review_diff(&input).await?;
+    let changed_files = review_files(&input).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let paths = review_paths(&changed_files, args.ignored_paths);
+    let paths = review_paths(&changed_files, input.ignored_paths);
     let (diff, withheld_paths, pruned_increment) =
-        prepare_diffs(&raw_diff, increment, args.ignored_paths);
-    let repo_full = format!("{}/{}", args.owner, args.repo);
+        prepare_diffs(&raw_diff, increment, input.ignored_paths);
+    let repo_full = format!("{}/{}", input.owner, input.repo);
     // Snapshot before model calls. A newer decision must survive this review.
-    let bot_login = args.host.bot_login().await.unwrap_or_default();
-    let (prior_discussion, prior, history) = prior_discussion(&args, &bot_login, store).await;
-    let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
+    let bot_login = input.host.bot_login().await.unwrap_or_default();
+    let (prior_discussion, prior, history) = prior_discussion(&input, &bot_login, store).await;
+    let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
     let (core, guidance) = core_args(
-        &args,
+        &input,
         &llm,
         (&repo_full, &diff, &paths),
         workspace,
@@ -1641,7 +1771,8 @@ async fn review_with_walkthrough(
     let draft = run_review_core_with_increment(core, pruned_increment.as_deref()).await?;
     let mut output = draft.output;
     retain_in_scope(&mut output, &diff);
-    let metadata_blocker = blocking_metadata(&args, &llm, &fence_nonce).await;
+    let live = metadata_snapshot(&input).await;
+    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref()).await;
 
     let labels = &mut Annotations {
         uncertain: draft.uncertain,
@@ -1675,7 +1806,7 @@ async fn review_with_walkthrough(
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
-    let decision = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
+    let (decision, _) = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
@@ -3445,6 +3576,14 @@ mod tests {
     async fn low_quality_pr_metadata_failure_posts_pre_merge_checks_request_changes() {
         let server = review_server().await;
         Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number":7, "state":"open", "title":"edited title", "body":"edited description",
+                "head":{"ref":"feature","sha":"deadbeef"}, "base":{"ref":"main","sha":"base"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 "diff --git a/src/x.rs b/src/x.rs\n\
@@ -3542,7 +3681,7 @@ mod tests {
         let cheap_prompts = cheap.user_prompts();
         let metadata_prompt_seen = cheap_prompts
             .iter()
-            .any(|prompt| prompt.contains("fix") && prompt.contains("todo"));
+            .any(|prompt| prompt.contains("edited title") && prompt.contains("edited description"));
         let pre_merge_section = review_body
             .split_once("## Pre-merge checks")
             .map_or_default(|(_, section)| section);

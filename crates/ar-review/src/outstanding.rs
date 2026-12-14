@@ -17,6 +17,8 @@ pub(super) const FAILED_METADATA: &str = " The pre-merge PR metadata check also 
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct BotReviewState {
+    /// Advisory count retained for policy re-evaluation.
+    pub advisory: usize,
     /// Inline Error comments for chat's override summary.
     pub error_findings: Vec<String>,
     /// Host-normalized review state.
@@ -184,7 +186,11 @@ fn latest_bot_entry<'reviews>(
 
 /// Only for publication, a later comment can supersede a dismissed decision.
 /// Active change requests still take precedence over every comment.
-fn submission_baseline<'reviews>(
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn submission_baseline<'reviews>(
     reviews: &'reviews [PullReviewSummary],
     bot: &str,
 ) -> Option<&'reviews PullReviewSummary> {
@@ -390,6 +396,21 @@ pub async fn latest_bot_review_state(
     else {
         return Ok(None);
     };
+    Ok(Some(bot_review_state(host, owner, repo, pr, &review).await))
+}
+
+/// Interpret one already selected decision, including its inline evidence.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) async fn bot_review_state(
+    host: &dyn ReviewHost,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    review: &PullReviewSummary,
+) -> BotReviewState {
     let blocking = review.state.eq_ignore_ascii_case("REQUEST_CHANGES");
     let comments = if blocking && review.comments_count != Some(0) {
         host.list_pull_review_comments(owner, repo, pr, review.id)
@@ -417,14 +438,21 @@ pub async fn latest_bot_review_state(
     let summary_errors = summary
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(count, _)| count.parse::<usize>().is_ok_and(|n| n > 0));
-    Ok(Some(BotReviewState {
+    let advisory = review
+        .body
+        .split_once("Non-blocking findings: ")
+        .and_then(|(_, text)| text.split_once('.'))
+        .and_then(|(count, _)| count.parse().ok())
+        .unwrap_or_default();
+    BotReviewState {
+        advisory,
         review_id: review.id,
-        event: review.state,
+        event: review.state.clone(),
         has_error_findings: blocking
             && (unavailable || summary_errors || !error_findings.is_empty()),
         metadata_failed: blocking && summary.is_some_and(|line| line.ends_with(FAILED_METADATA)),
         error_findings,
-    }))
+    }
 }
 
 #[cfg(test)]

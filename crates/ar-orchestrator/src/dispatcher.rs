@@ -8,7 +8,7 @@ use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::GuidelineFiles;
-use ar_review::pipeline::PublicationCounts;
+use ar_review::pipeline::{recheck_metadata, PublicationCounts};
 use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
@@ -206,6 +206,9 @@ impl PreparedReview {
 /// Resolves a job at worker admission, or returns `None` to skip it.
 pub type ReviewPreparation = Pin<Box<dyn Future<Output = Option<PreparedReview>> + Send>>;
 
+/// Metadata edits identify a PR. Its head is resolved at execution time.
+pub type MetadataRecheckJob = PrKey;
+
 /// Direct requests intentionally use current PR metadata without automatic admission.
 type ReviewInput = (ReviewJob, Option<Box<PullRequestSummary>>);
 
@@ -220,6 +223,10 @@ type ReviewInput = (ReviewJob, Option<Box<PullRequestSummary>>);
 )]
 pub trait JobDispatcher: Send + Sync {
     async fn dispatch(&self, job: ReviewJob);
+
+    /// Only dispatchers with review history can recheck edited PR metadata.
+    #[inline]
+    async fn dispatch_metadata_recheck(&self, _job: MetadataRecheckJob) {}
 
     /// Prepare a job immediately before a worker accepts it. `key` identifies
     /// the PR before admission and must match the prepared job.
@@ -370,6 +377,11 @@ impl JobDispatcher for InlineDispatcher {
     #[inline]
     async fn dispatch(&self, job: ReviewJob) {
         self.run((job, None)).await;
+    }
+
+    #[inline]
+    async fn dispatch_metadata_recheck(&self, job: MetadataRecheckJob) {
+        run_metadata_recheck(self.host.as_ref(), self.history.as_ref(), &self.llm, &job).await;
     }
 
     #[inline]
@@ -705,6 +717,21 @@ impl JobDispatcher for SpawningDispatcher {
     #[inline]
     async fn dispatch(&self, job: ReviewJob) {
         self.enqueue(job.pr_key(), ready(Some((job, None))), None);
+    }
+
+    #[inline]
+    async fn dispatch_metadata_recheck(&self, job: MetadataRecheckJob) {
+        let queue = self.pr_queues.queue(job.clone());
+        let host = Arc::clone(&self.host);
+        let history = Arc::clone(&self.history);
+        let llm = Arc::clone(&self.llm);
+        let concurrency = self.concurrency_limit.clone();
+        let observer = self.observer.clone();
+        tokio::spawn(async move {
+            let _guard = queue.lock.lock().await;
+            let _permit = acquire_review_permit(concurrency.as_ref(), observer.as_deref()).await;
+            run_metadata_recheck(host.as_ref(), history.as_ref(), &llm, &job).await;
+        });
     }
 
     #[inline]
@@ -1620,6 +1647,97 @@ async fn fetch_incremental_diff(
     }
 }
 
+/// Resolve the edited PR inside the same queue as full reviews.
+async fn run_metadata_recheck(
+    host: &dyn ReviewHost,
+    history: &dyn ReviewHistory,
+    llm: &LlmRouter,
+    job: &MetadataRecheckJob,
+) {
+    if let Err(error) = recheck_reviewed_head(host, history, llm, job).await {
+        tracing::warn!(?job,%error,"could not recheck PR metadata");
+    }
+}
+
+/// Do not spend model calls or change review history for unreviewed revisions.
+async fn recheck_reviewed_head(
+    host: &dyn ReviewHost,
+    history: &dyn ReviewHistory,
+    llm: &LlmRouter,
+    job: &MetadataRecheckJob,
+) -> Result<(), ReviewError> {
+    let (owner, repo, pr) = (&job.owner, &job.repo, job.pr_number);
+    let snapshot = host.get_pull_request(owner, repo, pr).await?;
+    let head = snapshot.head.sha.as_str();
+    if snapshot.draft
+        || snapshot.merged
+        || !snapshot.state.eq_ignore_ascii_case("open")
+        || head.is_empty()
+        || history.last_reviewed(job).await.ok().flatten().as_deref() != Some(head)
+    {
+        return Ok(());
+    }
+    let loaded = load_repo_config_from_base(host, owner, repo, &snapshot.base.ref_name).await;
+    let config = loaded.config;
+    if loaded.warning.is_some() || !config.enabled || !config.pr_metadata_check.enabled {
+        return Ok(());
+    }
+    let publication = PublicationHost::new(host, &snapshot);
+    let updated = recheck_metadata(ReviewArgs {
+        review: config.review(),
+        provider: host.provider(),
+        finding_feedback_hint: false,
+        approval: config
+            .approval()
+            .map_err(|_invalid| "invalid approval policy"),
+        increment_truncated: false,
+        author_login: &snapshot.author_login,
+        host: &publication,
+        llm,
+        owner,
+        repo,
+        pr_number: pr,
+        head_sha: head,
+        base_ref: &BaseRef::from(&snapshot.base),
+        pr_title: &snapshot.title,
+        pr_body: &snapshot.body,
+        ignored_paths: &build_glob_set(&[]),
+        min_severity: severity_floor_from_env(),
+        config_path: "",
+        guidelines: "",
+        repo_context: &ar_review::ReviewContext::default(),
+        changed_files_override: None,
+        diff_override: None,
+        previous_review_sha: None,
+        verify_mode: VerifyMode::Simple,
+        workspace_path: None,
+        pr_metadata_check: config.pr_metadata_check,
+    })
+    .await?;
+    let Some(decision) = updated else {
+        return Ok(());
+    };
+    publication.check(owner, repo, pr).await?;
+    let (state, description) = if decision == Decision::ChangesRequested {
+        (CommitStatusState::Failure, "PR metadata requires changes")
+    } else {
+        (CommitStatusState::Success, "PR metadata checks passed")
+    };
+    host.post_commit_status(
+        owner,
+        repo,
+        head,
+        &CommitStatus {
+            state,
+            description: description.into(),
+            target_url: String::new(),
+            context: STATUS_CONTEXT.into(),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Post a commit status on the job's head SHA; failures are logged only.
 async fn post_review_status(
     host: &dyn ReviewHost,
@@ -2027,6 +2145,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_head_sha: Mutex<Option<String>>,
         pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
         prior_event: Option<&'static str>,
+        prior_metadata: Option<String>,
         readback: Readback,
         reject_review: bool,
         resolved_threads: Mutex<Vec<String>>,
@@ -2378,9 +2497,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 return Ok(Vec::new());
             }
             Ok(vec![ar_forge::PullReviewSummary {
-                body: String::new(),
+                body: self.prior_metadata.clone().unwrap_or_default(),
                 comments_count: Some(0),
-                commit_id: None,
+                commit_id: self.prior_metadata.as_ref().map(|_| "head".to_owned()),
                 dismissed: false,
                 id: 22,
                 state: self.prior_event.unwrap_or("REQUEST_CHANGES").to_owned(),
@@ -3142,14 +3261,118 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    async fn metadata_recheck_updates_only_the_reviewed_head_without_reasoning() {
+        use ar_forge::ReviewEvent::{Approved, Comment, RequestChanges};
+        const PASS: &str = r#"{"passed":true,"rationale":"ok","offending_text":""}"#;
+        const FAIL: &str = r#"{"passed":false,"rationale":"vague","offending_text":"title"}"#;
+        for (prior, errors, response, config, expected, dismissed) in [
+            ("REQUEST_CHANGES", usize::MIN, PASS, "", Some(Comment), true),
+            (
+                "REQUEST_CHANGES",
+                0,
+                PASS,
+                "approval:\n  mode: on\n  exclude_authors: [alice]",
+                Some(Comment),
+                true,
+            ),
+            (
+                "REQUEST_CHANGES",
+                0,
+                PASS,
+                "approval:\n  mode: on",
+                Some(Approved),
+                false,
+            ),
+            ("REQUEST_CHANGES", 1, PASS, "", None, false),
+            ("REQUEST_CHANGES", 0, "broken", "", None, false),
+            ("REQUEST_CHANGES", 0, FAIL, "", None, false),
+            ("APPROVED", 0, FAIL, "", Some(RequestChanges), false),
+            (
+                "COMMENT",
+                0,
+                FAIL,
+                "pr_metadata_check:\n  enabled: false",
+                None,
+                false,
+            ),
+            ("COMMENT", 0, PASS, "", None, false),
+        ] {
+            let mut fake = RecordingReviewHost {
+                prior_event: Some(prior),
+                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: 0. The pre-merge PR metadata check also requires changes.")),
+                ..RecordingReviewHost::default()
+            };
+            if !config.is_empty() {
+                fake.base_files
+                    .insert(("trunk".into(), ".auto_review.yaml".into()), config.into());
+            }
+            let host = Arc::new(fake);
+            let cheap = Arc::new(CannedProvider::new(vec![response]));
+            let history = Arc::new(InMemoryReviewHistory::new());
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(
+                    Router::new().with(ModelTier::Cheap, Arc::<CannedProvider>::clone(&cheap)),
+                ),
+            )
+            .with_history(Arc::<InMemoryReviewHistory>::clone(&history));
+            let job = job_at("head").pr_key();
+            dispatcher.dispatch_metadata_recheck(job.clone()).await;
+            assert!(cheap.seen.lock().unwrap().is_empty());
+            history.record(&job, "old").await.unwrap();
+            dispatcher.dispatch_metadata_recheck(job.clone()).await;
+            assert!(cheap.seen.lock().unwrap().is_empty());
+            history.record(&job, "head").await.unwrap();
+            dispatcher.dispatch_metadata_recheck(job).await;
+            assert!(host.clone_url_requests.lock().unwrap().is_empty());
+            assert_eq!(!host.dismissals.lock().unwrap().is_empty(), dismissed);
+            let reviews = host.review_requests.lock().unwrap();
+            let statuses = host.status_requests.lock().unwrap();
+            assert_eq!(
+                reviews.first().map(|review| &review.3.event),
+                expected.as_ref(),
+                "{prior} {config}"
+            );
+            assert_eq!(statuses.len(), usize::from(expected.is_some()));
+            if let Some(event) = expected {
+                assert_eq!(cheap.seen.lock().unwrap().len(), 1);
+                if event == RequestChanges {
+                    assert!(reviews[0].3.body.contains("## Pre-merge checks"));
+                    assert_eq!(statuses[0].3.state, CommitStatusState::Failure);
+                } else {
+                    assert_eq!(statuses[0].3.state, CommitStatusState::Success);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_snapshot_accepts_early_edits_and_blocks_later_edits() {
+        let host = RecordingReviewHost::default();
+        let initial = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        let guarded = PublicationHost::new(&host, &initial);
+        let mut edited = initial.clone();
+        edited.title = "new title".into();
+        edited.body = "new description".into();
+        *host.pr_snapshot_override.lock().unwrap() = Some(edited.clone());
+        let gated = guarded
+            .get_metadata_snapshot("alice", "widgets", 42)
+            .await
+            .unwrap();
+        assert_eq!((gated.title, gated.body), (edited.title, edited.body));
+        guarded.check("alice", "widgets", 42).await.unwrap();
+        *host.pr_snapshot_override.lock().unwrap() = None;
+        assert!(guarded.check("alice", "widgets", 42).await.is_err());
+        assert!(guarded.was_superseded());
+    }
+
+    #[tokio::test]
     async fn edit_during_diff_does_not_publish_or_record_a_stale_verdict() {
-        let edits: [fn(&mut ar_forge::PullRequestSummary); 8] = [
+        let edits: [fn(&mut ar_forge::PullRequestSummary); 6] = [
             |pr| pr.author_login.clear(),
             |pr| pr.base.ref_name = "release".into(),
             |pr| pr.base.sha = "new-base".into(),
             |pr| pr.head.sha = "new-head".into(),
-            |pr| pr.title = "new title".into(),
-            |pr| pr.body = "new body".into(),
             |pr| pr.state = "closed".into(),
             |pr| pr.draft = true,
         ];
@@ -4296,7 +4519,7 @@ path_instructions:
             1,
             "a PR-supplied enabled: false must not disable its own review"
         );
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 3);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 4);
         let statuses = host.status_requests.lock().unwrap();
         let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
         assert!(
@@ -4835,7 +5058,7 @@ path_instructions:
         )
         .await;
 
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 3);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 4);
         assert_eq!(
             host.file_requests.lock().unwrap().as_slice(),
             &[

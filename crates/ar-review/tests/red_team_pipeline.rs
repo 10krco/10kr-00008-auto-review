@@ -403,7 +403,7 @@ impl ar_review::ReviewHost for RecordingHost {
             merged: false,
             author_login: "alice".to_owned(),
             number: pr_number,
-            title: "title".to_owned(),
+            title: self.title.clone().unwrap_or_else(|| "title".to_owned()),
             body: "body".to_owned(),
             draft: false,
             state: "open".to_owned(),

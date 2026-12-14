@@ -6,12 +6,15 @@ use ar_forge::{
 use ar_forgejo::CommitStatus;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Read-before-write guard. The forge can still change the PR between the
 /// check and the write; the process-local PR queue only serializes our jobs.
 pub struct PublicationHost<'snapshot> {
     /// Forge client that owns the actual reads and writes.
     host: &'snapshot dyn ReviewHost,
+    /// Title and body seen by the metadata gate.
+    metadata: OnceLock<(String, String)>,
     /// PR state used to compute the verdict.
     snapshot: &'snapshot PullRequestSummary,
     /// Once an edit is observed, no subsequent write may succeed.
@@ -26,12 +29,16 @@ impl<'snapshot> PublicationHost<'snapshot> {
         }
         let live = self.host.get_pull_request(owner, repo, pr_number).await?;
         let expected = self.snapshot;
+        let (title, body) = self
+            .metadata
+            .get()
+            .map_or((&expected.title, &expected.body), |text| (&text.0, &text.1));
         if same_admission_state(expected, &live)
             && live
                 .author_login
                 .eq_ignore_ascii_case(&expected.author_login)
-            && live.title == expected.title
-            && live.body == expected.body
+            && live.title == *title
+            && live.body == *body
         {
             Ok(())
         } else {
@@ -44,6 +51,7 @@ impl<'snapshot> PublicationHost<'snapshot> {
     pub fn new(host: &'snapshot dyn ReviewHost, snapshot: &'snapshot PullRequestSummary) -> Self {
         Self {
             host,
+            metadata: OnceLock::new(),
             snapshot,
             superseded: AtomicBool::new(false),
         }
@@ -142,6 +150,22 @@ impl ReviewHost for PublicationHost<'_> {
         self.host
             .get_file_content(owner, repo, file_path, ref_)
             .await
+    }
+
+    async fn get_metadata_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<PullRequestSummary, HostError> {
+        let live = self
+            .host
+            .get_pull_request(owner, repo, pr_number)
+            .await
+            .inspect_err(|_| self.superseded.store(true, Ordering::Relaxed))?;
+        self.metadata
+            .get_or_init(|| (live.title.clone(), live.body.clone()));
+        Ok(live)
     }
 
     async fn get_outcome_diff(
