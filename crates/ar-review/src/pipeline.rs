@@ -14,7 +14,9 @@ use crate::mapping::{
     finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
 };
 use crate::noise::effective_policy;
-use crate::outstanding::{latest_bot_review, ready_verdict, try_dismiss, DismissFailure};
+use crate::outstanding::{
+    effective_bot_review, latest_bot_review, ready_verdict, try_dismiss, DismissFailure,
+};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
@@ -1051,7 +1053,7 @@ async fn pending_notice(
             .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
             .await
             .ok()
-            .and_then(|reviews| latest_bot_review(reviews, bot))
+            .and_then(|reviews| effective_bot_review(reviews, bot, args.head_sha, &req.body))
     } else {
         None
     };

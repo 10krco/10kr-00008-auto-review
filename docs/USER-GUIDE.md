@@ -90,7 +90,10 @@ After the first review, a run with the same verdict and no new inline
 comments updates the summary and commit status without submitting another
 review. Usage and costs are still recorded. The bot submits a review if it
 needs to approve an override, cannot confirm its prior verdict or cannot
-publish the summary separately.
+publish the summary separately. An approval only counts for the head it
+reviewed, so a new push can require a fresh approval. A run that withdraws
+a recorded Ready recommendation also submits a new review so chat cannot
+act on the earlier recommendation.
 
 Each review gives the merge recommendation, lists failed pre-merge checks
 and links to **Review summary**. On GitHub and Forgejo the bot updates

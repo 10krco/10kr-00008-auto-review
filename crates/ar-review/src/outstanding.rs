@@ -209,25 +209,7 @@ pub fn latest_bot_recommendation(
     if bot_login.trim().is_empty() || head.trim().is_empty() {
         return None;
     }
-    let review = reviews
-        .iter()
-        .filter(|review| {
-            // A dismissed approval withdraws consent until a new review.
-            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
-                && review.commit_id.as_deref() == Some(head)
-                && !review.dismissed
-                && review.state.eq_ignore_ascii_case("APPROVED");
-            review.user.login.eq_ignore_ascii_case(bot_login)
-                && !live_receipt
-                && review
-                    .commit_id
-                    .as_deref()
-                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
-        })
-        .max_by_key(|review| review.id)?;
-    if review.dismissed || review.commit_id.as_deref() != Some(head) {
-        return None;
-    }
+    let review = recommendation_review(reviews, bot_login, head)?;
     let verdict = recommendation_paragraph(&review.body)?;
     match verdict.lines().next()? {
         "Ready"
@@ -248,6 +230,60 @@ pub fn latest_bot_recommendation(
         }
         _ => None,
     }
+}
+
+/// Chat ignores its own approval receipts, but honors later withdrawals.
+fn recommendation_review<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot_login: &str,
+    head: &str,
+) -> Option<&'reviews PullReviewSummary> {
+    let review = reviews
+        .iter()
+        .filter(|review| {
+            // A dismissed approval withdraws consent until a new review.
+            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
+                && review.commit_id.as_deref() == Some(head)
+                && !review.dismissed
+                && review.state.eq_ignore_ascii_case("APPROVED");
+            review.user.login.eq_ignore_ascii_case(bot_login)
+                && !live_receipt
+                && review
+                    .commit_id
+                    .as_deref()
+                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
+        })
+        .max_by_key(|review| review.id)?;
+    if review.dismissed || review.commit_id.as_deref() != Some(head) {
+        return None;
+    }
+    Some(review)
+}
+
+/// An approval covers one head. A new verdict must also supersede a
+/// recorded Ready that chat would otherwise continue to rely on.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn effective_bot_review(
+    reviews: Vec<PullReviewSummary>,
+    bot: &str,
+    head: &str,
+    verdict: &str,
+) -> Option<PullReviewSummary> {
+    let recorded = recommendation_review(&reviews, bot, head)
+        .and_then(|review| recommendation_paragraph(&review.body));
+    let ready = recorded.filter(|value| value.lines().next() == Some("Ready"));
+    let next = recommendation_paragraph(verdict);
+    if ready.is_some() && ready != next {
+        return None;
+    }
+    let same_ready = ready == next.filter(|value| value.lines().next() == Some("Ready"));
+    latest_bot_review(reviews, bot).filter(|review| {
+        !review.state.eq_ignore_ascii_case("APPROVED")
+            || (review.commit_id.as_deref() == Some(head) && same_ready)
+    })
 }
 
 /// Only the generated preamble is authoritative. Later paragraphs can
