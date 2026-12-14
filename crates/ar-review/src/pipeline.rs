@@ -726,8 +726,9 @@ fn owns_summary(comment: &PrReviewComment, bot: &str) -> bool {
         && comment.body.starts_with(SUMMARY_MARKER)
 }
 
-/// A linked summary can veto a submitted Ready when another worker
-/// superseded its provisional write. Standalone reviews have no dependency.
+/// A conflicting summary can veto a submitted Ready even when a worker
+/// fell back to a standalone review. Only a complete inventory establishes
+/// the absence of a withdrawal.
 #[inline]
 pub async fn summary_confirms_ready(
     host: &dyn ReviewHost,
@@ -737,19 +738,18 @@ pub async fn summary_confirms_ready(
     bot: &str,
     review: &PullReviewSummary,
 ) -> bool {
-    let Some(link) = review
+    let link = review
         .body
         .split("\n\n")
-        .find_map(|paragraph| paragraph.strip_prefix("[Review summary](#issuecomment-"))
-    else {
-        return true;
-    };
-    let SummaryTarget::Conversation(Some(current)) =
-        summary_target(host, owner, repo, pr, bot).await
+        .find_map(|paragraph| paragraph.strip_prefix("[Review summary](#issuecomment-"));
+    let SummaryTarget::Conversation(summary) = summary_target(host, owner, repo, pr, bot).await
     else {
         return false;
     };
-    if link.strip_suffix(')') != Some(&*current.id.to_string()) {
+    let Some(current) = summary else {
+        return link.is_none();
+    };
+    if link.is_some_and(|target| target != format!("{})", current.id)) {
         return false;
     }
     let verdict = current

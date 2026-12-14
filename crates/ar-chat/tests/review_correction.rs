@@ -847,8 +847,39 @@ mod policy {
             assert_eq!(endpoint.ends_with("/reviews"), allowed, "{response}");
         }
         // A failed read must also veto approval.
-        let (endpoint, _) = chat_policy_response("carol", "approval: {mode: on}", &[review]).await;
+        let (endpoint, _) = policy_with_comments(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            &[review],
+            None,
+            None,
+            None,
+        )
+        .await;
         assert!(endpoint.ends_with("/comments"));
+    }
+
+    #[tokio::test]
+    async fn chat_policy_checks_standalone_summary() {
+        let id: u64 = 42;
+        let withdrawn = serde_json::json!([{
+            "id": id, "user": {"login":"auto-review"},
+            "body": "<!-- auto-review:summary v1 -->\n\nMerge recommendation: Changes requested \u{2014} blocking findings"
+        }]);
+        for comments in [Some(withdrawn), None] {
+            let (endpoint, response) = policy_with_comments(
+                "pr-author",
+                "carol",
+                "approval: {mode: on}",
+                &[policy_review(7, "Ready")],
+                None,
+                None,
+                comments,
+            )
+            .await;
+            assert!(endpoint.ends_with("/comments"), "{response}");
+        }
     }
 
     async fn policy_with_first_read(
@@ -859,7 +890,16 @@ mod policy {
         initial: Option<(&[serde_json::Value], Change)>,
         update: Option<(&str, &str, &str)>,
     ) -> (String, serde_json::Value) {
-        policy_with_comments(author, commenter, config, inventory, initial, update, None).await
+        policy_with_comments(
+            author,
+            commenter,
+            config,
+            inventory,
+            initial,
+            update,
+            Some(serde_json::json!([])),
+        )
+        .await
     }
 
     async fn mount_policy_comments(server: &MockServer, comments: Option<serde_json::Value>) {
