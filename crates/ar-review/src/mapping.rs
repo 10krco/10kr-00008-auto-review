@@ -9,7 +9,7 @@ use crate::history::Annotations;
 use crate::noise::rank_and_cap;
 use crate::outstanding::FAILED_METADATA;
 use crate::scope::posted_range;
-use crate::summary::{bounded, REVIEW_BODY_MAX_BYTES};
+use crate::summary::{bounded, Counts, REVIEW_BODY_MAX_BYTES};
 use crate::threads::{comparison_footer, stamp_comparison, ThreadStatus};
 
 use crate::workspace_tools::{check_relative_path, has_evidence_line};
@@ -129,6 +129,8 @@ pub struct PostedFinding {
 /// Keep the body findings separate until approval text fixes the available space.
 #[derive(Default)]
 pub struct MappedFindings {
+    /// Summary totals before the body byte budget.
+    counts: Counts,
     /// Candidates collapsed by exact message and anchor.
     duplicates: usize,
     /// Byte position of the end of each complete finding.
@@ -175,6 +177,19 @@ pub(super) struct Marker<'body> {
     pub predecessor: Option<u64>,
     /// Normalized headline fingerprint.
     pub text: &'body str,
+}
+
+impl MappedFindings {
+    /// Summary totals independent of the body budget.
+    pub(crate) const fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    /// Include only edits acknowledged by the host.
+    pub(crate) const fn reconcile(&mut self, open: usize, addressed: usize) {
+        self.counts.open = open;
+        self.counts.addressed = addressed;
+    }
 }
 
 impl PublishedFindings {
@@ -479,6 +494,16 @@ pub(super) fn map_review_with_evidence(
         inputs.flags.push("PR metadata requires changes");
     }
     include_open_matches(&mut summary, &mut inputs, labels);
+    findings.counts = Counts {
+        blockers: inputs.errors,
+        advisory: inputs.warnings.saturating_add(inputs.notes),
+        selected_inline: comments.len(),
+        non_inline: blockers
+            .saturating_add(advisory)
+            .saturating_sub(comments.len()),
+        open: labels.deduplicated.len(),
+        addressed: 0,
+    };
     if threads.blocks() {
         inputs.flags.push("review threads require attention");
     }

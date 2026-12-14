@@ -345,6 +345,9 @@ pub(super) fn effective_bot_review(
 pub(super) fn recommendation_paragraph(body: &str) -> Option<&str> {
     let mut paragraphs = body.split("\n\n");
     let mut paragraph = paragraphs.next()?;
+    if paragraph.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
+        return paragraphs.next()?.strip_prefix("Merge recommendation: ");
+    }
     if paragraph.starts_with("**This approval only clears the earlier change request") {
         paragraph = paragraphs.next()?;
     }
@@ -401,11 +404,16 @@ pub async fn latest_bot_review_state(
         .map(|comment| comment.body)
         .filter(|body| body.contains("Error:"))
         .collect();
-    // The first line also counts file-level errors and GitHub's folded inline findings.
-    let summary =
-        review.body.lines().next().and_then(|line| {
-            line.strip_prefix("**Changes requested** \u{2014} Blocking findings: ")
-        });
+    // Standalone summaries retain the same receipt below the visible verdict.
+    let mut lines = review.body.lines();
+    let summary = lines.next().and_then(|first| {
+        let receipt = if first.starts_with("\u{1f534} Changes requested \u{2014} ") {
+            lines.next()?.strip_prefix("<!-- ")?.strip_suffix(" -->")?
+        } else {
+            first
+        };
+        receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ")
+    });
     let summary_errors = summary
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(count, _)| count.parse::<usize>().is_ok_and(|n| n > 0));
@@ -460,6 +468,23 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":login})))
             .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "require a bot review from this fixture")]
+    async fn counts_fallback_errors_even_when_metadata_takes_precedence() {
+        for count in [0, 1] {
+            let body = format!("\u{1f534} Changes requested \u{2014} PR metadata check failed\n<!-- **Changes requested** \u{2014} Blocking findings: {count}. Non-blocking findings: 0.{} -->\n\nMerge recommendation: Changes requested", super::FAILED_METADATA);
+            let (_server, client) = fixture(json!([
+                {"id":5,"user":{"login":"bot"},"state":"REQUEST_CHANGES","body":body,"comments_count":0}
+            ])).await;
+            let state = latest_bot_review_state(&client, "o", "r", 7, "bot")
+                .await
+                .expect("read")
+                .expect("review");
+            assert!(state.metadata_failed);
+            assert_eq!(state.has_error_findings, count > 0);
+        }
     }
 
     #[tokio::test]
