@@ -4787,6 +4787,10 @@ async fn head_only_guidelines_never_enter_the_prompt() {
             "---\napplyTo: '**/*.ts,**/*.tsx'\nexcludeAgent: cloud-agent\n---\nWEB-COPILOT",
         ),
         (
+            ".github/instructions/brace.instructions.md",
+            "---\napplyTo: 'src/**/*.{ts,tsx}, docs/*.md'\n---\nBRACE-COPILOT",
+        ),
+        (
             ".github/instructions/direct.instructions.md",
             "---\napplyTo: 'src/*.tsx'\n---\nUNRELATED-DIRECT",
         ),
@@ -4833,6 +4837,13 @@ async fn head_only_guidelines_never_enter_the_prompt() {
         "HEAD-ONLY",
     )
     .expect("head change");
+    for file in ["web/ui.instructions.md", "added.instructions.md"] {
+        std::fs::write(
+            root.path().join(".github/instructions").join(file),
+            "---\napplyTo: '**'\n---\nHEAD-ONLY-SCOPED",
+        )
+        .expect("scoped head change");
+    }
     std::fs::write(root.path().join("REVIEW.md"), "HEAD-ONLY").expect("head change");
     std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
     git(&["add", "."]);
@@ -4883,6 +4894,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     }
     assert!(prompt.contains("GLOBAL-COPILOT"));
     assert!(prompt.contains("WEB-COPILOT"));
+    assert!(prompt.contains("BRACE-COPILOT"));
     assert!(!prompt.contains("EXCLUDED-REVIEW"));
     assert!(!prompt.contains("UNRELATED-"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));

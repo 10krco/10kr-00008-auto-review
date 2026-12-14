@@ -51,6 +51,41 @@ fn split_header(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Separate applyTo patterns without splitting globset alternations,
+/// character classes or escaped commas. `GlobBuilder` validates each pattern.
+fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        ClassStart,
+        Escaped,
+        Member,
+        Negated,
+        Pattern,
+    }
+    let mut braces: usize = 0;
+    let mut state = State::Pattern;
+    patterns.split(move |ch| {
+        state = match (state, ch) {
+            (State::Pattern, ',') => return braces == 0,
+            (State::Pattern, '\\') => State::Escaped,
+            (State::Pattern, '[') => State::ClassStart,
+            (State::Pattern, '{') => {
+                braces = braces.saturating_add(1);
+                State::Pattern
+            }
+            (State::Pattern, '}') => {
+                braces = braces.saturating_sub(1);
+                State::Pattern
+            }
+            (State::ClassStart, '!' | '^') => State::Negated,
+            // A leading ']' after the optional negation is a class member.
+            (State::Member, ']') | (State::Pattern | State::Escaped, _) => State::Pattern,
+            (State::ClassStart | State::Negated | State::Member, _) => State::Member,
+        };
+        false
+    })
+}
+
 /// Return just the instruction body, or the recorded skip reason.
 pub fn scoped_instructions<'file>(
     text: &'file str,
@@ -66,7 +101,7 @@ pub fn scoped_instructions<'file>(
     }
     let patterns = fields.apply_to.ok_or("missing applyTo")?;
     let mut matched = false;
-    for pattern in patterns.split(',').map(str::trim) {
+    for pattern in split_globs(&patterns).map(str::trim) {
         if pattern.is_empty() {
             return Err("invalid applyTo");
         }
@@ -208,6 +243,27 @@ mod tests {
             Err("no matching path")
         );
         assert_eq!(scoped_instructions(text, &[]), Err("no matching path"));
+    }
+
+    #[test]
+    fn copilot_guidelines_keep_commas_within_globs() {
+        let text =
+            "---\napplyTo: 'src/**/*.{ts,tsx}, docs/*.md, a[,]b, c\\,d, e[],]f, g[!,]h'\n---\nrule";
+        for path in [
+            "src/app.ts",
+            "src/web/app.tsx",
+            "docs/index.md",
+            "a,b",
+            "c,d",
+            "e,f",
+            "gxh",
+        ] {
+            assert_eq!(scoped_instructions(text, &[path.into()]), Ok("rule"));
+        }
+        assert_eq!(
+            scoped_instructions(text, &["src/web/app.js".into()]),
+            Err("no matching path")
+        );
     }
 
     #[test]
