@@ -467,6 +467,7 @@ mod tests {
 
     #[tokio::test]
     async fn decimal_token_soft_limit_is_inclusive() {
+        use crate::pricing::default_openai_price_table;
         use crate::testing::ScriptedProvider;
         let provider = Arc::new(ScriptedProvider::with_responses([54_999, 1].map(
             |input_tokens| CompleteResponse {
@@ -477,12 +478,7 @@ mod tests {
         )));
         let review = Router::new()
             .with(ModelTier::Cheap, provider)
-            .with_review_defaults(
-                crate::pricing::default_openai_price_table(),
-                None,
-                Some(100_000),
-                0.55,
-            )
+            .with_review_defaults(default_openai_price_table(), None, Some(100_000), 0.55)
             .for_review(None, None);
         review.complete(ModelTier::Cheap, req()).await.unwrap();
         assert!(!review.soft_exhausted());
