@@ -1127,7 +1127,7 @@ def reset(target: int):
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn callers_pair_go_initializers_by_position() {
         let dir = tempdir().expect("workspace");
-        let source = "package main\nvar (\nfirst, second = loadFirst(), /* next */ loadSecond()\n)\nvar a, b = pair()\nconst A, B = len(\"a\"), len(\"bb\")\nvar c, d = loadFirst(), loadSecond()";
+        let source = "package main\nvar (\nfirst, second = loadFirst(), /* next */ loadSecond()\n)\nvar a, b = pair()\nconst A, B = len(\"a\"), len(\"bb\")\nvar c, d = loadFirst(), loadSecond()\nvar _, handler = register(), load()\nfunc init() { var _ = register() }";
         fs::write(dir.path().join("value.go"), source).expect("source");
         let toolbox = Toolbox::new(dir.path());
         assert_eq!(
@@ -1138,6 +1138,11 @@ def reset(target: int):
             toolbox.find_callers("loadSecond"),
             "value.go:3 in second\nvalue.go:7 in d"
         );
+        assert_eq!(
+            toolbox.find_callers("register"),
+            "value.go:8 in <module>\nvalue.go:9 in init"
+        );
+        assert_eq!(toolbox.find_callers("load"), "value.go:8 in handler");
         assert_eq!(toolbox.find_callers("pair"), "value.go:5 in <module>");
         assert_eq!(
             toolbox.find_callers("len"),

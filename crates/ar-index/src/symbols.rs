@@ -467,6 +467,12 @@ fn go_initializers(spec: Node<'_>, source: &str, visit: &mut impl FnMut(Symbol, 
         return;
     }
     for (name, value) in names.into_iter().zip(expressions) {
+        let Ok(identifier) = name.utf8_text(source.as_bytes()) else {
+            continue;
+        };
+        if identifier == "_" {
+            continue;
+        }
         let line = |row: usize| u32::try_from(row.saturating_add(1)).unwrap_or(u32::MAX);
         visit(
             Symbol {
@@ -475,10 +481,7 @@ fn go_initializers(spec: Node<'_>, source: &str, visit: &mut impl FnMut(Symbol, 
                 } else {
                     SymbolKind::Static
                 },
-                name: name
-                    .utf8_text(source.as_bytes())
-                    .unwrap_or_default()
-                    .to_owned(),
+                name: identifier.to_owned(),
                 line_start: line(value.start_position().row),
                 line_end: line(value.end_position().row),
             },
