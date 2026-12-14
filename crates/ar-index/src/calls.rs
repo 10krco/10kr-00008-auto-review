@@ -1,8 +1,6 @@
 //! Syntactic calls, without type inference or dynamic dispatch resolution.
 
-use crate::symbols::{
-    grammar_for_path, is_javascript, parse, visit_symbols, ExtractError, QueryPurpose,
-};
+use crate::symbols::{grammar_for_path, parse, visit_symbols, ExtractError, QueryPurpose};
 use alloc::sync::Arc;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
@@ -44,12 +42,11 @@ pub fn extract_call_sites_for_path(
     };
     let tree = parse(source, &language)?;
     let mut cursor = tree.walk();
-    let javascript = is_javascript(path);
     let mut identifiers = Vec::new();
     // Use a cursor instead of recursion for deeply nested expressions.
     'walk: loop {
         let node = cursor.node();
-        if let Some(identifier) = callee(node, javascript) {
+        if let Some(identifier) = callee(node) {
             identifiers.push(identifier);
         }
         if cursor.goto_first_child() {
@@ -111,12 +108,7 @@ pub fn extract_call_sites_for_path(
 
 /// Follow only the fields naming a call. An arbitrary expression such as
 /// the outer call in `factory()()` has no statically named target.
-fn callee(node: Node<'_>, javascript: bool) -> Option<Node<'_>> {
-    // The JSX-capable TSX parser also accepts TypeScript type arguments.
-    // In JavaScript, lower < middle > (upper) is a pair of comparisons.
-    if javascript && node.child_by_field_name("type_arguments").is_some() {
-        return None;
-    }
+fn callee(node: Node<'_>) -> Option<Node<'_>> {
     let mut target = match node.kind() {
         "call_expression" | "call" => node.child_by_field_name("function")?,
         "new_expression" => node.child_by_field_name("constructor")?,

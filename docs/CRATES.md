@@ -224,3 +224,17 @@ seeded with the startup bot identity.
   tests. Tests may read docs only when the document is generated, consumed by
   tooling, or acts as a public contract such as `docs/CLI.md`; explain that
   contract next to the test.
+
+## JavaScript verifier grammar
+
+The verifier parses JavaScript with JSX support because TSX interprets some
+comparisons as generic calls. Embedding queries keep their existing grammar.
+
+Reviewed [tree-sitter-javascript v0.25.0](https://github.com/tree-sitter/tree-sitter-javascript/tree/44c892e0be055ac465d5eeddae6d3e194424e7de)
+from the maintained Tree-sitter project (MIT). The release tag matches the
+crate's source revision and the archive matches the crates.io checksum in
+`Cargo.lock`. The build script compiles the bundled C parser and scanner with
+the existing `cc` dependency. The Rust binding exposes the grammar and static
+queries. Parsing consumes source in memory. The grammar needs no network,
+additional file access, credentials or remote permissions. Review source and
+build changes on updates and rerun the JSX and comparison regressions.

@@ -1086,13 +1086,19 @@ mod identifier_lookups {
             "app.js", "app.jsx", "app.mjs", "app.cjs", "app.ts", "app.tsx",
         ] {
             let dir = tempdir().expect("workspace");
-            let source = "const result = lower < middle > (upper);\nlower(upper);";
+            let source = "const result = lower < middle > (upper);\nlower(upper);\nlower < middle > (upper)();";
             fs::write(dir.path().join(path), source).expect("source");
             let expected = if matches!(path, "app.ts" | "app.tsx") {
-                format!("{path}:1 in <module>\n{path}:2 in <module>")
+                format!("{path}:1 in <module>\n{path}:2 in <module>\n{path}:3 in <module>")
             } else {
                 format!("{path}:2 in <module>")
             };
+            if path.contains(".js") || path.ends_with("mjs") || path.ends_with("cjs") {
+                assert_eq!(
+                    Toolbox::new(dir.path()).find_callers("upper"),
+                    format!("{path}:3 in <module>")
+                );
+            }
             assert_eq!(Toolbox::new(dir.path()).find_callers("lower"), expected);
         }
     }

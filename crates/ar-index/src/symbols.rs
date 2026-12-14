@@ -405,7 +405,7 @@ pub(crate) fn grammar_for_path(
         // JavaScript may contain JSX. Preserve the historical embedding grammar.
         match purpose {
             QueryPurpose::Verifier => {
-                Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
+                Some((tree_sitter_javascript::LANGUAGE.into(), javascript_query))
             }
             QueryPurpose::Index => {
                 Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
@@ -423,9 +423,32 @@ pub(crate) fn grammar_for_path(
     }
 }
 
-/// JavaScript uses the JSX grammar without TypeScript type arguments.
-#[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
-pub(crate) fn is_javascript(path: &str) -> bool {
+/// JavaScript accepts JSX and compares values where TSX can parse generics.
+fn javascript_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    const SOURCE: &str = "
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(class_declaration name: (identifier) @name) @struct
+(method_definition name: [(property_identifier) (private_property_identifier)] @name) @function
+(field_definition property: [(property_identifier) (private_property_identifier)] @binding)
+(formal_parameters (identifier) @binding)
+(formal_parameters (assignment_pattern left: (identifier) @binding))
+(formal_parameters (rest_pattern (identifier) @binding))
+(arrow_function parameter: (identifier) @binding)
+(variable_declarator name: (identifier) @binding)
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (parenthesized_expression [(arrow_function) (function_expression)])]) @function
+";
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_javascript::LANGUAGE.into(),
+        SOURCE,
+        || SOURCE.to_owned(),
+    )
+}
+
+/// JavaScript files may contain JSX.
+fn is_javascript(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, extension)| {
         ["js", "jsx", "mjs", "cjs"]
             .iter()
