@@ -1603,11 +1603,11 @@ async fn review_with_walkthrough(
     let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
-    let initial = review_verdict(&req.body, None, blocker);
-    let verdict =
-        history::later::since(&history, &args, store, fixes, &output, labels, initial).await;
+    let verdict = review_verdict(&req.body, None, blocker);
+    let since = history::later::since(&history, &args, store, fixes, &output, labels).await;
+    let sections = (verdict.as_str(), since.as_str());
     let (body, mut findings) = summary::render(
-        &output, &verdict, profile, suppressed, mapped, &footer, &notice,
+        &output, sections, profile, suppressed, mapped, &footer, &notice,
     );
     let review_id =
         submit_with_summary(&args, &bot_login, target, &mut req, blocker, &body, &notice).await?;

@@ -237,8 +237,8 @@ pub(crate) async fn since(
     results: Option<HashMap<u64, EvaluationSource>>,
     output: &ReviewOutput,
     labels: &Annotations,
-    mut summary: String,
 ) -> String {
+    let mut summary = String::new();
     let Some(fixes) = results else {
         return summary;
     };
@@ -380,7 +380,8 @@ async fn read<'cache>(
                 .get_file_content(args.owner, args.repo, path, sha)
                 .await
                 .ok()
-                .flatten(),
+                .flatten()
+                .map(|body| body.replace("\r\n", "\n")),
         ),
     };
     file.as_deref()

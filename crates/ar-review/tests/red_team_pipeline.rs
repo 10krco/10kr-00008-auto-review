@@ -290,7 +290,9 @@ impl ar_review::ReviewHost for RecordingHost {
         ref_: &str,
     ) -> Result<Option<String>, ar_forge::HostError> {
         Ok(self.delta.map(|_| {
-            if self.previous == Some("shifted") && ref_ != "previous" {
+            if self.previous == Some("windows") {
+                "old\r\nsecond\r\n".into()
+            } else if self.previous == Some("shifted") && ref_ != "previous" {
                 "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nold\n".into()
             } else if self.changed_code && ref_ == "head" {
                 "fixed".into()
@@ -3006,14 +3008,15 @@ async fn later_commit_acknowledges_only_bot_findings() {
             "{author} {previous:?} {delta}"
         );
         assert_eq!(row.outcome_source.as_deref(), source);
-        if let Some(expected) = source {
+        let judged = source == Some("llm_judge");
+        assert_eq!(judge.requests().len(), usize::from(judged));
+        if source.is_some() {
             assert_eq!(row.outcome, "addressed");
             assert_eq!(
                 edits,
                 [(1, format!("\u{2705} **Addressed in head**\n\n{body}"))]
             );
             assert_addressed_summary(&host.summary());
-            assert_eq!(judge.requests().len(), usize::from(expected == "llm_judge"));
         }
     }
 }
@@ -5292,6 +5295,7 @@ async fn later_commit_acknowledges_replacement_only_after_judgment() {
     let mut run = prior_run();
     run.head_sha = "previous".into();
     finding.title.clear();
+    finding.line_start = 8;
     finding.message_excerpt = "Keep this value".into();
     let store = InMemoryFindingStore::new().await.expect("store");
     store
@@ -5300,9 +5304,11 @@ async fn later_commit_acknowledges_replacement_only_after_judgment() {
         .expect("record");
     let mut fixture = with_inline("bot", body, Some(1));
     fixture.previous = Some("previous");
-    fixture.delta=Some("diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/src/lib.rs b/src/lib.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+src/other.rs\n");
+    fixture.delta=Some("diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1,8 +0,0 @@\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-old\ndiff --git a/src/lib.rs b/src/lib.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+src/other.rs\n");
     let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
     assert_eq!(judge.requests().len(), 1);
+    let prompt = &judge.requests().remove(0).messages.remove(0).content;
+    assert!(prompt.contains("+src/other.rs"), "{prompt}");
     assert!(host
         .summary()
         .contains("### Addressed\n- `src/lib.rs` Keep this value"));
@@ -5369,4 +5375,67 @@ async fn later_commit_acknowledges_reappearance_after_reopening() {
         .summary()
         .contains("### Reappeared\n- `src/lib.rs` Original"));
     assert!(host.inline_edits.lock().expect("edits").is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public assessment with multiline anchors"
+)]
+async fn later_commit_acknowledges_unchanged_windows_anchor_without_judgment() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, mut finding, _) = original_finding().await;
+    finding.line_end = Some(2);
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let mut fixture = with_inline("bot", body, Some(1));
+    fixture.previous = Some("windows");
+    fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-a\n+b\n");
+    let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+    assert!(judge.requests().is_empty());
+    assert!(host.inline_edits.lock().expect("edits").is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public review after many prior findings"
+)]
+async fn later_commit_acknowledges_history_without_hiding_current_blockers() {
+    const LINE: u32 = 1;
+    let (body, original, _) = original_finding().await;
+    let mut fixture = RecordingHost {
+        previous: Some("previous"),
+        scenario: DiffScenario::TwoFiles,
+        ..RecordingHost::default()
+    };
+    for id in 1..=90 {
+        let prior = body.replace(
+            &original.finding_id,
+            &format!("{id:0width$x}", width = original.finding_id.len()),
+        );
+        let mut comment = with_inline("bot", prior, Some(1)).inline.remove(0);
+        comment.path = format!("src/{id}/{}.rs", "old/".repeat(100));
+        comment.id = id;
+        fixture.inline.push(comment);
+    }
+    let fresh = serde_json::json!({"path":"src/b.rs","line_start":LINE,"severity":"error","category":"correctness","title":"New finding","message":"A new defect needs a fix"});
+    let (host, _, _, _) = submit_with_history(
+        "review: {max_inline_comments: 0}",
+        vec![fresh],
+        fixture,
+        None,
+    )
+    .await;
+    let summary = host.summary();
+    assert!(summary.contains("### Still open"));
+    assert!(summary.contains("A new defect needs a fix"));
+    assert!(summary.len() <= 32 * 1024);
 }

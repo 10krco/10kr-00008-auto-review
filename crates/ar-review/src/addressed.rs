@@ -43,6 +43,8 @@ pub struct FileHunks {
     file_delta: bool,
     /// Individually bounded text evidence for the judge.
     hunks: Vec<JudgeHunk>,
+    /// A type change needs both its old and new sections.
+    replacement: bool,
     /// A deletion or path change affects every anchor in the file.
     whole_file: Option<Region>,
 }
@@ -128,7 +130,10 @@ impl FileHunks {
             .saturating_add(DEFAULT_CONTEXT);
         let mut relevant = String::new();
         for hunk in &self.hunks {
-            if finding.line_start == 0 || hunk.edits.range(first..=last).next().is_some() {
+            if self.replacement
+                || finding.line_start == 0
+                || hunk.edits.range(first..=last).next().is_some()
+            {
                 relevant.push_str(&hunk.text);
                 if relevant.len() >= HUNK_BYTES {
                     break;
@@ -355,7 +360,9 @@ fn record_section(
     // Even a truncated second section makes deterministic deletion unsafe.
     let repeated = seen.contains_key(path.as_ref());
     if repeated {
-        files.entry(path.to_string()).or_default().whole_file = Some(Region::Touched);
+        let replacement = files.entry(path.to_string()).or_default();
+        replacement.whole_file = Some(Region::Touched);
+        replacement.replacement = true;
     }
     let counts = seen.entry(path.to_string()).or_default();
     complete_hunks(section, counts)?;

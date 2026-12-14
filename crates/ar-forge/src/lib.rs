@@ -209,6 +209,21 @@ impl OwnedReviewThread {
         once(self.finding.as_str()).chain(self.additional_findings.iter().map(String::as_str))
     }
 
+    /// An acknowledgment is provisional. An unresolved bot thread still needs
+    /// reconciliation even when its root was edited on a previous review.
+    #[inline]
+    #[must_use = "the result determines which owned conversations block approval"]
+    pub fn is_blocker(body: &str) -> bool {
+        let original = body
+            .strip_prefix("\u{2705} **Addressed in ")
+            .and_then(|tail| tail.split_once("**\n\n"))
+            .filter(|&(sha, _)| {
+                !sha.is_empty() && sha.len() <= 8 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
+            })
+            .map_or(body, |(_, original)| original);
+        original.starts_with("\u{1f534} **Error:** ")
+    }
+
     /// Construct a thread after validating root ownership and resolution state.
     #[inline]
     #[must_use = "the validated thread must be added to the inventory"]

@@ -235,7 +235,11 @@ mod tests {
         blocker["body"] = json!(second);
         let mut human = comment(1, 12, 51, 8, "2026-11-20T00:00:00Z");
         human["body"] = json!("Human discussion");
-        let duplicate = comment(1, 13, 42, 8, "2026-11-20T00:00:00Z");
+        let addressed = format!("\u{2705} **Addressed in deadbeef**\n\n{FINDING}");
+        let mut edited = root();
+        edited["body"] = json!(addressed);
+        let mut duplicate = comment(1, 13, 42, 8, "2026-11-20T00:00:00Z");
+        duplicate["body"] = json!(addressed);
         reviews(
             &server,
             "1",
@@ -246,16 +250,14 @@ mod tests {
         .await;
         Mock::given(method("GET"))
             .and(path(format!("{REVIEWS}/1/comments")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                blocker,
-                human,
-                duplicate,
-                root()
-            ])))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([blocker, human, duplicate, edited])),
+            )
             .expect(3)
             .mount(&server)
             .await;
-        let mut resolved = root();
+        let mut resolved = edited;
         resolved["resolver"] = json!({"id":42});
         Mock::given(method("POST"))
             .and(path(RESOLVE))
@@ -271,7 +273,7 @@ mod tests {
         let mut expected = OwnedReviewThread::new(
             "10".to_owned(),
             "src/lib.rs".to_owned(),
-            FINDING.to_owned(),
+            addressed.clone(),
             vec!["Human discussion".to_owned()],
         );
         expected.additional_findings.push(second.to_owned());

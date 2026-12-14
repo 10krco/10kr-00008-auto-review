@@ -387,7 +387,7 @@ pub fn map_review(
         Vec::new(),
         ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
     );
-    request.body = render_body(out, &request.body, findings, "", "").0;
+    request.body = render_body(out, &request.body, findings, "", "", "").0;
     request
 }
 
@@ -757,6 +757,7 @@ pub(super) fn render_body(
     mapped: MappedFindings,
     prefix: &str,
     footer: &str,
+    since: &str,
 ) -> (String, PublishedFindings) {
     let mut body = String::from(prefix);
     body.push_str(&preamble.replace("<!--", r"<\!--"));
@@ -773,6 +774,8 @@ pub(super) fn render_body(
     body.push_str(&agent_prompt::combined(mapped.prompts, prompt_budget));
     let start = body.len();
     body.push_str(&mapped.sections);
+    // Current findings take priority over potentially long histories.
+    body.push_str(&since.replace("<!--", r"<\!--"));
     if !out.walkthrough.is_empty() {
         body.push_str("\n\n## Walkthrough\n\n");
         body.push_str(&out.walkthrough.replace("<!--", r"<\!--"));
@@ -981,7 +984,7 @@ mod tests {
         append_overflow(&mut mapped, &[&item], &Annotations::default());
         let reserved = "\n\n<details>\n\n[review body truncated]\n".len();
         let preamble = "a".repeat(REVIEW_BODY_MAX_BYTES.saturating_sub(reserved));
-        let (body, counts) = render_body(&output("", vec![]), &preamble, mapped, "", "");
+        let (body, counts) = render_body(&output("", vec![]), &preamble, mapped, "", "", "");
         assert!(!body.contains("<details>"));
         assert_eq!(counts.errors, 0);
     }

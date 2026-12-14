@@ -50,10 +50,6 @@ const RESOLVE_THREAD: &str = "
     }
 ";
 
-/// Both current and legacy review rendering begin blocking findings with this
-/// severity label. Consult it only after proving the root belongs to the App.
-const ERROR_PREFIX: &str = "\u{1f534} **Error:** ";
-
 /// REST representation of the App's bot user.
 #[derive(Deserialize)]
 struct BotAccount {
@@ -466,7 +462,7 @@ impl<'client> ThreadClient<'client> {
             .database_id
             .filter(|id| *id > 0)
             .ok_or_else(|| incomplete("missing bot root account ID"))?;
-        if author_id != bot_id || !root.body.starts_with(ERROR_PREFIX) {
+        if author_id != bot_id || !OwnedReviewThread::is_blocker(&root.body) {
             return Ok(None);
         }
         if thread.path.is_empty() {
