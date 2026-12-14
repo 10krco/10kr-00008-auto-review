@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.10.0] - 2026-12-14
+
+### Added
+
+- *(forge)* sample finding reactions at close
+- *(cli)* report review volume, outcomes and costs from SQLite
+- *(index)* persist AgentCore findings and feedback in DynamoDB
+- *(agentcore)* evaluate findings on pull request close
+- *(cli)* adjudicate unlisted Martian findings
+- *(review)* filter findings by repository category settings
+- *(review)* cap inline comments and summarize overflow
+- *(prompts)* bound finding titles and messages
+- *(review)* add quiet, standard and thorough profiles
+- *(review)* post multi-line findings on validated diff ranges
+- *(review)* attach committable suggestions to concrete findings
+- *(review)* show supporting locations on inline findings
+- *(review)* render prompts for inline and overflow findings
+- *(review)* read ancestor guidelines from the base branch
+- *(review)* skip still-open findings across reviews
+- *(review)* keep one persistent summary per pull request
+- *(chat)* honor Ready recommendations for approval requests
+- *(metrics)* count approval decisions by mode
+- *(review)* skip redundant review submissions
+- *(review)* acknowledge findings fixed on later commits
+- *(review)* resolve addressed bot review threads
+- *(review)* lead summaries with the review verdict and noise counts
+- *(review)* show changed files in review summaries
+- *(prompts)* show estimated human review effort in summaries
+- *(gateway)* measure review noise and addressed findings
+- *(review)* apply REVIEW.md and Bugbot rules to both passes
+- *(review)* apply scoped Copilot instructions
+- *(review)* prioritize AGENTS.md review rules
+- *(config)* apply path instructions to matching reviews
+- *(review)* show guideline outcomes and learning IDs
+- *(review)* recheck edited metadata on reviewed heads
+- *(gateway)* recheck metadata on Forgejo PR edits
+- *(gateway)* recheck metadata on GitHub PR edits
+- *(review)* include linked issue context
+- *(review)* add bounded workspace exploration to the agentic verifier
+
+### Fixed
+
+- *(chat)* use host-neutral wording in chat prompts and replies
+
+### Other
+
+- Enable automatic approvals in auto_review 1.9 (#393)
+- test changed Rust code on PRs and the full workspace nightly (#348)
+- *(deps)* upgrade ar-index to walkdir 3 (#346)
+
 ## [1.9.0] - 2026-12-12
 
 ### Added
