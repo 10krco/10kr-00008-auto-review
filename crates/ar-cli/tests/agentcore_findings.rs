@@ -298,6 +298,7 @@ async fn exhausted_review_once_reports_pending_status() -> Result<(), Box<dyn Er
     let server = services().await;
     let output = ChildCommand::new(env!("CARGO_BIN_EXE_auto-review"))
         .env_clear()
+        .envs(env::var_os("SSL_CERT_FILE").map(|path| ("SSL_CERT_FILE", path)))
         .env("FORGEJO_BASE_URL", server.uri())
         .env("FORGEJO_TOKEN", "fixture")
         .env("LLM_BASE_URL", format!("{}/v1", server.uri()))
