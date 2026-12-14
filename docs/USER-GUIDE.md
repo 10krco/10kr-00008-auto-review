@@ -488,8 +488,9 @@ leave inline slots available for new findings.
 
 The reviewer posts a matching finding again if the store records a dismissal
 or an earlier fix. It labels a recurrence after a fix **reappeared**.
-Without a stored outcome, the reviewer treats a marked comment as open
-unless it starts with the addressed heading. Resolving a conversation
+An addressed heading keeps the original report retired even if the
+close-time check later finds a regression. On reopening, the reviewer
+can post the problem again. Resolving a conversation
 alone does not mark a finding addressed.
 
 ### Choose finding categories

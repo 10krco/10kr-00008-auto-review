@@ -351,6 +351,12 @@ fn record_section(
     retain: &impl Fn(&str) -> bool,
 ) -> Option<()> {
     let path = extract_diff_path(section)?;
+    // A type change has a deletion and an addition at the same path.
+    // Even a truncated second section makes deterministic deletion unsafe.
+    let repeated = seen.contains_key(path.as_ref());
+    if repeated {
+        files.entry(path.to_string()).or_default().whole_file = Some(Region::Touched);
+    }
     let counts = seen.entry(path.to_string()).or_default();
     complete_hunks(section, counts)?;
     let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
@@ -384,7 +390,7 @@ fn record_section(
     if change.file_delta && change.edits.is_empty() {
         change.whole_file.get_or_insert(Region::Touched);
     }
-    if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
+    if !repeated && (file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted)) {
         change.hunks = mem::take(&mut file.hunks);
         *file = change;
     }

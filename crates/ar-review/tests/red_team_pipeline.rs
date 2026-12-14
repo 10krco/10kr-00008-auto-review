@@ -290,7 +290,9 @@ impl ar_review::ReviewHost for RecordingHost {
         ref_: &str,
     ) -> Result<Option<String>, ar_forge::HostError> {
         Ok(self.delta.map(|_| {
-            if self.changed_code && ref_ == "head" {
+            if self.previous == Some("shifted") && ref_ != "previous" {
+                "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nold\n".into()
+            } else if self.changed_code && ref_ == "head" {
                 "fixed".into()
             } else {
                 "old".into()
@@ -310,6 +312,8 @@ impl ar_review::ReviewHost for RecordingHost {
             || (base == "previous" && self.previous == Some("after-delete"))
         {
             "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+        } else if base == "previous" && self.previous == Some("nearby") {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -3 +3 @@\n-before\n+after\n"
         } else {
             self.delta
                 .unwrap_or("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n")
@@ -5211,4 +5215,158 @@ async fn later_commit_acknowledges_one_copy_of_each_new_report() {
         1,
         "{summary}"
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a later unrelated push"
+)]
+async fn later_commit_acknowledges_older_edit_only_for_a_missing_anchor() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for changed in [false, true] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline("bot", body.clone(), Some(1));
+        fixture.previous = Some("nearby");
+        fixture.delta = Some("diff --git a/other b/other\n@@ -1 +1 @@\n-old\n+new\n");
+        fixture.changed_code = changed;
+        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        assert_eq!(judge.requests().len(), usize::from(changed));
+        assert_eq!(
+            host.inline_edits.lock().expect("edits").len(),
+            usize::from(changed)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a shifted finding"
+)]
+async fn later_commit_acknowledges_guard_at_shifted_anchor() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for (near, expected) in [(true, 1), (false, 0)] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline("bot", body.clone(), Some(1));
+        fixture.previous = Some("shifted");
+        fixture.delta = Some(if near {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -10 +10 @@\n-10\n+guard\n"
+        } else {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -2 +2 @@\n-2\n+unrelated\n"
+        });
+        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        assert_eq!(judge.requests().len(), expected);
+        assert_eq!(host.inline_edits.lock().expect("edits").len(), expected);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a type change"
+)]
+async fn later_commit_acknowledges_replacement_only_after_judgment() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, mut finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    finding.title.clear();
+    finding.message_excerpt = "Keep this value".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let mut fixture = with_inline("bot", body, Some(1));
+    fixture.previous = Some("previous");
+    fixture.delta=Some("diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/src/lib.rs b/src/lib.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+src/other.rs\n");
+    let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+    assert_eq!(judge.requests().len(), 1);
+    assert!(host
+        .summary()
+        .contains("### Addressed\n- `src/lib.rs` Keep this value"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public review of a report without a title"
+)]
+async fn later_commit_acknowledges_new_untitled_findings_with_message() {
+    let (_, _, mut candidate) = original_finding().await;
+    if let Some(value) = candidate.get_mut("title") {
+        *value = serde_json::json!("");
+    }
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_with_history("", vec![candidate], fixture, None).await;
+    assert!(host.summary().contains("### New\n- `src/lib.rs` A defect"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review after automated close evaluation"
+)]
+async fn later_commit_acknowledges_reappearance_after_reopening() {
+    use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, candidate) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        finding_id: finding.finding_id,
+        review_id: 1,
+    };
+    let close = Evaluation {
+        final_head_sha: "closed".into(),
+        outcome: Verdict::NotAddressed,
+        outcome_at: 11,
+        outcome_reason: None,
+        outcome_source: EvaluationSource::LlmJudge,
+        pr_state_at_eval: "closed".into(),
+    };
+    store.set_outcome(&key, &close).await.expect("close");
+    let mut fixture = with_inline(
+        "bot",
+        format!("\u{2705} **Addressed in fixed**\n\n{body}"),
+        Some(1),
+    );
+    fixture.previous = Some("closed");
+    let (host, _, _, _) = submit_with_history("", vec![candidate], fixture, Some(&store)).await;
+    assert!(host
+        .summary()
+        .contains("### Reappeared\n- `src/lib.rs` Original"));
+    assert!(host.inline_edits.lock().expect("edits").is_empty());
 }

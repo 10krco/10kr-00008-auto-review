@@ -5,7 +5,7 @@ use crate::addressed::{
     DEFAULT_CONTEXT,
 };
 use crate::ignored::judgment_diff;
-use crate::mapping::unique_findings;
+use crate::mapping::{sanitize_title, unique_findings};
 use crate::pipeline::ReviewArgs;
 use crate::workspace::PreparedWorkspace;
 use ar_index::findings::{EvaluationSource, Finding, FindingKey};
@@ -147,7 +147,7 @@ pub(crate) async fn assess(
 
     let mut ids = Vec::new();
     let mut items = Vec::new();
-    // Retain at most one older comparison and one pair of file bodies.
+    // Retain at most one older comparison and one path’s file bodies.
     let mut open = history
         .open
         .iter()
@@ -164,7 +164,8 @@ pub(crate) async fn assess(
             if args.ignored_paths.is_match(name) || is_credential_path(name) {
                 continue;
             }
-            let current = if evidence.files.contains_key(name) {
+            let recent = evidence.files.contains_key(name);
+            let current = if recent {
                 &evidence
             } else if let Some(base) = first
                 .head
@@ -187,31 +188,30 @@ pub(crate) async fn assess(
             let mut contents = Contents::new();
             for prior in path {
                 let finding = &prior.finding;
+                let mut aligned = finding.clone();
+                let posted = prior.head.as_deref().unwrap_or(previous);
+                if recent && posted != previous && finding.line_start != 0 {
+                    relocate(&mut contents, args, &mut aligned, posted, previous).await;
+                }
                 let candidate = match region_touched(
                     file,
-                    finding.line_start,
-                    finding.line_end,
+                    aligned.line_start,
+                    aligned.line_end,
                     DEFAULT_CONTEXT,
                 ) {
                     Region::FileDeleted => {
                         fixes.insert(prior.id, EvaluationSource::Deterministic);
                         continue;
                     }
-                    Region::Touched => file
-                        .judge_item(finding.clone())
+                    Region::Touched if recent => file
+                        .judge_item(aligned)
                         .or_else(|| file.moved_item(finding.clone())),
-                    Region::Untouched
-                        if missing(
-                            &mut contents,
-                            args,
-                            finding,
-                            prior.head.as_deref().unwrap_or(previous),
-                        )
-                        .await =>
+                    Region::Touched | Region::Untouched
+                        if missing(&mut contents, args, finding, posted).await =>
                     {
                         file.moved_item(finding.clone())
                     }
-                    Region::Untouched => None,
+                    Region::Touched | Region::Untouched => None,
                 };
                 if let Some(item) = candidate {
                     ids.push(prior.id);
@@ -253,7 +253,13 @@ pub(crate) async fn since(
                 section = &mut addressed;
             }
         }
-        list(section, &prior.finding.path, &prior.finding.title);
+        list(
+            section,
+            &prior.finding.path,
+            &prior.finding.title,
+            &prior.finding.message_excerpt,
+            prior.finding.line_start,
+        );
     }
     for finding in unique_findings(&output.findings) {
         list(
@@ -264,6 +270,8 @@ pub(crate) async fn since(
             },
             &finding.path,
             &finding.title,
+            &finding.message,
+            finding.line_start,
         );
     }
     summary.push_str("\n\n## Since last review");
@@ -283,6 +291,24 @@ pub(crate) async fn since(
     }
     summary
 }
+/// Recover the same bounded excerpt used for the original report.
+fn anchor(old: &str, finding: &Finding) -> String {
+    let start = finding.line_start;
+    let end = finding
+        .line_end
+        .unwrap_or(start)
+        .clamp(start, start.saturating_add(2));
+    old.lines()
+        .skip(usize::try_from(start.saturating_sub(1)).unwrap_or(usize::MAX))
+        .take(
+            usize::try_from(end.saturating_sub(start))
+                .unwrap_or_default()
+                .saturating_add(1),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Compare pinned revisions and retain only relevant validated edits.
 async fn changes(
     history: &History,
@@ -317,12 +343,22 @@ async fn changes(
 }
 
 /// Keep each entry to a single line.
-fn list(section: &mut String, path: &str, title: &str) {
+fn list(section: &mut String, path: &str, title: &str, message: &str, line: u32) {
+    let headline = sanitize_title(if title.trim().is_empty() {
+        message
+    } else {
+        title
+    });
+
+    let location = if line == 0 {
+        String::new()
+    } else {
+        format!(" (line {line})")
+    };
     if write!(
         section,
-        "\n- `{}` {}",
+        "\n- `{}` {headline}{location}",
         path.replace(['\r', '\n', '`'], " "),
-        title.replace(['\r', '\n'], " ")
     )
     .is_err()
     {
@@ -358,24 +394,10 @@ async fn missing(
     previous: &str,
 ) -> bool {
     let path = &finding.path;
-    let start = finding.line_start;
-    let end = finding
-        .line_end
-        .unwrap_or(start)
-        .clamp(start, start.saturating_add(2));
     let Some(old) = read(cache, args, path, previous).await else {
         return false;
     };
-    let anchor = old
-        .lines()
-        .skip(usize::try_from(start.saturating_sub(1)).unwrap_or(usize::MAX))
-        .take(
-            usize::try_from(end.saturating_sub(start))
-                .unwrap_or_default()
-                .saturating_add(1),
-        )
-        .collect::<Vec<_>>()
-        .join("\n");
+    let anchor = anchor(old, finding);
     let text = anchor.trim();
     if text.is_empty() {
         return false;
@@ -383,4 +405,51 @@ async fn missing(
     read(cache, args, path, args.head_sha)
         .await
         .is_some_and(|head| !head.contains(text))
+}
+
+/// Move the range to the previous revision only when its original anchor
+/// has one unambiguous match. Never send file snapshots to the judge.
+async fn relocate(
+    cache: &mut Contents,
+    args: &ReviewArgs<'_>,
+    finding: &mut Finding,
+    posted: &str,
+    previous: &str,
+) {
+    let path = &finding.path;
+    let Some(old) = read(cache, args, path, posted).await else {
+        return;
+    };
+    let text = anchor(old, finding);
+    if text.trim().is_empty() {
+        return;
+    }
+    let Some(base) = read(cache, args, path, previous).await else {
+        return;
+    };
+    let mut positions = base.match_indices(&text).filter(|&(offset, _)| {
+        let end = offset.saturating_add(text.len());
+        base.get(..offset)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+            && base
+                .get(end..)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['\r', '\n']))
+    });
+    let Some((offset, _)) = positions.next() else {
+        return;
+    };
+    if positions.next().is_some() {
+        return;
+    }
+    let Some(line) = base
+        .get(..offset)
+        .and_then(|prefix| u32::try_from(prefix.lines().count()).ok())
+        .and_then(|count| count.checked_add(1))
+    else {
+        return;
+    };
+    finding.line_end = finding
+        .line_end
+        .map(|end| line.saturating_add(end.saturating_sub(finding.line_start)));
+    finding.line_start = line;
 }

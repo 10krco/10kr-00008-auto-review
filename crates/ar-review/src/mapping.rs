@@ -873,7 +873,8 @@ fn finding_body(finding: &ReviewFinding) -> String {
 }
 
 /// Collapse whitespace and controls to keep the bounded headline on one line.
-fn sanitize_title(raw: &str) -> String {
+#[expect(clippy::pub_with_shorthand, reason = "shared summary headlines")]
+pub(super) fn sanitize_title(raw: &str) -> String {
     let mut title = single_line(raw);
     shorten_title(&mut title);
     title

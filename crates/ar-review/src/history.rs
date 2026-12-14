@@ -519,9 +519,7 @@ fn disposition(outcome: Option<&str>, content: &str) -> State {
     match outcome {
         Some("addressed") => State::Addressed,
         Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
-        None | Some("pending") if content.starts_with("\u{2705} **Addressed in ") => {
-            State::Addressed
-        }
+        _ if content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
         _ => State::Open,
     }
 }
