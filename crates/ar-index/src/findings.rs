@@ -187,6 +187,7 @@ pub trait FindingStore: Send + Sync {
         key: &FindingKey,
         source: EvaluationSource,
         at: i64,
+        prior_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error>;
     /// Insert only for this provider and PR. Return true only for a new reply. Author replies outrank other actors.
     async fn record_feedback(

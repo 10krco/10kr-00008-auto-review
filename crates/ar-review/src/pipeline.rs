@@ -1250,7 +1250,8 @@ fn cost_footer(usage: &UsageLog) -> (String, f64) {
 /// and override-marker failures are logged and do not fail the review.
 #[inline]
 pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, ReviewError> {
-    review_pull_request_with_increment(args, None).await
+    let walkthrough_base = args.previous_review_sha;
+    review_with_walkthrough(args, None, None, None, walkthrough_base).await
 }
 
 /// Attach comparison provenance only for a locally computed patch.
@@ -1509,6 +1510,19 @@ pub async fn review_pull_request_with_history(
     workspace: Option<&PreparedWorkspace>,
     store: Option<&dyn ar_index::FindingStore>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    let walkthrough_base = increment.and(args.previous_review_sha);
+    review_with_walkthrough(args, increment, workspace, store, walkthrough_base).await
+}
+
+/// A caller supplying a standalone compare patch can request incremental
+/// guidance. Full review callers may know the previous head for history alone.
+async fn review_with_walkthrough(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
+    store: Option<&dyn ar_index::FindingStore>,
+    walkthrough_base: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
     log_review_target(&args);
     let (llm, usage) = router_with_usage_log(args.llm);
 
@@ -1535,7 +1549,7 @@ pub async fn review_pull_request_with_history(
             changed_files: &paths,
             guidelines: guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
             repo_context: args.repo_context,
-            previous_review_sha: args.previous_review_sha,
+            previous_review_sha: walkthrough_base,
             prior_discussion: &prior_discussion,
             fence_nonce: &fence_nonce,
             verify_mode: args.verify_mode,
@@ -1579,7 +1593,7 @@ pub async fn review_pull_request_with_history(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
-    let fixes = history::later::assess(&history, &args, &llm, pruned_increment.as_deref()).await;
+    let fixes = history::later::assess(&history, &args, &llm, increment, labels).await;
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;

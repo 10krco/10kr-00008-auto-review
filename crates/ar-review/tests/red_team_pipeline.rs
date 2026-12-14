@@ -1860,7 +1860,7 @@ async fn try_submit(
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
     let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
-    let verifier = Arc::new(ScriptedProvider::new(vec![if host.delta.is_some() {
+    let verifier = Arc::new(ScriptedProvider::new(vec![if host.previous.is_some() {
         r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#
     } else {
         r#"{"verdicts":[]}"#
@@ -1895,7 +1895,7 @@ async fn try_submit(
             base_ref: &base_ref,
             pr_title: host.title.as_deref().unwrap_or("fix: something"),
             pr_body: "body",
-            ignored_paths: &ar_review::GlobSet::empty(),
+            ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
             guidelines: "",
             repo_context: "",
             changed_files_override: None,
@@ -2896,30 +2896,20 @@ async fn later_commit_acknowledges_only_bot_findings() {
     const TOUCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -4 +4 @@\n-old\n+fixed\n";
     const FAR: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-old\n+fixed\n";
     const REMOVE: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
-    const FIRST: u32 = 1;
-    let candidate = serde_json::json!({"path":"src/lib.rs","line_start":FIRST,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
-    let (initial, first, _, _) = submit_candidates("", vec![candidate]).await;
-    let posted = first.posted.into_iter().next().expect("inline");
-    let body = initial
-        .posted_reviews
-        .into_inner()
-        .expect("review")
-        .remove(0)
-        .comments
-        .remove(0)
-        .body;
-    let finding = Finding {
-        finding_id: posted.id,
-        fp_anchor: posted.fp_anchor,
-        fp_text: posted.fp_text,
-        title: posted.title,
-        category: "correctness".into(),
-        severity: "error".into(),
-        ..judge_finding("src/lib.rs")
-    };
+    const MIXED: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/ignored b/ignored\n@@ -1 +1 @@\n-a\n+b\n";
+    let (body, finding, _) = original_finding().await;
     let mut run = prior_run();
     run.head_sha = "previous".into();
     for (author, previous, delta, changed, disabled, source) in [
+        ("bot", Some("previous"), "", false, false, Some("llm_judge")),
+        (
+            "bot",
+            Some("previous"),
+            MIXED,
+            false,
+            false,
+            Some("deterministic"),
+        ),
         ("bot", Some("previous"), REMOVE, false, true, None),
         ("bot", Some("previous"), FAR, false, false, None),
         ("bot", Some("previous"), FAR, true, false, Some("llm_judge")),
@@ -2950,10 +2940,11 @@ async fn later_commit_acknowledges_only_bot_findings() {
             .expect("record");
         let mut fixture = with_inline(author, body.clone(), Some(1));
         fixture.previous = previous;
-        fixture.delta = Some(delta);
+        fixture.delta = (!delta.is_empty()).then_some(delta);
         fixture.no_cheap = disabled;
         fixture.changed_code = changed;
-        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        let (host, _, _, judge) =
+            submit_with_history("ignored_paths: [ignored]", vec![], fixture, Some(&store)).await;
         let edits = host.inline_edits.lock().expect("edits").clone();
         assert_eq!(
             edits.len(),
@@ -2970,6 +2961,10 @@ async fn later_commit_acknowledges_only_bot_findings() {
                 [(1, format!("\u{2705} **Addressed in head**\n\n{body}"))]
             );
             let summary = host.summary();
+            assert!(
+                summary.contains("### Addressed\n- `src/lib.rs` Original"),
+                "{summary}"
+            );
             for label in [
                 "Since last review",
                 "Addressed",
@@ -2982,6 +2977,78 @@ async fn later_commit_acknowledges_only_bot_findings() {
             }
             assert_eq!(judge.requests().len(), usize::from(expected == "llm_judge"));
         }
+    }
+}
+
+/// Capture the exact marker produced by public submission.
+#[expect(clippy::expect_used, reason = "capture first inline report")]
+async fn original_finding() -> (String, Finding, serde_json::Value) {
+    const FIRST: u32 = 1;
+    let candidate = serde_json::json!({"path":"src/lib.rs","line_start":FIRST,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate.clone()]).await;
+    let posted = first.posted.into_iter().next().expect("inline");
+    let body = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let finding = Finding {
+        finding_id: posted.id,
+        fp_anchor: posted.fp_anchor,
+        fp_text: posted.fp_text,
+        title: posted.title,
+        category: "correctness".into(),
+        severity: "error".into(),
+        ..judge_finding("src/lib.rs")
+    };
+    (body, finding, candidate)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun a previously posted finding"
+)]
+async fn later_commit_acknowledges_prior_edits_and_preserves_confirmed_reports() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    const LINE: u32 = 1;
+    let (body, finding, candidate) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    for edited in [false, true] {
+        let prior = if edited {
+            format!("\u{2705} **Addressed in previous**\n\n{body}")
+        } else {
+            body.clone()
+        };
+        let mut fixture = with_inline("bot", prior, Some(1));
+        fixture.previous = Some("previous");
+        fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n");
+        fixture.scenario = DiffScenario::TwoFiles;
+        let fresh = serde_json::json!({"path":"src/b.rs","line_start":LINE,"severity":"error","category":"correctness","title":"New finding","message":"A new defect"});
+        let (host, _, _, _) =
+            submit_with_history("", vec![candidate.clone(), fresh], fixture, Some(&store)).await;
+        let summary = host.summary();
+        assert!(
+            summary.contains("### New\n- `src/b.rs` New finding"),
+            "{summary}"
+        );
+        let label = if edited { "Reappeared" } else { "Still open" };
+        assert!(
+            summary.contains(&format!("### {label}\n- `src/lib.rs` Original")),
+            "{summary}"
+        );
+        assert!(host.inline_edits.lock().expect("edits").is_empty());
     }
 }
 

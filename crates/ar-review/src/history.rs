@@ -88,6 +88,8 @@ pub(super) struct History {
 #[derive(Default)]
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct Annotations {
+    /// Open reports corroborated by the current review.
+    pub confirmed: HashSet<u64>,
     /// Candidates already reported and still open.
     pub deduplicated: Vec<ReviewSeverity>,
     /// Reports issued while inline history could not be read.
@@ -224,6 +226,7 @@ impl Annotations {
     /// Apply a single matched report without changing its fingerprint.
     fn keep(&mut self, finding: &ReviewFinding, report: Report) -> bool {
         if matches!(report.state, State::Open) {
+            self.confirmed.insert(report.id);
             self.deduplicated.push(finding.severity);
             return false;
         }
@@ -516,7 +519,9 @@ fn disposition(outcome: Option<&str>, content: &str) -> State {
     match outcome {
         Some("addressed") => State::Addressed,
         Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
-        None if content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
+        None | Some("pending") if content.starts_with("\u{2705} **Addressed in ") => {
+            State::Addressed
+        }
         _ => State::Open,
     }
 }

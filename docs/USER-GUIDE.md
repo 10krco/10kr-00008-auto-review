@@ -113,7 +113,9 @@ with the review and omits the link.
 When the reviewed commit changes, **Since last review** groups findings
 as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap
 model configured, the bot checks its own open findings against the changes
-since the last review. It asks the model about edits within three lines of
+since the last review, even on a forced full review. If the comparison is
+unavailable or the current review confirms the finding, it stays open.
+The bot asks the model about edits within three lines of
 a finding or when the original code is gone. Deleting a file counts as a
 fix without a model call. Without a Cheap model, nothing is marked fixed.
 

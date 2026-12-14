@@ -1092,7 +1092,7 @@ async fn run_review_input(
             } else {
                 Some(raw_diff.as_str())
             },
-            previous_review_sha: incremental_diff.as_ref().and(last_reviewed_sha.as_deref()),
+            previous_review_sha: last_reviewed_sha.as_deref(),
             verify_mode,
             workspace_path,
             pr_metadata_check: config.pr_metadata_check.clone(),

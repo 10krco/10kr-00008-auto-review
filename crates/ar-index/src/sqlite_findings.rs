@@ -241,12 +241,16 @@ impl<T: Database> FindingStore for T {
         key: &FindingKey,
         source: EvaluationSource,
         at: i64,
+        prior_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error> {
         let pr = &key.pr;
         sqlx::query(
-            "UPDATE review_findings SET outcome='addressed', outcome_source=?, outcome_at=?
+            "UPDATE review_findings SET outcome='addressed', outcome_source=?, outcome_at=?, outcome_reason=NULL,
+            final_head_sha=NULL, pr_state_at_eval=NULL
             WHERE finding_id=? AND review_id=? AND provider=? AND owner=? AND repo=? AND pr_number=?
-            AND outcome_source IS NULL AND observed_head IS NULL AND final_head_sha IS NULL",
+            AND outcome_source IS NOT 'feedback' AND final_head_sha IS ?
+            AND pr_state_at_eval IS NOT 'merged' AND observed_state IS NOT 'merged'
+            AND (observed_head IS NULL OR observed_head IS final_head_sha)",
         )
         .bind(source)
         .bind(at)
@@ -256,6 +260,7 @@ impl<T: Database> FindingStore for T {
         .bind(&pr.owner)
         .bind(&pr.repo)
         .bind(sql_id(pr.pr_number)?)
+        .bind(prior_final_head)
         .execute(self.pool())
         .await?;
         Ok(())

@@ -3,6 +3,7 @@ use super::{message_text, Annotations, History, Occurrence};
 use crate::addressed::{
     compare_for_judgment, judge_addressed, region_touched, Region, Verdict, DEFAULT_CONTEXT,
 };
+use crate::ignored::judgment_diff;
 use crate::pipeline::ReviewArgs;
 use ar_index::findings::{EvaluationSource, Finding, FindingKey};
 use ar_index::sensitive::is_credential_path;
@@ -18,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) struct Open {
     /// Original Markdown including all marker suffixes.
     body: String,
+    /// Compare-and-set guard for an earlier close followed by a reopen.
+    final_head: Option<String>,
     /// Evidence for the judge.
     finding: Finding,
     /// Revision where the anchor originated.
@@ -27,6 +30,9 @@ pub(super) struct Open {
     /// Unambiguous durable posting.
     key: Option<FindingKey>,
 }
+
+/// Cache misses as well as successful reads for this assessment only.
+type Contents = HashMap<(String, String), Option<String>>;
 
 impl From<&Occurrence<'_>> for Open {
     fn from(prior: &Occurrence<'_>) -> Self {
@@ -60,6 +66,7 @@ impl From<&Occurrence<'_>> for Open {
         );
         Self {
             body: prior.comment.body.clone(),
+            final_head: prior.stored.and_then(|row| row.final_head_sha.clone()),
             finding,
             head: prior.stored.map(|row| row.head_sha.clone()),
             id: prior.report.id,
@@ -99,7 +106,11 @@ impl Open {
                 .ok()
                 .and_then(|time| i64::try_from(time.as_secs()).ok())
                 .unwrap_or_default();
-            if db.record_addressed(key, source, at).await.is_err() {
+            if db
+                .record_addressed(key, source, at, self.final_head.as_deref())
+                .await
+                .is_err()
+            {
                 tracing::warn!(comment = self.id, "could not record addressed finding");
             }
         }
@@ -114,6 +125,7 @@ pub(crate) async fn assess(
     args: &ReviewArgs<'_>,
     llm: &Router,
     delta: Option<&str>,
+    labels: &Annotations,
 ) -> Option<HashMap<u64, EvaluationSource>> {
     let previous = args.previous_review_sha?.trim();
     if previous.is_empty()
@@ -127,12 +139,34 @@ pub(crate) async fn assess(
     if llm.provider(ModelTier::Cheap).is_err() {
         return Some(fixes);
     }
-    let evidence = compare_for_judgment(delta?, None, |_| true);
+    if history.open.is_empty() {
+        return Some(fixes);
+    }
+    let fetched;
+    let raw = if let Some(increment) = delta {
+        increment
+    } else {
+        let Ok(diff) = args
+            .host
+            .get_compare_diff(args.owner, args.repo, previous, args.head_sha)
+            .await
+        else {
+            return Some(fixes);
+        };
+        fetched = diff;
+        &fetched
+    };
+    let safe = judgment_diff(raw, args.ignored_paths);
+    let evidence = compare_for_judgment(&safe, None, |_| true);
+    let mut contents = Contents::new();
     let mut ids = Vec::new();
     let mut items = Vec::new();
     for prior in &history.open {
         let finding = &prior.finding;
-        if args.ignored_paths.is_match(&finding.path) || is_credential_path(&finding.path) {
+        if labels.confirmed.contains(&prior.id)
+            || args.ignored_paths.is_match(&finding.path)
+            || is_credential_path(&finding.path)
+        {
             continue;
         }
         let Some(file) = evidence.files.get(&finding.path) else {
@@ -146,7 +180,13 @@ pub(crate) async fn assess(
                 }
                 Region::Touched => file.judge_item(finding.clone()),
                 Region::Untouched
-                    if missing(args, finding, prior.head.as_deref().unwrap_or(previous)).await =>
+                    if missing(
+                        &mut contents,
+                        args,
+                        finding,
+                        prior.head.as_deref().unwrap_or(previous),
+                    )
+                    .await =>
                 {
                     file.moved_item(finding.clone())
                 }
@@ -233,19 +273,41 @@ fn list(section: &mut String, path: &str, title: &str) {
         tracing::warn!("could not render entry");
     }
 }
+/// Return at most one snapshot per file and revision.
+async fn read<'cache>(
+    cache: &'cache mut Contents,
+    args: &ReviewArgs<'_>,
+    path: &str,
+    sha: &str,
+) -> Option<&'cache str> {
+    use std::collections::hash_map::Entry;
+    let file = match cache.entry((path.to_owned(), sha.to_owned())) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(
+            args.host
+                .get_file_content(args.owner, args.repo, path, sha)
+                .await
+                .ok()
+                .flatten(),
+        ),
+    };
+    file.as_deref()
+}
+
 /// Read only to compare anchors locally. File content never enters the prompt.
-async fn missing(args: &ReviewArgs<'_>, finding: &Finding, previous: &str) -> bool {
+async fn missing(
+    cache: &mut Contents,
+    args: &ReviewArgs<'_>,
+    finding: &Finding,
+    previous: &str,
+) -> bool {
     let path = &finding.path;
     let start = finding.line_start;
     let end = finding
         .line_end
         .unwrap_or(start)
         .clamp(start, start.saturating_add(2));
-    let Ok(Some(old)) = args
-        .host
-        .get_file_content(args.owner, args.repo, path, previous)
-        .await
-    else {
+    let Some(old) = read(cache, args, path, previous).await else {
         return false;
     };
     let anchor = old
@@ -262,8 +324,7 @@ async fn missing(args: &ReviewArgs<'_>, finding: &Finding, previous: &str) -> bo
     if text.is_empty() {
         return false;
     }
-    args.host
-        .get_file_content(args.owner, args.repo, path, args.head_sha)
+    read(cache, args, path, args.head_sha)
         .await
-        .is_ok_and(|file| file.is_some_and(|head| !head.contains(text)))
+        .is_some_and(|head| !head.contains(text))
 }
