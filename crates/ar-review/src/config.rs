@@ -226,6 +226,8 @@ pub enum Source {
     Bugbot,
     /// Read CLAUDE.md including .claude/CLAUDE.md at root.
     ClaudeMd,
+    /// Read repository and path-specific Copilot instructions.
+    Copilot,
     /// Read REVIEW.md outside excluded directories.
     ReviewMd,
 }
@@ -262,6 +264,7 @@ impl Default for GuidelineFiles {
             sources: vec![
                 Source::ReviewMd,
                 Source::Bugbot,
+                Source::Copilot,
                 Source::AgentsMd,
                 Source::ClaudeMd,
             ],

@@ -4681,7 +4681,7 @@ async fn repeated_findings_normalize_single_line_legacy_ranges() {
     }
 }
 
-/// T3b: the checkout contains head-only guidance, while the base has one file.
+/// T3b: the checkout contains head-only guidance, while the base has multiple rules.
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -4718,6 +4718,35 @@ async fn head_only_guidelines_never_enter_the_prompt() {
         ("testing/REVIEW.md", "@file\nLOCAL-REVIEW"),
         ("testing/TeSTS/sub/REVIEW.md", "EXCLUDED-REVIEW"),
         ("testing/TeSTS/sub/.cursor/BUGBOT.md", "LOCAL-BUGBOT"),
+        (".github/copilot-instructions.md", "GLOBAL-COPILOT"),
+        (
+            ".github/instructions/web/ui.instructions.md",
+            "---\napplyTo: '**/*.ts,**/*.tsx'\nexcludeAgent: cloud-agent\n---\nWEB-COPILOT",
+        ),
+        (
+            ".github/instructions/direct.instructions.md",
+            "---\napplyTo: 'src/*.tsx'\n---\nUNRELATED-DIRECT",
+        ),
+        (
+            ".github/instructions/skip.instructions.md",
+            "---\napplyTo: '**'\nexcludeAgent: code-review\n---\nUNRELATED-EXCLUDED",
+        ),
+        (
+            ".github/instructions/broken.instructions.md",
+            "---\napplyTo: [\n---\nUNRELATED-MALFORMED",
+        ),
+        (
+            ".github/instructions/list.instructions.md",
+            "---\n['**', 'cloud-agent']\n---\nUNRELATED-SEQUENCE",
+        ),
+        (
+            ".github/instructions/bool.instructions.md",
+            "---\napplyTo: '**'\nexcludeAgent: true\n---\nUNRELATED-BOOL",
+        ),
+        (
+            ".github/instructions/missing.instructions.md",
+            "UNRELATED-MISSING",
+        ),
         ("other/REVIEW.md", "UNRELATED-REVIEW"),
         ("other/.cursor/BUGBOT.md", "UNRELATED-BUGBOT"),
     ] {
@@ -4736,6 +4765,11 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     git(&["add", "."]);
     git(&["commit", "-m", "base"]);
     git(&["checkout", "-b", "feature"]);
+    std::fs::write(
+        root.path().join(".github/copilot-instructions.md"),
+        "HEAD-ONLY",
+    )
+    .expect("head change");
     std::fs::write(root.path().join("REVIEW.md"), "HEAD-ONLY").expect("head change");
     std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
     git(&["add", "."]);
@@ -4751,6 +4785,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     .await
     .expect("workspace");
     let files = [
+        "src/web/app.tsx".to_owned(),
         ".claude/settings.json".to_owned(),
         "testing/TeSTS/sub/file.rs".to_owned(),
     ];
@@ -4783,6 +4818,8 @@ async fn head_only_guidelines_never_enter_the_prompt() {
             "missing {rule} before general guidance"
         );
     }
+    assert!(prompt.contains("GLOBAL-COPILOT"));
+    assert!(prompt.contains("WEB-COPILOT"));
     assert!(!prompt.contains("EXCLUDED-REVIEW"));
     assert!(!prompt.contains("UNRELATED-"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));
@@ -5902,7 +5939,7 @@ async fn later_commit_acknowledges_history_without_hiding_current_blockers() {
     reason = "strict settings via public API"
 )]
 fn guideline_review_families_are_independently_selectable() {
-    for source in ["review_md", "bugbot"] {
+    for source in ["review_md", "bugbot", "copilot"] {
         let cfg = parse_repo_config_strict(&format!("guideline_files: {{sources: [{source}]}}"))
             .expect("valid source")
             .guideline_files()
