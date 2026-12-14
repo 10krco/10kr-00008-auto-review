@@ -137,6 +137,7 @@ struct RecordingHost {
     cap: Option<usize>,
     changed_code: bool,
     delta: Option<&'static str>,
+    delta_truncated: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
     during_summary: Option<ar_forge::PullReviewSummary>,
@@ -1981,7 +1982,7 @@ async fn try_submit(
             provider: "forgejo",
             finding_feedback_hint: true,
             approval: config.approval().map_err(|_invalid| "invalid config"),
-            increment_truncated: false,
+            increment_truncated: host.delta_truncated,
             author_login: "alice",
             host: &host,
             llm: &llm,
@@ -2702,6 +2703,25 @@ async fn changed_files_table_distinguishes_binary_changes_from_renames() {
     assert!(body.contains("| `icon` | modified | +?/-? | 0 |"));
     assert!(body.contains("| `logo` | added | +?/-? | 0 |"));
     assert!(body.contains("| `link` | modified | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_marks_truncated_delta() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta_truncated: true,
+        delta: Some(concat!(
+            "diff --git a/first b/first\n--- a/first\n+++ b/first\n@@ -1 +1 @@\n-old\n+new\n",
+            "diff --git a/last b/last\n--- a/last\n+++ b/last\n@@ -1 +1,3 @@\n-old\n+partial",
+        )),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("<summary>Changed files (partial)</summary>"));
+    assert!(body.contains("| `first` | modified | +1/-1 | 0 |"));
+    assert!(body.contains("| `last` | modified | +?/-? | 0 |"));
 }
 
 #[tokio::test]

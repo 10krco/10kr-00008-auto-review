@@ -129,9 +129,16 @@ impl RightSideRanges<'_> {
 /// Reconstruct the compare inventory, even for files absent from the PR.
 /// A type change can be represented by a deletion and addition at one path.
 #[expect(clippy::pub_with_shorthand, reason = "used by the review pipeline")]
-pub(super) fn delta_files(diff: &str) -> Vec<ChangedFile> {
+pub(super) fn delta_files(diff: &str, truncated: bool) -> Vec<ChangedFile> {
     let mut files = HashMap::new();
-    for section in split_diff_sections(diff) {
+    // Drop any incomplete header line before decoding filenames.
+    let complete_lines = if truncated {
+        diff.rsplit_once('\n').map_or("", |(complete, _)| complete)
+    } else {
+        diff
+    };
+    let mut sections = split_diff_sections(complete_lines).into_iter();
+    while let Some(section) = sections.next() {
         let Some(path) = extract_diff_path(section) else {
             continue;
         };
@@ -167,13 +174,14 @@ pub(super) fn delta_files(diff: &str) -> Vec<ChangedFile> {
             "modified"
         }
         .clone_into(&mut file.status);
-        if section
-            .lines()
-            .take_while(|line| !line.starts_with("@@ "))
-            .any(|line| {
-                line == "GIT binary patch"
-                    || (line.starts_with("Binary files ") && line.ends_with(" differ"))
-            })
+        if (truncated && sections.len() == 0)
+            || section
+                .lines()
+                .take_while(|line| !line.starts_with("@@ "))
+                .any(|line| {
+                    line == "GIT binary patch"
+                        || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+                })
         {
             file.additions = None;
             file.deletions = None;

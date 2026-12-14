@@ -60,6 +60,8 @@ pub(crate) struct Header<'review> {
     pub metadata: bool,
     /// Repository approval configuration.
     pub mode: Mode,
+    /// The comparison hit the local read limit.
+    pub partial: bool,
     /// Effective noise profile.
     pub profile: &'review str,
     /// Candidates hidden by category.
@@ -247,8 +249,13 @@ fn file_table(header: &Header<'_>, counts: &Counts, available: usize) -> String 
         .collect();
     rows.sort_unstable_by_key(|&(count, file)| (Reverse(count), &file.filename));
     let total = rows.len();
+    let label = if header.partial {
+        "partial".to_owned()
+    } else {
+        total.to_string()
+    };
     let mut table = format!(
-        "\n\n<details><summary>Changed files ({total})</summary>\n\n| File | Status | +/- | Findings |\n| --- | --- | ---: | ---: |\n"
+        "\n\n<details><summary>Changed files ({label})</summary>\n\n| File | Status | +/- | Findings |\n| --- | --- | ---: | ---: |\n"
     );
     let budget = available
         .min(TABLE_BYTES)
@@ -345,6 +352,7 @@ mod tests {
     fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
         let header = Header {
             files: Vec::new(),
+            partial: false,
             decision: Decision::ChangesRequested,
             metadata: true,
             mode: Mode::Shadow,
@@ -421,6 +429,7 @@ mod tests {
             };
             let header = Header {
                 files: Vec::new(),
+                partial: false,
                 decision,
                 metadata,
                 mode: Mode::Shadow,

@@ -13,7 +13,7 @@ use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
     finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
 };
-use crate::noise::effective_policy;
+use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
     effective_bot_review, latest_bot_review, ready_verdict, recommendation_paragraph, try_dismiss,
     DismissFailure,
@@ -1255,7 +1255,7 @@ fn posting_context<'run>(
     args: &'run ReviewArgs<'_>,
     repo_full: &'run str,
     diff: &'run str,
-    max_inline_comments: usize,
+    noise: &NoisePolicy,
     workspace: Option<&'run PreparedWorkspace>,
 ) -> Posting<'run> {
     Posting {
@@ -1266,7 +1266,7 @@ fn posting_context<'run>(
         diff,
         head_sha: args.head_sha,
         hint: args.finding_feedback_hint,
-        max_inline_comments,
+        max_inline_comments: noise.max_inline_comments,
         owner_repo: repo_full,
         pr: args.pr_number,
         provider: args.provider,
@@ -1593,10 +1593,9 @@ async fn review_with_walkthrough(
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy);
     let noise = effective_policy(&args.review, args.min_severity);
-    let cap = noise.max_inline_comments;
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &output,
-        &posting_context(&args, &repo_full, &diff, cap, workspace),
+        &posting_context(&args, &repo_full, &diff, &noise, workspace),
         metadata_blocker.is_some(),
         labels,
         &thread_status,
@@ -1604,7 +1603,7 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs.await, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
-    let inventory = increment.map_or(changed_files, |patch| delta_files(patch).into());
+    let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
@@ -1616,6 +1615,7 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &output, labels).await;
     mapped.reconcile(open, addressed);
     let header = summary::Header {
+        partial: increment.is_some() && args.increment_truncated,
         files: summary::inventory(&inventory, args.ignored_paths),
         decision,
         metadata: blocker.is_some(),
@@ -1649,6 +1649,15 @@ async fn review_with_walkthrough(
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
+}
+
+/// Keep the forge inventory for full runs and reconstruct comparisons from their own diff.
+fn table_files<'review>(
+    full: Cow<'review, [ChangedFile]>,
+    increment: Option<&str>,
+    truncated: bool,
+) -> Cow<'review, [ChangedFile]> {
+    increment.map_or(full, |delta| delta_files(delta, truncated).into())
 }
 
 /// Record the base revision before requesting the diff.

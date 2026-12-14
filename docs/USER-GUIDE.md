@@ -115,7 +115,9 @@ and new finding count, including findings that exceeded the inline limit.
 The table lists up to 50 files, starting with the most findings and sorting
 ties by path. It skips ignored paths and shows `?` for unavailable counts.
 On incremental reviews, the files and line counts cover only the changes
-since the previous review.
+since the previous review. If a local comparison reaches its read limit,
+the table says **partial** and omits counts for the potentially incomplete
+last file.
 
 When the reviewed commit changes, **Since last review** groups findings
 as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap
