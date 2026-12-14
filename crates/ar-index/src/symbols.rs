@@ -56,12 +56,12 @@ const PYTHON_VERIFIER: &str = "
 (as_pattern alias: (as_pattern_target) @assignment)
 (global_statement (identifier) @existing)
 (nonlocal_statement (identifier) @existing)
-(parameters (identifier) @binding)
-(parameters (default_parameter name: (identifier) @binding))
-(parameters (typed_default_parameter name: (identifier) @binding))
-(parameters (typed_parameter (identifier) @binding))
-(parameters (list_splat_pattern (identifier) @binding))
-(parameters (dictionary_splat_pattern (identifier) @binding))
+(parameters (identifier) @parameter)
+(parameters (default_parameter name: (identifier) @parameter))
+(parameters (typed_default_parameter name: (identifier) @parameter))
+(parameters (typed_parameter (identifier) @parameter))
+(parameters (list_splat_pattern (identifier) @parameter))
+(parameters (dictionary_splat_pattern (identifier) @parameter))
 (aliased_import alias: (identifier) @binding)
 (import_statement name: (dotted_name . (identifier) @binding))
 (import_from_statement name: (dotted_name . (identifier) @binding))";
@@ -201,20 +201,22 @@ pub enum ExtractError {
     Query(String),
 }
 
-/// Find the Python scope owning a binding. A definition's own name
-/// belongs to its enclosing scope, while parameters belong to the function.
-fn python_scope(identifier: Node<'_>) -> Option<usize> {
-    let mut node = identifier.parent()?;
-    if matches!(node.kind(), "function_definition" | "class_definition") {
-        node = node.parent()?;
+/// Follow lexical bodies, keeping names and default expressions in
+/// the outer scope. Parameter names belong to the function itself.
+fn python_scope(identifier: Node<'_>, parameter: bool) -> Option<usize> {
+    let mut node = identifier;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "module" => return Some(parent.id()),
+            "class_definition" | "function_definition" | "lambda"
+                if parameter || parent.child_by_field_name("body") == Some(node) =>
+            {
+                return Some(parent.id());
+            }
+            _ => node = parent,
+        }
     }
-    while !matches!(
-        node.kind(),
-        "function_definition" | "class_definition" | "module"
-    ) {
-        node = node.parent()?;
-    }
-    Some(node.id())
+    None
 }
 
 /// Lines containing a definition's name, which may follow a decorator
@@ -241,11 +243,12 @@ pub fn definition_lines(
         let binding_index = query.capture_index_for_name("binding");
         let assignment = query.capture_index_for_name("assignment");
         let existing = query.capture_index_for_name("existing");
+        let parameter = query.capture_index_for_name("parameter");
         let mut bound_scopes = BTreeSet::new();
         while let Some(found) = matches.next() {
             for capture in found.captures() {
                 let index = Some(capture.index);
-                if ![name_index, binding_index, assignment, existing].contains(&index)
+                if ![name_index, binding_index, assignment, existing, parameter].contains(&index)
                     || capture.node.utf8_text(source.as_bytes()) != Ok(name)
                 {
                     continue;
@@ -253,7 +256,7 @@ pub fn definition_lines(
                 // Python binds a bare name on its first assignment in a
                 // scope. A global or nonlocal declaration redirects writes.
                 if assignment.is_some() {
-                    let first = bound_scopes.insert(python_scope(capture.node));
+                    let first = bound_scopes.insert(python_scope(capture.node, index == parameter));
                     if index == existing || (index == assignment && !first) {
                         continue;
                     }
@@ -364,7 +367,9 @@ pub(crate) fn grammar_for_path(
         Some((tree_sitter_python::LANGUAGE.into(), python_query))
     } else if lower.ends_with(".go") {
         Some((tree_sitter_go::LANGUAGE.into(), go_query))
-    } else if lower.ends_with(".tsx") {
+    } else if lower.ends_with(".tsx")
+        || (matches!(purpose, QueryPurpose::Verifier) && lower.ends_with(".jsx"))
+    {
         Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
     } else if lower.ends_with(".ts")
         || lower.ends_with(".js")

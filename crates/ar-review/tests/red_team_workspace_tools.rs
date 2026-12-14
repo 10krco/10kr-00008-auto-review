@@ -973,6 +973,30 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_defaults_bind_in_enclosing_scope() {
+        let dir = tempdir().expect("workspace");
+        let source = "def f(x=(target := 1)): pass\ntarget = normalize(target)";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:2"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn jsx_text_is_not_a_call() {
+        let dir = tempdir().expect("workspace");
+        let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
+        fs::write(dir.path().join("app.jsx"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_callers("target"),
+            "app.jsx:2 in <module>"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_preserve_python_writes() {
         let dir = tempdir().expect("workspace");
         let source = "target = 1
