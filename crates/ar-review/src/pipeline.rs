@@ -1377,9 +1377,20 @@ pub async fn review_pull_request_with_increment(
 /// Active change requests take precedence. A newer comment can follow an
 /// approval on a previous head, for example after a change to shadow mode.
 fn metadata_baseline<'reviews>(
-    reviews: &'reviews [PullReviewSummary],
+    reviews: &'reviews mut Vec<PullReviewSummary>,
     bot: &str,
 ) -> Option<&'reviews PullReviewSummary> {
+    // Chat also submits COMMENT reviews, for example autofix suggestions.
+    // Only a policy verdict can supersede the evidence from a full review.
+    reviews.retain(|review| {
+        !review.state.eq_ignore_ascii_case("COMMENT")
+            || review
+                .body
+                .starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}'])
+            || review.body.lines().next().is_some_and(|line| {
+                line.starts_with("**") && line.contains("** \u{2014} Blocking findings: ")
+            })
+    });
     let baseline = submission_baseline(reviews, bot)?;
     if !baseline.state.eq_ignore_ascii_case("APPROVED") {
         return Some(baseline);
@@ -1433,8 +1444,8 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let host = args.host;
     let bot = host.bot_login().await?;
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
-    let reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    let Some(prior) = metadata_baseline(&reviews, &bot) else {
+    let mut reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
+    let Some(prior) = metadata_baseline(&mut reviews, &bot) else {
         return Ok(None);
     };
     if prior.commit_id.as_deref() != Some(args.head_sha) {
@@ -1469,8 +1480,8 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
         return Ok(None);
     }
     let guard = publication_lock(&args).lock_owned().await;
-    let current = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    if metadata_baseline(&current, &bot).is_none_or(|review| {
+    let mut current = host.list_pull_reviews_for_update(owner, repo, pr).await?;
+    if metadata_baseline(&mut current, &bot).is_none_or(|review| {
         review.id != prior.id
             || review.state != prior.state
             || review.body != prior.body
@@ -1508,35 +1519,61 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
         event,
         comments: Vec::new(),
     };
-    let (decision, confirmed) = apply_approval(
+    let selected = select_approval(&args, policy.mode, recommendation, &mut request);
+    let decision = publish_metadata(
         &args,
-        (&bot, Some(prior)),
+        &bot,
+        prior,
         policy.mode,
-        recommendation,
+        selected,
         &mut request,
+        blocker.as_ref(),
     )
-    .await;
-    if !confirmed {
-        return Ok(None);
-    }
-    request.body = review_verdict(&request.body, None, blocker.as_ref());
-    host.create_review(owner, repo, pr, &request).await?;
-    refresh_summary(&args, &bot, &request.body).await;
+    .await?;
     drop(guard);
+    Ok(decision)
+}
+
+/// Write the passing receipt before dismissing. If publication fails the
+/// change request is still active. If dismissal succeeds the receipt is
+/// already available to a retry, even after a lost response.
+async fn publish_metadata(
+    args: &ReviewArgs<'_>,
+    bot: &str,
+    prior: &PullReviewSummary,
+    mode: Mode,
+    mut decision: Decision,
+    request: &mut CreateReviewRequest,
+    blocker: Option<&PrMetadataValidation>,
+) -> Result<Option<Decision>, ReviewError> {
+    let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
+    request.body = review_verdict(&request.body, None, blocker);
+    args.host.create_review(owner, repo, pr, request).await?;
+    if request.event == ReviewEvent::Comment {
+        let (resolved, confirmed) =
+            clear_request(args, (bot, Some(prior)), mode, decision, request).await;
+        if !confirmed {
+            return Ok(None);
+        }
+        decision = resolved;
+        if request.event == ReviewEvent::Approved {
+            args.host.create_review(owner, repo, pr, request).await?;
+        }
+    }
+    refresh_summary(args, bot, &request.body).await;
     Ok(Some(decision))
 }
 
 /// Keep blocking events intact. Only trusted policy can promote a comment.
-async fn apply_approval(
+fn select_approval(
     args: &ReviewArgs<'_>,
-    reviewer: (&str, Option<&PullReviewSummary>),
     mode: Mode,
     recommendation: MergeRecommendation,
     request: &mut CreateReviewRequest,
-) -> (Decision, bool) {
+) -> Decision {
     tracing::info!(pr = args.pr_number, mode = ?mode, %recommendation, "evaluated approval policy");
     if request.event != ReviewEvent::Comment {
-        return (Decision::ChangesRequested, true);
+        return Decision::ChangesRequested;
     }
     if recommendation == MergeRecommendation::Ready {
         let verdict = ready_verdict(
@@ -1552,11 +1589,11 @@ async fn apply_approval(
         );
     }
     let after_verdict = request.body.find('\n').unwrap_or(request.body.len());
-    let comment = match (mode, recommendation) {
+    match (mode, recommendation) {
         (Mode::On, MergeRecommendation::Ready) => {
             request.event = ReviewEvent::Approved;
             request.body = request.body.replacen("**Comment**", "**Approved**", 1);
-            return (Decision::Approved, true);
+            Decision::Approved
         }
         (Mode::Shadow, MergeRecommendation::Ready) => {
             request
@@ -1572,8 +1609,21 @@ async fn apply_approval(
             Decision::NotEligible
         }
         _ => Decision::NotEligible,
-    };
+    }
+}
 
+/// Dismiss a stale change request, falling back to a clearing approval
+/// only when the forge explicitly refuses the dismissal.
+async fn clear_request(
+    args: &ReviewArgs<'_>,
+    reviewer: (&str, Option<&PullReviewSummary>),
+    mode: Mode,
+    comment: Decision,
+    request: &mut CreateReviewRequest,
+) -> (Decision, bool) {
+    if request.event != ReviewEvent::Comment {
+        return (comment, true);
+    }
     let (bot, prior) = reviewer;
     let Some(review_id) = prior
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
@@ -1873,9 +1923,9 @@ async fn review_with_walkthrough(
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
-    let (decision, _) = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
+    let selected = select_approval(&args, policy.mode, rec, &mut req);
+    let (decision, _) = clear_request(&args, reviewer, policy.mode, selected, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
-    let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &output, labels).await;
@@ -1885,11 +1935,11 @@ async fn review_with_walkthrough(
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
         decision,
-        metadata: blocker.is_some(),
+        metadata: metadata_blocker.is_some(),
         mode: policy.mode,
         profile: noise.profile,
         suppressed: &draft.suppressed,
-        verdict: &review_verdict(&req.body, None, blocker),
+        verdict: &review_verdict(&req.body, None, metadata_blocker.as_ref()),
     };
     let (body, fallback, mut findings) =
         summary::render(&output, &header, &since, mapped, &footer, &notice);
@@ -1898,7 +1948,7 @@ async fn review_with_walkthrough(
         &bot_login,
         target,
         &mut req,
-        blocker,
+        metadata_blocker.as_ref(),
         (&body, &fallback),
         &notice,
     )

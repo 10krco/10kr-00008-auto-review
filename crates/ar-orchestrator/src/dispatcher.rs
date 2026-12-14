@@ -2282,7 +2282,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             review_id: u64,
             _message: &str,
         ) -> Result<(), ar_forge::HostError> {
-            assert!(self.review_requests.lock().unwrap().is_empty());
+            if self.prior_metadata.is_none() {
+                assert!(self.review_requests.lock().unwrap().is_empty());
+            }
             self.dismissals.lock().unwrap().push(review_id);
             if self.stale_request == Some(StaleRequest::ResponseLost) {
                 return Err(ar_forge::HostError::new("response lost after dismissal"));
@@ -2528,6 +2530,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 },
             };
             let mut reviews = Vec::new();
+            if prior.body.starts_with("**Comment**") {
+                reviews.push(ar_forge::PullReviewSummary {
+                    body: "Autofix posted 1 suggested change.".to_owned(),
+                    id: 23,
+                    ..prior.clone()
+                });
+            }
             if prior.state == "COMMENT" && self.prior_metadata.is_some() {
                 reviews.push(ar_forge::PullReviewSummary {
                     commit_id: Some("old".to_owned()),
@@ -3306,6 +3315,69 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .insert(("trunk".into(), ".auto_review.yaml".into()), config.into());
         }
         fake
+    }
+
+    #[tokio::test]
+    async fn metadata_recheck_preserves_the_block_until_the_comment_succeeds() {
+        let job = job_at("head").pr_key();
+        let history = Arc::new(InMemoryReviewHistory::new());
+        history.record(&job, "head").await.unwrap();
+        for rejected in [true, false] {
+            let host = Arc::new(RecordingReviewHost {
+                reject_review: rejected,
+                ..metadata_host("REQUEST_CHANGES", 0, "")
+            });
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(Router::new().with(
+                    ModelTier::Cheap,
+                    Arc::new(CannedProvider::new(vec![
+                        r#"{"passed":true,"rationale":"ok","offending_text":""}"#,
+                    ])),
+                )),
+            )
+            .with_history(Arc::<InMemoryReviewHistory>::clone(&history));
+            dispatcher.dispatch_metadata_recheck(job.clone()).await;
+            assert_eq!(host.dismissals.lock().unwrap().is_empty(), rejected);
+            assert_eq!(host.status_requests.lock().unwrap().is_empty(), rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_recheck_keeps_warnings_after_autofix() {
+        let job = job_at("head").pr_key();
+        let history = Arc::new(InMemoryReviewHistory::new());
+        history.record(&job, "head").await.unwrap();
+        let mut prior = "COMMENT";
+        let mut receipt = "**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 1.\n\nMerge recommendation: Needs human review".to_owned();
+        for (response, expected) in [
+            (
+                r#"{"passed":false,"rationale":"vague","offending_text":"title"}"#,
+                ar_forge::ReviewEvent::RequestChanges,
+            ),
+            (
+                r#"{"passed":true,"rationale":"ok","offending_text":""}"#,
+                ar_forge::ReviewEvent::Comment,
+            ),
+        ] {
+            let host = Arc::new(RecordingReviewHost {
+                prior_metadata: Some(receipt),
+                ..metadata_host(prior, 0, "approval: {mode: on, max_finding_severity: note}")
+            });
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(Router::new().with(
+                    ModelTier::Cheap,
+                    Arc::new(CannedProvider::new(vec![response])),
+                )),
+            )
+            .with_history(Arc::<InMemoryReviewHistory>::clone(&history));
+            dispatcher.dispatch_metadata_recheck(job.clone()).await;
+            let review = host.review_requests.lock().unwrap()[0].3.clone();
+            assert_eq!(review.event, expected);
+            receipt = review.body;
+            prior = "REQUEST_CHANGES";
+        }
     }
 
     async fn replay_failed_metadata(
