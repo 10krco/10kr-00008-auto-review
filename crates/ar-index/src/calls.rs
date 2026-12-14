@@ -111,6 +111,7 @@ pub fn extract_call_sites_for_path(
 fn callee(node: Node<'_>) -> Option<Node<'_>> {
     let mut target = match node.kind() {
         "call_expression" | "call" => node.child_by_field_name("function")?,
+        "new_expression" => node.child_by_field_name("constructor")?,
         "macro_invocation" => node.child_by_field_name("macro")?,
         _ => return None,
     };
