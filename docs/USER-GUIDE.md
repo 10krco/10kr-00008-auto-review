@@ -567,14 +567,18 @@ from that revision. For a change to `services/billing/x.rs`, it checks the
 root, then `services/`, then `services/billing/`. It visits these directories
 twice so that review rules get space first.
 
-1. Read `REVIEW.md` and `.cursor/BUGBOT.md` at each level. Both the simple
-   and agentic verifiers receive up to 8 KiB of these rules in total,
-   including the fences. An `@file` line stays literal. It does not load
-   another file.
+1. Read `REVIEW.md` and `.cursor/BUGBOT.md` at each level. An `@file` line
+   stays literal. It does not load another file.
 2. Read `.github/copilot-instructions.md` once for the repository.
-3. Read `AGENTS.md` followed by `CLAUDE.md` at each level. At the root also
+3. Collect `## Code Review Rules` and `## Review guidelines` sections from
+   every selected `AGENTS.md`. Each section gets its own `review rules` block
+   before general notes. Heading names ignore case. Sections end at the next
+   level-two heading or end of file. Headings inside fenced code are ignored.
+   The simple and agentic verifiers share an 8 KiB digest of the rules from
+   steps 1 and 3, including fences.
+4. Read the rest of `AGENTS.md`, then `CLAUDE.md` at each level. At the root also
    check `.claude/CLAUDE.md` after `CLAUDE.md`.
-4. Read matching `*.instructions.md` files anywhere under
+5. Read matching `*.instructions.md` files anywhere under
    `.github/instructions/` in Git tree order. The reviewer skips this step
    if the directory listing exceeds 1 MiB.
 
@@ -586,7 +590,7 @@ The reviewer records a debug log entry when it skips missing or malformed
 headers, missing or invalid globs, or `excludeAgent: code-review`.
 `excludeAgent: cloud-agent` still allows review.
 
-Each file appears once. Directories at the same depth sort by path. Closer
+Each section appears once. Directories at the same depth sort by path. Closer
 guidance wins for its own paths.
 
 Only `REVIEW.md` skips subtrees with these directory names, matched in full
@@ -611,6 +615,8 @@ guideline_files:
 
 Set `enabled: false` to keep only YAML guidance, or remove a family from
 `sources` to skip it. `full` includes all sections up to the size limits.
+Set `agents_md: review_rules_only` to omit all other `AGENTS.md` text,
+including files without either heading. Other file families are unchanged.
 Files over 64 KiB are skipped before reading their blobs. Each fenced
 source gets up to 8 KiB, with 32 KiB shared across all sources. When the
 branch or workspace is unavailable, the review continues with YAML guidance.

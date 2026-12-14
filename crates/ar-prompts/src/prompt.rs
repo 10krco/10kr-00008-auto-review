@@ -179,24 +179,46 @@ impl GuidelineBlocks {
         (blocks, status)
     }
 
-    /// Add one file with its repository-relative path inside the fence marker.
-    #[inline]
-    #[must_use = "record the source disposition"]
-    pub fn push_file(&mut self, path: &str, body: &str, nonce: &str) -> GuidelineStatus {
-        let attrs = &[("path", path)];
+    /// Apply the shared prompt budget before adding any verifier copy.
+    fn push_block(
+        &mut self,
+        attrs: &[(&str, &str)],
+        body: &str,
+        nonce: &str,
+        review_only: bool,
+    ) -> GuidelineStatus {
         let limit = self.remaining();
         let status = Self::append(&mut self.rendered, limit, attrs, body, nonce);
-        if path == "REVIEW.md"
-            || path.ends_with("/REVIEW.md")
-            || path == ".cursor/BUGBOT.md"
-            || path.ends_with("/.cursor/BUGBOT.md")
-        {
+        if review_only {
             let available = GUIDELINES_MAX_BYTES
                 .saturating_sub(self.rules.len())
                 .min(limit);
             Self::append(&mut self.rules, available, attrs, body, nonce);
         }
         status
+    }
+
+    /// Add one file with its repository-relative path inside the fence marker.
+    #[inline]
+    #[must_use = "record the source disposition"]
+    pub fn push_file(&mut self, path: &str, body: &str, nonce: &str) -> GuidelineStatus {
+        let review_only = path == "REVIEW.md"
+            || path.ends_with("/REVIEW.md")
+            || path == ".cursor/BUGBOT.md"
+            || path.ends_with("/.cursor/BUGBOT.md");
+        self.push_block(&[("path", path)], body, nonce, review_only)
+    }
+
+    /// Include one explicitly headed AGENTS.md section in review and verification.
+    #[inline]
+    #[must_use = "record the section disposition"]
+    pub fn push_review_rules(&mut self, path: &str, body: &str, nonce: &str) -> GuidelineStatus {
+        self.push_block(
+            &[("path", path), ("section", "review rules")],
+            body,
+            nonce,
+            true,
+        )
     }
 
     /// Available bytes for a complete source including both markers.

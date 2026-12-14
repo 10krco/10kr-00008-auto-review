@@ -32,6 +32,29 @@ pub trait BaseTree {
     fn lookup(&self, path: &str) -> Option<&GuidelineSource>;
 }
 
+/// Keep every review section distinct, retaining the original Markdown
+/// and line endings in both the sections and the remaining file.
+pub fn split_agents(text: &str) -> (Vec<String>, String) {
+    let mut fence = None;
+    let mut rules = Vec::new();
+    let mut general = String::new();
+    let mut target = &mut general;
+    for line in text.split_inclusive('\n') {
+        if let Some(title) = heading(line, &mut fence) {
+            target = if title.eq_ignore_ascii_case("Code Review Rules")
+                || title.eq_ignore_ascii_case("Review guidelines")
+            {
+                rules.push(String::new());
+                rules.last_mut().unwrap_or(&mut general)
+            } else {
+                &mut general
+            };
+        }
+        target.push_str(line);
+    }
+    (rules, general)
+}
+
 /// Strip complete delimiter lines, leaving Markdown unchanged.
 fn split_header(text: &str) -> Option<(&str, &str)> {
     let (first, rest) = text.split_once('\n')?;
@@ -83,6 +106,41 @@ fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
             (State::ClassStart | State::Negated | State::Member, _) => State::Member,
         };
         false
+    })
+}
+
+/// A level-two ATX heading outside fenced code. Fence lengths matter:
+/// three backticks inside a four-backtick example do not close it.
+fn heading<'line>(line: &'line str, fence: &mut Option<(char, usize)>) -> Option<&'line str> {
+    let unindented = line.trim_start_matches(' ');
+    if line.len().saturating_sub(unindented.len()) > 3 {
+        return None;
+    }
+    let content = unindented.trim_end_matches([' ', '\t', '\n', '\r']);
+    if let Some((marker, len)) = *fence {
+        if content.len() >= len && content.trim_start_matches(marker).is_empty() {
+            *fence = None;
+        }
+        return None;
+    }
+    let marker = content.chars().next()?;
+    if matches!(marker, '`' | '~') {
+        let info = content.trim_start_matches(marker);
+        let len = content.len().saturating_sub(info.len());
+        if len >= 3 && (marker == '~' || !info.contains('`')) {
+            *fence = Some((marker, len));
+        }
+        return None;
+    }
+    let title = content.strip_prefix("##")?;
+    if !title.is_empty() && !title.starts_with([' ', '\t']) {
+        return None;
+    }
+    let without_hashes = title.trim_end_matches('#');
+    Some(if without_hashes.ends_with([' ', '\t']) {
+        without_hashes.trim()
+    } else {
+        title.trim()
     })
 }
 
@@ -231,6 +289,18 @@ mod tests {
         fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
             self.iter().find(|entry| entry.path == path)
         }
+    }
+
+    #[test]
+    fn guideline_fences_and_h2_boundaries_preserve_markdown() {
+        let preamble =
+            "    ## Review guidelines\r\n````md\r\n```\r\n## Code Review Rules\r\n````\r\n";
+        let rule = "  ##\tReview guidelines ###\r\nrule\r\n##no-space\r\n";
+        let rest = "##\r\nother\r\n~~~\r\n## Review guidelines\r\n";
+        assert_eq!(
+            split_agents(&format!("{preamble}{rule}{rest}")),
+            (vec![rule.to_owned()], format!("{preamble}{rest}"))
+        );
     }
 
     #[test]
