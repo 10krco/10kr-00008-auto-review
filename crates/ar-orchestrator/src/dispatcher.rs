@@ -3307,7 +3307,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         };
         let mut fake = RecordingReviewHost {
                 prior_event: Some(prior),
-                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: {advisory}. Code review eligible. The pre-merge PR metadata check also requires changes.")),
+                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: {advisory}. Code review eligible. Base: `0617f2bc0dceaf2d392f97c7f9e2171822df3e6b2f0a21349b66f6be8d6482ac`. The pre-merge PR metadata check also requires changes.")),
                 ..RecordingReviewHost::default()
             };
         if !config.is_empty() {
@@ -3364,7 +3364,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let history = Arc::new(InMemoryReviewHistory::new());
         history.record(&job, "head").await.unwrap();
         let mut prior = "COMMENT";
-        let mut receipt = "**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 1.\n\nMerge recommendation: Needs human review".to_owned();
+        let mut receipt = "**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 1. Base: `0617f2bc0dceaf2d392f97c7f9e2171822df3e6b2f0a21349b66f6be8d6482ac`.\n\nMerge recommendation: Needs human review".to_owned();
         for (response, expected) in [
             (
                 r#"{"passed":false,"rationale":"vague","offending_text":"title"}"#,

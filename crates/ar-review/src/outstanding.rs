@@ -410,6 +410,41 @@ pub async fn latest_bot_review_state(
     Ok(Some(bot_review_state(host, owner, repo, pr, &review).await))
 }
 
+/// The head alone does not identify the diff after a base change.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn base_marker(branch: &str, sha: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(branch.as_bytes());
+    hash.update([u8::MIN]);
+    hash.update(sha.as_bytes());
+    format!(" Base: `{}`.", hex::encode(hash.finalize()))
+}
+
+/// Standalone reviews keep the receipt just below the visible verdict.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn decision_receipt(body: &str) -> (&str, &str) {
+    let mut lines = body.lines();
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("**This approval only clears") {
+        first = lines.find(|line| !line.is_empty()).unwrap_or_default();
+    }
+    let receipt = if first.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix("<!-- ")?.strip_suffix(" -->"))
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    (first, receipt)
+}
+
 /// Interpret one already selected decision, including its inline evidence.
 #[expect(
     clippy::pub_with_shorthand,
@@ -436,19 +471,7 @@ pub(super) async fn bot_review_state(
         .map(|comment| comment.body)
         .filter(|body| body.contains("Error:"))
         .collect();
-    let mut lines = review.body.lines();
-    let mut first = lines.next().unwrap_or_default();
-    if first.starts_with("**This approval only clears") {
-        first = lines.find(|line| !line.is_empty()).unwrap_or_default();
-    }
-    let receipt = if first.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
-        lines
-            .next()
-            .and_then(|line| line.strip_prefix("<!-- ")?.strip_suffix(" -->"))
-            .unwrap_or(first)
-    } else {
-        first
-    };
+    let (first, receipt) = decision_receipt(&review.body);
     let summary = receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ");
     let summary_errors = summary
         .and_then(|rest| rest.split_once('.'))

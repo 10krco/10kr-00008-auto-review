@@ -18,8 +18,9 @@ use crate::mapping::{
 };
 use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
-    bot_review_state, effective_bot_review, latest_bot_review, ready_verdict,
-    recommendation_paragraph, submission_baseline, try_dismiss, Cleared, DismissFailure,
+    base_marker, bot_review_state, decision_receipt, effective_bot_review, latest_bot_review,
+    ready_verdict, recommendation_paragraph, submission_baseline, try_dismiss, Cleared,
+    DismissFailure, FAILED_METADATA,
 };
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -1440,6 +1441,13 @@ async fn refresh_summary(args: &ReviewArgs<'_>, bot: &str, verdict: &str) {
     reconcile_summary(args, bot, current.id, &current.body, &replacement).await;
 }
 
+/// Retargeting can change the entire diff without moving the head.
+fn reviewed_revision(args: &ReviewArgs<'_>, review: &PullReviewSummary) -> bool {
+    let (_, receipt) = decision_receipt(&review.body);
+    review.commit_id.as_deref() == Some(args.head_sha)
+        && receipt.contains(&base_marker(&args.base_ref.name, &args.base_ref.sha))
+}
+
 /// Publish only transitions into or out of a metadata-only block.
 ///
 /// # Errors
@@ -1454,8 +1462,8 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let bot = host.bot_login().await?;
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
     let mut reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    let Some(prior) = metadata_baseline(&mut reviews, &bot)
-        .filter(|review| review.commit_id.as_deref() == Some(args.head_sha))
+    let Some(prior) =
+        metadata_baseline(&mut reviews, &bot).filter(|review| reviewed_revision(&args, review))
     else {
         return Ok(None);
     };
@@ -1581,6 +1589,17 @@ fn select_approval(
     request: &mut CreateReviewRequest,
 ) -> Decision {
     tracing::info!(pr = args.pr_number, mode = ?mode, %recommendation, "evaluated approval policy");
+    // A code-only block is never eligible for metadata rechecks. Leave
+    // its full summary budget for findings.
+    let first = request.body.lines().next().unwrap_or_default();
+    if args.pr_metadata_check.enabled
+        && (request.event == ReviewEvent::Comment || first.ends_with(FAILED_METADATA))
+    {
+        let end = first.strip_suffix(FAILED_METADATA).unwrap_or(first).len();
+        request
+            .body
+            .insert_str(end, &base_marker(&args.base_ref.name, &args.base_ref.sha));
+    }
     if request.event != ReviewEvent::Comment {
         return Decision::ChangesRequested;
     }

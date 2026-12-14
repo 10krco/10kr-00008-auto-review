@@ -5559,7 +5559,12 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
 async fn metadata_recheck_preserves_increment_eligibility() {
     const YAML: &str = "approval: {mode: on, max_changed_lines: 10}";
     let config: ar_review::RepoConfig = serde_yaml::from_str(YAML).expect("policy");
-    for truncated in [true, false] {
+    for (truncated, name, sha) in [
+        (true, "main", "base"),
+        (false, "main", "base"),
+        (false, "release", "base"),
+        (false, "main", "new"),
+    ] {
         let first = RecordingHost {
             title: Some("x".repeat(90)),
             previous: Some("previous"),
@@ -5576,7 +5581,10 @@ async fn metadata_recheck_preserves_increment_eligibility() {
             prior_body: previous.body,
             ..Default::default()
         };
-        let base_ref = review_base();
+        let base_ref = ar_review::trusted_files::BaseRef {
+            name: name.to_owned(),
+            sha: sha.to_owned(),
+        };
         let llm = ar_llm::Router::new().with(
             ar_llm::ModelTier::Cheap,
             Arc::new(ScriptedProvider::new(vec![
@@ -5616,7 +5624,15 @@ async fn metadata_recheck_preserves_increment_eligibility() {
         })
         .await
         .expect("recheck");
-        let verdict = host.posted_reviews.into_inner().expect("reviews").remove(0);
+        let mut reviews = host.posted_reviews.into_inner().expect("reviews");
+        if name != "main" || sha != "base" {
+            assert!(
+                reviews.is_empty(),
+                "prior evidence for a different base: {name} {sha}"
+            );
+            continue;
+        }
+        let verdict = reviews.remove(0);
         let expected = if truncated {
             ar_forge::ReviewEvent::Comment
         } else {
