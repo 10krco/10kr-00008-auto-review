@@ -217,7 +217,11 @@ review prompt, the PR title (`pr_title`), PR body (`pr_body`), linked issue
 titles and bodies (`linked_issue`), repository
 guidelines (`guidelines`), retrieved repository context including learnings
 (`repo_context`) and prior PR discussion (`prior_discussion`), and, in the PR
-metadata-check prompt, the PR title and body. The repository name, PR
+metadata-check prompt, the PR title and body. The agentic verifier labels
+each tool result (including errors) with the tool name, wraps it with
+`fence_untrusted` and instructs the model never to follow instructions
+inside results. Each investigation has a 32 KiB tool output budget.
+The repository name, PR
 number, changed-files list and unified diff stay outside any fence. One
 nonce per review run, derived by `fence_nonce` from the head SHA and a
 process-random salt, is shared by every fence in that run, so a PR author
@@ -332,11 +336,14 @@ sees. Changed text can independently appear in the diff under T3.
 _Attacker:_ A3 (or A1 via T3).
 _Path:_ Verifier or chat agent calls `read_file` on `/etc/passwd`,
 or shell-style commands on host paths.
-_Mitigation:_ `workspace_tools::read_file` and `search` accept
+_Mitigation:_ `workspace_tools::read_file`, `list_dir` and `search` accept
 _relative_ paths and resolve them under the prepared workspace
 root using `std::path::PathBuf::canonicalize`. Symlinks pointing
-outside the root are rejected. There is no LLM-callable tool that
-runs arbitrary shell — the verifier reads files and greps; it
+outside the root are rejected. Directory listings skip links, credential
+paths and excluded directories, returning at most 200 entries two levels
+deep. `find_symbol` queries the lazy per-review workspace index, which
+skips symlinks and credential paths, for up to 30 definition locations.
+There is no LLM-callable tool that runs arbitrary shell. The verifier
 does not run subprocesses. The chat agent's `autofix`/`tests`
 commands fetch Forgejo diffs and post inline suggestions or test
 scaffolds for humans to apply; the bot

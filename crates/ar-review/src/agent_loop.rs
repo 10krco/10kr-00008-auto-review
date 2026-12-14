@@ -19,11 +19,16 @@
 //! the loop continues.
 
 use crate::diff::char_boundary_prefix;
-use crate::workspace_tools::{read_file, search, ReadResult, SearchHit, WorkspaceToolError};
+use crate::workspace_tools::{
+    list_dir, read_file, search, ReadResult, SearchHit, WorkspaceToolError,
+};
+use ar_index::{index_workspace, IndexedSymbol};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
+use ar_prompts::{fence_nonce, fence_untrusted, process_nonce_salt};
 use core::fmt::Write as _;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Cap on the bytes returned to the model from a single `read_file`
 /// call. Tunes how aggressively long files get truncated.
@@ -36,6 +41,10 @@ const SEARCH_MAX_HITS: usize = 64;
 /// carry provider bodies or model-chosen strings; keep log lines small.
 const FAILED_MESSAGE_CAP: usize = 1024;
 
+/// Trusted instruction sent without any repository text when the result cap binds.
+const TERMINAL_REQUEST: &str =
+    "Tool result budget exhausted. Give your terminal answer now without calling more tools.";
+
 /// One model action, parsed with serde from the model's JSON reply.
 ///
 /// Closed struct: only these fields are read. Extra fields the schema
@@ -44,9 +53,15 @@ const FAILED_MESSAGE_CAP: usize = 1024;
 #[non_exhaustive]
 pub struct AgentAction {
     #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
     pub end_line: Option<u32>,
     #[serde(default)]
     pub keep: Option<bool>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
@@ -54,6 +69,26 @@ pub struct AgentAction {
     #[serde(default)]
     pub start_line: Option<u32>,
     pub tool: String,
+}
+
+/// Limits for one investigation, including the final answer.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct LoopBudget {
+    /// Cumulative bytes of framed results across all tools.
+    pub max_tool_result_bytes: usize,
+    /// Maximum model calls.
+    pub max_turns: usize,
+}
+
+impl From<usize> for LoopBudget {
+    #[inline]
+    fn from(max_turns: usize) -> Self {
+        Self {
+            max_tool_result_bytes: 32 * 1024,
+            max_turns,
+        }
+    }
 }
 
 /// How a loop run ended.
@@ -91,15 +126,69 @@ pub struct LoopOutcome<T> {
 /// Read-only tools the loop can run, bounded to one workspace root.
 #[derive(Debug, Clone)]
 pub struct Toolbox {
-    /// Workspace root every tool call is confined to.
+    /// One unpredictable marker per review.
+    nonce: String,
+    /// Workspace shared by all tools.
     root: PathBuf,
+    /// Cache failed walks as well as successful indexes.
+    symbols: OnceLock<Option<Vec<IndexedSymbol>>>,
 }
 
 impl Toolbox {
+    /// Return up to 30 definition locations, exact names before prefixes.
+    /// Build the workspace index only on first use, including failed walks.
+    #[inline]
+    #[must_use = "the formatted locations are the only output"]
+    pub fn find_symbol(&self, name: &str, kind: Option<&str>) -> String {
+        if name.is_empty() {
+            return "Tool error: find_symbol requires a name.".into();
+        }
+        let Some(symbols) = self
+            .symbols
+            .get_or_init(|| {
+                let mut symbols = index_workspace(&self.root).ok()?;
+                symbols.sort_unstable_by(|left, right| {
+                    left.path
+                        .cmp(&right.path)
+                        .then(left.symbol.line_start.cmp(&right.symbol.line_start))
+                });
+                Some(symbols)
+            })
+            .as_ref()
+        else {
+            return "Tool error: workspace indexing failed.".into();
+        };
+        let exact = symbols.iter().filter(|item| item.symbol.name == name);
+        let prefixes = symbols
+            .iter()
+            .filter(|item| item.symbol.name != name && item.symbol.name.starts_with(name));
+        exact
+            .chain(prefixes)
+            .filter_map(|item| {
+                let symbol = &item.symbol;
+                let value = serde_json::to_value(symbol.kind).ok()?;
+                let label = value.as_str()?;
+                if kind.is_some_and(|filter| !filter.eq_ignore_ascii_case(label)) {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}-{} {label} {}",
+                    item.path, symbol.line_start, symbol.line_end, symbol.name
+                ))
+            })
+            .take(30)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Tools bounded to the workspace at `root`.
     #[inline]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            nonce: fence_nonce("agentic", process_nonce_salt()),
+            root: root.into(),
+            symbols: OnceLock::new(),
+        }
     }
 
     /// Workspace root every tool call is confined to.
@@ -113,6 +202,22 @@ impl Toolbox {
     /// model. `None` means the tool is unknown.
     fn run(&self, action: &AgentAction) -> Option<String> {
         match action.tool.as_str() {
+            "find_symbol" => Some(self.find_symbol(
+                action.name.as_deref().unwrap_or_default(),
+                action.kind.as_deref(),
+            )),
+            "list_dir" => Some(
+                list_dir(
+                    &self.root,
+                    action.path.as_deref().unwrap_or("."),
+                    action.depth.unwrap_or(1),
+                    200,
+                )
+                .map_or_else(
+                    |error| format!("Tool error: {error}"),
+                    |entries| entries.join("\n"),
+                ),
+            ),
             "read_file" => {
                 let result = action.path.as_deref().map(|rel_path| {
                     read_file(
@@ -150,7 +255,8 @@ impl Toolbox {
 /// [`LoopEnd::Terminal`]; `None` runs the action's tool and appends the
 /// result as a user message.
 ///
-/// `budget` caps the number of LLM calls.
+/// `budget` caps model calls and cumulative framed tool output. Passing
+/// a turn count alone uses the 32 KiB result limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parameter list is the shared contract every agentic caller passes through; \
@@ -170,7 +276,7 @@ pub async fn run_agent_loop<T, F>(
     schema_name: &str,
     action_schema: serde_json::Value,
     toolbox: &Toolbox,
-    budget: usize,
+    budget: impl Into<LoopBudget>,
     mut on_terminal: F,
 ) -> LoopOutcome<T>
 where
@@ -178,7 +284,12 @@ where
 {
     let mut stats = LoopStats::default();
 
-    while stats.turns < budget {
+    let limits = budget.into();
+    let mut remaining = limits.max_tool_result_bytes;
+    if remaining == 0 {
+        messages.push(Message::user(TERMINAL_REQUEST));
+    }
+    while stats.turns < limits.max_turns {
         stats.turns = stats.turns.saturating_add(1);
         let req = CompleteRequest {
             system: Some(system.to_owned()),
@@ -209,15 +320,23 @@ where
                 stats,
             };
         }
-        match toolbox.run(&action) {
-            Some(result) => {
-                stats.tool_calls = stats.tool_calls.saturating_add(1);
-                messages.push(Message::user(result));
-            }
-            None => {
-                return failed(&format!("unknown tool: {}", action.tool), messages, stats);
-            }
+        if remaining == 0 {
+            break;
         }
+        let Some(result) = toolbox.run(&action) else {
+            return failed(&format!("unknown tool: {}", action.tool), messages, stats);
+        };
+        stats.tool_calls = stats.tool_calls.saturating_add(1);
+        let framed = fence_untrusted(&action.tool, &[], &result, remaining, &toolbox.nonce);
+        // Never split a fence. Omit an oversized result entirely and
+        // request the verdict outside any repository-controlled text.
+        let fits = framed.len() <= remaining;
+        remaining = remaining.saturating_sub(framed.len());
+        let mut message = if fits { framed } else { String::new() };
+        if remaining == 0 {
+            message.push_str(TERMINAL_REQUEST);
+        }
+        messages.push(Message::user(message));
     }
 
     LoopOutcome {
@@ -419,9 +538,7 @@ mod tests {
         assert_role(&second[1], Role::Assistant);
         assert_eq!(second[1].content, turn1);
         assert_role(&second[2], Role::User);
-        assert!(second[2]
-            .content
-            .starts_with("read_file(a.txt) [lines 1-1]"));
+        assert!(second[2].content.contains("read_file(a.txt) [lines 1-1]"));
     }
 
     #[tokio::test]
@@ -469,10 +586,12 @@ mod tests {
         assert_eq!(out.stats.tool_calls, 1);
         let tool_msg = &out.messages[2];
         assert_role(tool_msg, Role::User);
-        assert_eq!(
-            tool_msg.content,
-            "read_file(f.rs) [lines 2-2]:\n```\nline2\n```"
-        );
+        assert!(tool_msg
+            .content
+            .starts_with("<<<UNTRUSTED_DATA label=\"read_file\""));
+        assert!(tool_msg
+            .content
+            .contains("read_file(f.rs) [lines 2-2]:\n```\nline2\n```"));
     }
 
     #[tokio::test]
@@ -492,10 +611,10 @@ mod tests {
         ]));
         let out = run(&provider, &Toolbox::new(dir.path()), 5).await;
         assert_eq!(out.end, LoopEnd::Terminal(true));
-        assert_eq!(
-            out.messages[2].content,
-            "Tool error: read_file requires a 'path' argument."
-        );
+        assert!(out.messages[2]
+            .content
+            .contains("Tool error: read_file requires a 'path' argument."));
+        assert!(out.messages[2].content.contains("<<<END_UNTRUSTED_DATA"));
     }
 
     #[tokio::test]
@@ -598,5 +717,70 @@ mod tests {
         let capped = cap_message(&long);
         assert!(capped.len() < long.len());
         assert!(capped.contains("… [+"));
+    }
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn find_symbol_ranks_filters_and_reuses_the_index() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        let mut rust = String::new();
+        for number in u32::MIN..32 {
+            writeln!(rust, "fn example{number}() {{}}").expect("write fixture");
+        }
+        fs::write(dir.path().join("a.rs"), rust).expect("rust");
+        let python = dir.path().join("z.py");
+        fs::write(&python, "def example():\n    pass\n").expect("python");
+        let hits = toolbox.find_symbol("example", Some("function"));
+        assert_eq!(hits.lines().count(), 30);
+        assert!(hits.starts_with("z.py:1-2 function example\na.rs:1-1 function example0\n"));
+        assert_eq!(toolbox.find_symbol("example", Some("struct")), "");
+        fs::remove_file(python).expect("remove fixture");
+        assert_eq!(hits, toolbox.find_symbol("example", None));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture and transcript must be present")]
+    async fn cumulative_result_budget_requests_a_terminal_answer_and_stops_tools() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let read = r#"{"tool":"read_file"}"#;
+        let toolbox = Toolbox::new(dir.path());
+        for terminal in [read, r#"{"tool":"verdict","keep":true}"#] {
+            let provider = Arc::new(ScriptedProvider::new(vec![read, read, terminal]));
+            let out = run_agent_loop(
+                &router(&provider),
+                ModelTier::Cheap,
+                SYSTEM,
+                vec![Message::user("start")],
+                "Action",
+                schema(),
+                &toolbox,
+                LoopBudget {
+                    max_turns: 5,
+                    max_tool_result_bytes: 200,
+                },
+                verdict,
+            )
+            .await;
+            assert_eq!(out.stats.tool_calls, 2);
+            assert_eq!(out.stats.turns, 3);
+            assert_eq!(
+                out.end,
+                if terminal == read {
+                    LoopEnd::BudgetExhausted
+                } else {
+                    LoopEnd::Terminal(true)
+                }
+            );
+            let requests = provider.requests();
+            let prompt = requests
+                .last()
+                .expect("final turn")
+                .messages
+                .last()
+                .expect("instruction");
+            assert!(prompt.content.contains("Give your terminal answer"));
+        }
     }
 }

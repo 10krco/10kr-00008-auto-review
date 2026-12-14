@@ -1,11 +1,12 @@
 //! Read-only inspection tools the agentic verifier exposes to the LLM.
 //!
-//! Two operations:
+//! Operations:
+//! - [`list_dir`]: list a directory up to two levels deep.
 //! - [`read_file`]: read a workspace-relative file, optionally
 //!   restricted to a 1-indexed inclusive line range.
 //! - [`search`]: regex-search a single file or the whole workspace.
 //!
-//! Both functions enforce that the resolved target stays inside the
+//! These functions enforce that the resolved target stays inside the
 //! workspace root (no `..` traversal, no symlinks pointing outside)
 //! and skip credential-like paths.
 //! The cloned PR contents are attacker-controlled, but reading them
@@ -21,6 +22,7 @@
 
 use crate::diff::char_boundary_prefix;
 use crate::workspace::evidence_text;
+use alloc::collections::BTreeSet;
 use ar_index::sensitive::is_credential_path;
 use regex::Regex;
 use std::fs;
@@ -371,6 +373,86 @@ fn is_skipped_dirname(name: &str) -> bool {
             | ".next"
             | ".cache"
     )
+}
+
+/// List the first workspace-relative entries in lexical order. A trailing
+/// slash marks a directory. Depth one lists only immediate children.
+///
+/// # Errors
+///
+/// Returns an error for paths outside the workspace, excluded directories,
+/// symlink components or an unreadable starting directory.
+#[inline]
+pub fn list_dir(
+    workspace: &Path,
+    rel: &str,
+    depth: usize,
+    max_entries: usize,
+) -> Result<Vec<String>, WorkspaceToolError> {
+    let (root, start) = resolve_inside(workspace, rel)?;
+    let mut requested = root.clone();
+    for component in Path::new(rel).components() {
+        requested.push(component);
+        if is_skipped_dirname(&component.as_os_str().to_string_lossy())
+            || requested.symlink_metadata()?.is_symlink()
+        {
+            return Err(WorkspaceToolError::Denied(rel.into()));
+        }
+    }
+    let limit = max_entries.min(200);
+    let mut names = BTreeSet::new();
+    if depth > 0 && limit > 0 {
+        collect_entries(&root, &start, limit, &mut names)?;
+    }
+    if depth >= 2 {
+        // A child sorts after its directory, so directories outside the
+        // first page cannot contribute entries to that page.
+        let dirs: Vec<_> = names
+            .iter()
+            .filter(|name| name.ends_with('/'))
+            .cloned()
+            .collect();
+        for dir in dirs {
+            if names.contains(&dir) {
+                collect_entries(&root, &root.join(dir), limit, &mut names)?;
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Keep only the lexically first entries across all visited directories.
+fn collect_entries(
+    root: &Path,
+    dir: &Path,
+    limit: usize,
+    names: &mut BTreeSet<String>,
+) -> Result<(), WorkspaceToolError> {
+    for candidate in fs::read_dir(dir)? {
+        let entry = candidate?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink()
+            || (kind.is_dir() && is_skipped_dirname(&entry.file_name().to_string_lossy()))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        if is_credential_path(rel) {
+            continue;
+        }
+        names.insert(if kind.is_dir() {
+            format!("{rel}/")
+        } else {
+            rel.to_owned()
+        });
+        if names.len() > limit {
+            names.pop_last();
+        }
+    }
+    Ok(())
 }
 
 /// Shared lexical checks also apply when only the PR patch is available.
@@ -856,5 +938,28 @@ mod tests {
         let hits = search(dir.path(), "needle", None, 100).expect("ok");
         assert_eq!(hits.len(), 1, "expected one hit; got: {hits:?}");
         assert_eq!(hits[0].path, "real.rs");
+    }
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture and listing must succeed")]
+    fn list_dir_limits_depth_and_omits_excluded_paths() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path();
+        for path in [
+            "z",
+            "a/b/c",
+            "a/file",
+            "a/.env",
+            "target/out",
+            "a/vendor/file",
+        ] {
+            write(root, path, "");
+        }
+        assert_eq!(list_dir(root, ".", 1, 200).expect("shallow"), ["a/", "z"]);
+        assert_eq!(
+            list_dir(root, ".", 10, 200).expect("deep"),
+            ["a/", "a/b/", "a/file", "z"]
+        );
+        assert_eq!(list_dir(root, "a", 1, 1).expect("limited"), ["a/b/"]);
+        list_dir(root, "target", 1, 200).expect_err("excluded directory");
     }
 }

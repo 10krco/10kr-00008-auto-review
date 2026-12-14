@@ -1,8 +1,8 @@
 //! Red-team integration tests for the workspace-inspection tools.
 //!
 //! The cloned PR working tree is attacker-controlled. The agentic
-//! verifier hands the cheap-tier LLM `read_file` and `search` over
-//! that tree; both must refuse to escape the workspace, even when
+//! verifier hands the cheap-tier LLM `read_file`, `list_dir` and `search` over
+//! that tree; all must refuse to escape the workspace, even when
 //! the attacker arranges the filesystem to encourage escape.
 //!
 //! Adversarial scenarios covered here:
@@ -24,7 +24,7 @@
 //!   failing: no file under `.git` keeps the credential (T5).
 
 use ar_review::workspace::prepare_workspace_from_clone_url;
-use ar_review::workspace_tools::{read_file, search, WorkspaceToolError};
+use ar_review::workspace_tools::{list_dir, read_file, search, WorkspaceToolError};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -838,4 +838,46 @@ async fn invalid_guideline_branch_preserves_workspace() {
     .expect("workspace");
     assert!(workspace.path().join("lib.rs").exists());
     assert!(!workspace.path().join(".git/refs/ar/base").exists());
+}
+
+#[cfg(test)]
+mod directory_listing {
+    use super::*;
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "workspace creation and listing must succeed"
+    )]
+    fn list_dir_rejects_external_paths_and_skips_links() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path();
+        let outside = tempdir().expect("outside");
+        symlink(outside.path(), root.join("linked")).expect("directory link");
+        for path in ["linked", "..", outside.path().to_str().expect("UTF-8 path")] {
+            assert!(matches!(
+                list_dir(root, path, 2, 200),
+                Err(WorkspaceToolError::PathEscape(_))
+            ));
+        }
+        assert_eq!(list_dir(root, ".", 2, 200).expect("root").len(), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "workspace creation and listing must succeed"
+    )]
+    fn list_dir_returns_only_the_first_two_hundred_entries() {
+        let workspace = tempdir().expect("workspace");
+        for number in (u32::MIN..10_000).rev() {
+            write(workspace.path(), &format!("{number:04}"), "");
+        }
+        let entries = list_dir(workspace.path(), ".", 2, 200).expect("listing");
+        assert_eq!(
+            entries,
+            (u32::MIN..200)
+                .map(|number| format!("{number:04}"))
+                .collect::<Vec<_>>()
+        );
+    }
 }
