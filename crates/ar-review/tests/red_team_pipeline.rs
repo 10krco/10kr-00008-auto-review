@@ -2497,7 +2497,13 @@ async fn persistent_summary_preserves_verdict_when_post_is_denied() {
         assert!(review.body.contains("Merge recommendation:"));
         assert!(review.body.contains("PR metadata quality: failed"));
         assert_eq!(review.body.contains("#issuecomment-1"), !denied);
-        if !denied {
+        if denied {
+            assert!(review
+                .body
+                .starts_with("\u{1f534} Changes requested \u{2014} PR metadata check failed\n"));
+            assert!(review.body.contains("Would not approve (shadow mode)"));
+            assert!(review.body.contains("1 posted \u{b7} 1 not posted inline"));
+        } else {
             assert!(host
                 .edits
                 .lock()
@@ -2978,6 +2984,18 @@ fn with_inline(author: &str, body: String, review_id: Option<u64>) -> RecordingH
     }
 }
 
+fn assert_history_summary(
+    host: &RecordingHost,
+    author: &str,
+    previous: Option<&str>,
+    addressed: bool,
+) {
+    if author == "bot" && matches!(previous, None | Some("head")) {
+        assert!(host.summary().contains("1 still open"), "{previous:?}");
+    }
+    assert_thread_actions(host, addressed);
+}
+
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -3072,7 +3090,7 @@ async fn later_commit_acknowledges_only_bot_findings() {
             usize::from(source.is_some()),
             "{author} {previous:?} {delta}"
         );
-        assert_thread_actions(&host, source.is_some());
+        assert_history_summary(&host, author, previous, source.is_some());
         assert_eq!(row.outcome_source.as_deref(), source);
         let judged = source == Some("llm_judge");
         assert_eq!(judge.requests().len(), usize::from(judged));
@@ -5101,27 +5119,42 @@ async fn summary_rechecks_the_latest_decision_before_skipping() {
     reason = "scripted approval history"
 )]
 async fn approval_is_effective_only_on_the_reviewed_head() {
-    let mode = "approval: {mode: on}";
-    let (first, _, _, _) = submit_to(RecordingHost::default(), mode, Vec::new()).await;
-    let ready = first
-        .posted_reviews
-        .into_inner()
-        .expect("reviews")
-        .remove(0);
-    assert_eq!(ready.event, ar_forge::ReviewEvent::Approved);
-    for head in [Some("previous"), None, Some("head")] {
-        let fixture = RecordingHost {
-            prior_event: Some("APPROVED"),
-            prior_head: head.map(str::to_owned),
-            prior_body: ready.body.clone(),
-            ..Default::default()
-        };
-        let (_, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
-        assert_eq!(
-            outcome.review_id.is_some(),
-            head != Some("head"),
-            "{head:?}"
-        );
+    for post_failure in [None, Some("forbidden")] {
+        let mode = "approval: {mode: on}";
+        let (first, _, _, _) = submit_to(
+            RecordingHost {
+                post_failure,
+                ..RecordingHost::default()
+            },
+            mode,
+            Vec::new(),
+        )
+        .await;
+        let ready = first
+            .posted_reviews
+            .into_inner()
+            .expect("reviews")
+            .remove(0);
+        assert_eq!(ready.event, ar_forge::ReviewEvent::Approved);
+        if post_failure.is_some() {
+            assert!(ready
+                .body
+                .starts_with("\u{1f7e2} No issues found\n\nMerge recommendation: Ready"));
+        }
+        for head in [Some("previous"), None, Some("head")] {
+            let fixture = RecordingHost {
+                prior_event: Some("APPROVED"),
+                prior_head: head.map(str::to_owned),
+                prior_body: ready.body.clone(),
+                ..Default::default()
+            };
+            let (_, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+            assert_eq!(
+                outcome.review_id.is_some(),
+                head != Some("head"),
+                "{head:?}"
+            );
+        }
     }
 }
 

@@ -756,7 +756,7 @@ pub async fn summary_confirms_ready(
         .body
         .strip_prefix(SUMMARY_MARKER)
         .and_then(|body| body.strip_prefix("\n\n"))
-        .and_then(summary::recommendation);
+        .and_then(recommendation_paragraph);
     verdict.is_some() && verdict == recommendation_paragraph(&review.body)
 }
 

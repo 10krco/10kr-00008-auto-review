@@ -3,7 +3,6 @@ use crate::approval::{Decision, Mode};
 use crate::diff::char_boundary_prefix;
 use crate::mapping::{render_body, MappedFindings, PublishedFindings};
 use crate::noise::Suppressed;
-use crate::outstanding::recommendation_paragraph;
 use ar_prompts::ReviewOutput;
 use core::iter::empty;
 
@@ -134,21 +133,6 @@ fn verdict(counts: &Counts, decision: Decision, metadata: bool) -> String {
     }
 }
 
-/// Compare the generated policy paragraph with the review, including legacy summaries.
-/// Never search past provisional notices or quoted text.
-#[expect(clippy::pub_with_shorthand, reason = "called by summary confirmation")]
-pub(crate) fn recommendation(body: &str) -> Option<&str> {
-    if let Some((line, rest)) = body.split_once("\n\n") {
-        if line.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
-            return rest
-                .split("\n\n")
-                .next()?
-                .strip_prefix("Merge recommendation: ");
-        }
-    }
-    recommendation_paragraph(body)
-}
-
 /// Show only nonempty groups, in the order a reader encounters the findings.
 fn strip(counts: &Counts, header: &Header<'_>) -> String {
     let mut parts = Vec::new();
@@ -217,11 +201,17 @@ pub(crate) fn render(
     footer: &str,
     notice: &str,
 ) -> (String, String, PublishedFindings) {
-    let summary = format!(
-        "{SUMMARY_MARKER}\n\n{notice}{}",
-        preamble(mapped.counts(), header)
-    );
-    let fallback = format!("{}\n\n{}", header.verdict, strip(mapped.counts(), header));
+    let mut fallback = preamble(mapped.counts(), header);
+    let summary = format!("{SUMMARY_MARKER}\n\n{notice}{fallback}");
+    // Preserve the machine-readable blocker count for metadata-only overrides
+    // even when the visible verdict gives the metadata failure precedence.
+    if header.decision == Decision::ChangesRequested {
+        if let Some((receipt, _)) = header.verdict.split_once('\n') {
+            if let Some(end) = fallback.find('\n') {
+                fallback.insert_str(end, &format!("\n<!-- {receipt} -->"));
+            }
+        }
+    }
     let longest = if summary.len() >= fallback.len() {
         &summary
     } else {
@@ -238,7 +228,8 @@ pub(crate) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{preamble, recommendation, Counts, Decision, Header, Mode, Suppressed};
+    use super::{preamble, Counts, Decision, Header, Mode, Suppressed};
+    use crate::outstanding::recommendation_paragraph;
 
     #[test]
     fn summary_header_follows_the_event() {
@@ -294,7 +285,7 @@ mod tests {
             };
             let body = preamble(&counts, &header);
             assert_eq!(body.lines().next(), Some(line));
-            assert_eq!(recommendation(&body), Some("Policy"));
+            assert_eq!(recommendation_paragraph(&body), Some("Policy"));
             assert!(body.ends_with("\n\nReview profile: standard"));
         }
     }

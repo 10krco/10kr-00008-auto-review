@@ -295,7 +295,11 @@ pub(crate) async fn since(
 ) -> (String, usize, usize) {
     let mut summary = String::new();
     let Some(fixes) = results else {
-        return (summary, labels.deduplicated.len(), 0);
+        return (
+            summary,
+            history.open.len().max(labels.deduplicated.len()),
+            0,
+        );
     };
     let mut resolved_count: usize = 0;
     let mut addressed = String::new();

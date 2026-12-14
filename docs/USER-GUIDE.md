@@ -143,10 +143,20 @@ instances review the same PR concurrently, they can post duplicate
 summaries or overwrite each other’s updates. Route each PR to one
 instance to avoid competing writes.
 
-The summary counts blocking and non-blocking findings and reports suppressed
-and duplicate findings when present. It also includes the walkthrough,
-diagram, overflow findings, combined agent prompt and usage costs when
-available. The bot fits complete findings within 32 KiB and marks omissions.
+The verdict gives the blocking count or explains why a metadata check or
+review thread requires changes. With no blockers, it gives the advisory
+count or says no issues were found. The merge recommendation and automatic
+approval mode follow.
+
+The counts show how many findings the bot posted inline and how many it
+routed to the summary, including suggestions and overflow blockers. They
+also show suppressions by category, earlier reports still open, reports
+marked addressed in this run, and the active review profile. Zero counts
+are omitted.
+
+The summary can also include a walkthrough, diagram, overflow findings,
+combined agent prompt and usage costs. The bot fits complete findings
+within 32 KiB and marks omissions.
 
 ### Reading inline comments
 
