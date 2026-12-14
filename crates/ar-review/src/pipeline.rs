@@ -977,7 +977,7 @@ async fn prior_discussion(
             Vec::new()
         }
     };
-    let prior = latest_bot_review(reviews, bot).filter(|_| complete);
+    let prior = latest_bot_review(&reviews, bot).filter(|_| complete);
     let history = history::load(args, bot, store).await;
     let mut discussion = render_prior_pr_discussion(&comments);
     history.add_titles(&mut discussion);
@@ -1085,7 +1085,7 @@ async fn submission_required(args: &ReviewArgs<'_>, req: &CreateReviewRequest, b
             .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
             .await
             .ok()
-            .and_then(|reviews| effective_bot_review(reviews, bot, args.head_sha, &req.body))
+            .and_then(|reviews| effective_bot_review(&reviews, bot, args.head_sha, &req.body))
     } else {
         None
     };

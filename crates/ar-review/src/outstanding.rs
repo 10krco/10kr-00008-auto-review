@@ -118,7 +118,7 @@ pub(super) async fn try_dismiss(
             tracing::warn!(owner, repo, pr, "could not look up stale change request");
         })
         .map_err(DismissFailure::Unconfirmed)?;
-    let Some(review) = latest_bot_review(reviews, &bot_login) else {
+    let Some(review) = latest_bot_review(&reviews, &bot_login) else {
         return Ok(Cleared::Unchanged);
     };
     if review.id != assessed_review_id || !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
@@ -152,14 +152,26 @@ pub(super) async fn try_dismiss(
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn latest_bot_review(
-    reviews: Vec<PullReviewSummary>,
+    reviews: &[PullReviewSummary],
     bot_login: &str,
 ) -> Option<PullReviewSummary> {
+    let mut latest = latest_bot_entry(reviews, bot_login).cloned();
+    if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
+        review.state = "DISMISSED".into();
+    }
+    latest
+}
+
+/// Rank decisions before comments, including dismissed decisions.
+fn latest_bot_entry<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot_login: &str,
+) -> Option<&'reviews PullReviewSummary> {
     if bot_login.trim().is_empty() {
         return None;
     }
-    let mut latest = reviews
-        .into_iter()
+    reviews
+        .iter()
         .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(bot_login))
         // A comment, draft or review request does not withdraw a submitted decision.
         .max_by_key(|candidate| {
@@ -167,11 +179,28 @@ pub(super) fn latest_bot_review(
                 && !candidate.state.eq_ignore_ascii_case("PENDING")
                 && !candidate.state.eq_ignore_ascii_case("REQUEST_REVIEW");
             (decision, candidate.id)
-        });
-    if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
-        review.state = "DISMISSED".into();
+        })
+}
+
+/// Only for publication, a later comment can supersede a dismissed decision.
+/// Active change requests still take precedence over every comment.
+fn submission_baseline<'reviews>(
+    reviews: &'reviews [PullReviewSummary],
+    bot: &str,
+) -> Option<&'reviews PullReviewSummary> {
+    let latest = latest_bot_entry(reviews, bot)?;
+    if !latest.dismissed && !latest.state.eq_ignore_ascii_case("DISMISSED") {
+        return Some(latest);
     }
-    latest
+    reviews
+        .iter()
+        .filter(|review| {
+            review.id > latest.id
+                && !review.dismissed
+                && review.user.login.eq_ignore_ascii_case(bot)
+                && review.state.eq_ignore_ascii_case("COMMENT")
+        })
+        .max_by_key(|review| review.id)
 }
 
 /// Bind the generated verdict to the diff and base policy it assessed.
@@ -276,12 +305,12 @@ fn recommendation_class(paragraph: &str) -> Option<&str> {
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn effective_bot_review(
-    reviews: Vec<PullReviewSummary>,
+    reviews: &[PullReviewSummary],
     bot: &str,
     head: &str,
     verdict: &str,
 ) -> Option<PullReviewSummary> {
-    let ready = recommendation_review(&reviews, bot, head)
+    let ready = recommendation_review(reviews, bot, head)
         .and_then(|review| recommendation_paragraph(&review.body))
         .filter(|value| value.lines().next() == Some("Ready"));
     let next = recommendation_paragraph(verdict);
@@ -289,7 +318,7 @@ pub(super) fn effective_bot_review(
         return None;
     }
     let same_ready = ready == next.filter(|value| value.lines().next() == Some("Ready"));
-    let latest = latest_bot_review(reviews, bot)?;
+    let latest = submission_baseline(reviews, bot)?.clone();
     if latest.state.eq_ignore_ascii_case("APPROVED") {
         return (latest.commit_id.as_deref() == Some(head) && same_ready).then_some(latest);
     }
@@ -353,7 +382,8 @@ pub async fn latest_bot_review_state(
     pr: u64,
     bot_login: &str,
 ) -> Result<Option<BotReviewState>, HostError> {
-    let Some(review) = latest_bot_review(host.list_pull_reviews(owner, repo, pr).await?, bot_login)
+    let Some(review) =
+        latest_bot_review(&host.list_pull_reviews(owner, repo, pr).await?, bot_login)
     else {
         return Ok(None);
     };

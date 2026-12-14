@@ -131,6 +131,7 @@ struct RecordingHost {
     inline: Vec<ar_forge::InlineReviewComment>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
@@ -462,7 +463,7 @@ impl ar_review::ReviewHost for RecordingHost {
             }
         }
         if self.stale.is_some() || self.prior_event.is_some() {
-            return Ok(vec![ar_forge::PullReviewSummary {
+            let mut reviews = vec![ar_forge::PullReviewSummary {
                 body: self.prior_body.clone(),
                 comments_count: Some(0),
                 commit_id: self.prior_head.clone(),
@@ -480,7 +481,9 @@ impl ar_review::ReviewHost for RecordingHost {
                     is_bot: true,
                     login: "bot".to_owned(),
                 },
-            }]);
+            }];
+            reviews.extend(self.other_review.clone());
+            return Ok(reviews);
         }
         Ok(Vec::new())
     }
@@ -4823,6 +4826,52 @@ async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
             assert_eq!(submitted.event, ar_forge::ReviewEvent::Comment);
             assert!(submitted.body.contains(expected));
         }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "compare live and dismissed requests against subsequent comments"
+)]
+async fn summary_respects_comments_after_dismissal() {
+    let mode = "approval: {mode: shadow}";
+    let (first, _, _, _) = submit_to(RecordingHost::default(), mode, Vec::new()).await;
+    let previous = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    for (id, state, dismissed, submit) in [
+        (21, "REQUEST_CHANGES", true, false),
+        (21, "DISMISSED", false, false),
+        (23, "DISMISSED", true, true),
+    ] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            prior_head: Some("older".to_owned()),
+            prior_body: previous.body.clone(),
+            other_review: Some(ar_forge::PullReviewSummary {
+                id,
+                state: state.to_owned(),
+                dismissed,
+                commit_id: Some("older".to_owned()),
+                comments_count: Some(0),
+                body: String::new(),
+                user: ar_forge::PrReviewCommentUser {
+                    is_bot: true,
+                    login: "bot".to_owned(),
+                },
+            }),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+        assert_eq!(outcome.review_id.is_some(), submit, "{id} {state}");
+        assert_eq!(
+            host.posted_reviews.lock().expect("reviews").len(),
+            usize::from(submit)
+        );
     }
 }
 
