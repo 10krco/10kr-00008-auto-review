@@ -1902,8 +1902,8 @@ fn incomplete_review_status(
             );
             observe(ReviewObservation::BudgetExhausted { duration });
             let limit = match cap_usd {
-                Some(cap) if spent_usd >= cap => format!("${spent_usd:.4} of ${cap:.4}"),
-                _ => "token cap".to_owned(),
+                Some(cap) => format!("${spent_usd:.4} of ${cap:.4}"),
+                None => "token cap".to_owned(),
             };
             return CommitStatus {
                 state: CommitStatusState::Pending,
@@ -6231,6 +6231,10 @@ path_instructions:
     async fn exhausted_review_stays_pending_without_publication_or_failure() {
         for (config, limit) in [
             ("", "$0.0050 of $0.0050"),
+            (
+                "review:\n  cost_cap_usd: 0.005000000000000001",
+                "$0.0050 of $0.0050",
+            ),
             (
                 "review:\n  cost_cap_usd: 1.0\n  token_cap: 1000",
                 "token cap",
