@@ -260,8 +260,17 @@ fn recommendation_review<'reviews>(
     Some(review)
 }
 
-/// An approval covers one head. A new verdict must also supersede a
-/// recorded Ready that chat would otherwise continue to rely on.
+/// Only the policy result changes the verdict. The summary carries updated reasons.
+fn recommendation_class(paragraph: &str) -> Option<&str> {
+    match paragraph.lines().next()?.split_once(" \u{2014} ") {
+        Some((class @ ("Changes requested" | "Needs human review"), _)) => Some(class),
+        None if paragraph.lines().next() == Some("Ready") => Some("Ready"),
+        _ => None,
+    }
+}
+
+/// An approval covers one head. Two distinct recommendations can both be
+/// comments in shadow mode. Ready also binds the base and PR metadata.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
@@ -276,7 +285,11 @@ pub(super) fn effective_bot_review(
         .and_then(|review| recommendation_paragraph(&review.body));
     let ready = recorded.filter(|value| value.lines().next() == Some("Ready"));
     let next = recommendation_paragraph(verdict);
-    if ready.is_some() && ready != next {
+    let changed = recorded
+        .and_then(recommendation_class)
+        .zip(next.and_then(recommendation_class))
+        .is_some_and(|(before, after)| before != after);
+    if changed || (ready.is_some() && ready != next) {
         return None;
     }
     let same_ready = ready == next.filter(|value| value.lines().next() == Some("Ready"));

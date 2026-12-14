@@ -4758,6 +4758,47 @@ async fn summary_cannot_leave_a_withdrawn_ready_on_the_record() {
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
+    reason = "scripted shadow-mode recommendation history"
+)]
+async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
+    let declined = "approval: {mode: shadow, exclude_authors: [alice]}";
+    let (first, _, _, _) = submit_to(RecordingHost::default(), declined, Vec::new()).await;
+    let previous = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::Comment);
+    let class = "Merge recommendation: Needs human review";
+    assert!(previous.body.contains(class), "{}", previous.body);
+    for (mode, changed) in [(declined, false), ("approval: {mode: shadow}", true)] {
+        let fixture = RecordingHost {
+            prior_event: Some("COMMENT"),
+            prior_head: Some("head".to_owned()),
+            prior_body: previous.body.replace(
+                class,
+                "Merge recommendation: Needs human review \u{2014} old reason",
+            ),
+            ..Default::default()
+        };
+        let (host, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;
+        assert_eq!(outcome.review_id.is_some(), changed, "{}", host.summary());
+        let reviews = host.posted_reviews.lock().expect("reviews");
+        assert_eq!(reviews.len(), usize::from(changed));
+        if changed {
+            let submitted = reviews.first().expect("updated recommendation");
+            assert_eq!(submitted.event, ar_forge::ReviewEvent::Comment);
+            assert!(submitted.body.contains("Merge recommendation: Ready"));
+        } else {
+            assert!(host.summary().contains(class));
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
     reason = "scripted concurrent publication"
 )]
 async fn summary_rechecks_concurrent_ready_before_finishing() {
