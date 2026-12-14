@@ -562,7 +562,29 @@ body and removes them before verification.
 ### Repository guidelines
 
 The reviewer reads `guidelines` from the base branch configuration first.
-By default it also fetches the base branch by name and reads regular files
+Use `path_instructions` in the same configuration to add rules for specific
+areas of the repository.
+
+```yaml
+path_instructions:
+  - path: "services/billing/**/*.rs"
+    instructions: "Check that retries cannot charge the customer twice."
+  - path: "migrations/**"
+    instructions: "Check that the previous application version still works."
+```
+
+Globs match repository-relative paths. A single `*` stays within a path
+component and `**` can span directories. When at least one changed file
+under review matches, the reviewer adds one fenced block naming the glob.
+Matching entries follow `guidelines` in list order and share the same
+32 KiB budget with file-based rules, starting with `REVIEW.md` after them.
+
+`config validate --strict` accepts up to 50 entries. Each needs a nonblank,
+valid `path` glob and an `instructions` string of at most 4 KiB. Extra keys
+are errors. At runtime the reviewer warns and skips invalid entries and
+ignores entries after the first 50.
+
+By default the reviewer also fetches the base branch by name and reads regular files
 from that revision. For a change to `services/billing/x.rs`, it checks the
 root, then `services/`, then `services/billing/`. It visits these directories
 twice so that review rules get space first.

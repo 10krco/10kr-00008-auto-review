@@ -209,6 +209,20 @@ impl GuidelineBlocks {
         self.push_block(&[("path", path)], body, nonce, review_only)
     }
 
+    /// Include a matched YAML rule before file-based guidance.
+    #[inline]
+    #[must_use = "record the rule disposition"]
+    pub fn push_path_instruction(
+        &mut self,
+        glob: &str,
+        body: &str,
+        nonce: &str,
+    ) -> GuidelineStatus {
+        // Marker attributes strip backslashes, changing escaped glob syntax.
+        let scoped = format!("Applies to glob {glob}\n{body}");
+        self.push_block(&[], &scoped, nonce, false)
+    }
+
     /// Include one explicitly headed AGENTS.md section in review and verification.
     #[inline]
     #[must_use = "record the section disposition"]

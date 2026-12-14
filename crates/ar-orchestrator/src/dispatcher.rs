@@ -4107,9 +4107,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
         let pr = pr_repo_with(
             &[("README.md", "base")],
-            &[("services/billing/x.rs", "pub fn bill() {}\n")],
+            &[("services/billing/[id].rs", "pub fn bill() {}\n")],
             &[
                 ("AGENTS.md", "ROOT-RULE"),
+                ("REVIEW.md", "REVIEW-RULE"),
                 ("CLAUDE.md", "ROOT-CLAUDE"),
                 (".claude/CLAUDE.md", "HIDDEN-CLAUDE"),
                 ("services/CLAUDE.md", "SERVICE-RULE"),
@@ -4124,13 +4125,23 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .unwrap()
             .success());
         let host = RecordingReviewHost {
-            changed_filename: Some("services/billing/x.rs"),
+            changed_filename: Some("services/billing/[id].rs"),
             ..RecordingReviewHost::default()
         }
         .with_head_clone_url(&pr.url)
         .with_pr_head_sha(&pr.head_sha)
         .with_pr_base_sha(&pr.base_sha)
-        .with_base_file("trunk", ".auto_review.yaml", "guidelines: YAML-RULE");
+        .with_base_file(
+            "trunk",
+            ".auto_review.yaml",
+            "guidelines: YAML-RULE
+path_instructions:
+  - {path: 'services/*.rs', instructions: UNRELATED-RULE}
+  - {path: 'services/**', instructions: FIRST-RULE}
+  - {path: '[', instructions: UNRELATED-RULE}
+  - {path: '**', instructions: UNRELATED-RULE, typo: true}
+  - {path: 'services/**/\\[id\\].rs', instructions: SECOND-RULE}",
+        );
         let provider = Arc::new(CannedProvider::new(vec![]));
         let llm = router_with(Arc::clone(&provider));
         run_review_job(
@@ -4150,6 +4161,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let mut remaining = prompt.as_str();
         for rule in [
             "YAML-RULE",
+            r#"label="guidelines""#,
+            "services/**",
+            "FIRST-RULE",
+            r"services/**/\[id\].rs",
+            "SECOND-RULE",
+            "REVIEW-RULE",
             "ROOT-RULE",
             "ROOT-CLAUDE",
             "HIDDEN-CLAUDE",

@@ -4295,6 +4295,40 @@ auto_review_reviews_completed_count 10
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture errors must fail the test")]
+    fn validate_config_strict_checks_path_instructions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(".auto_review.yaml");
+        let args = ValidateConfigArgs {
+            paths: vec![dir.path().to_path_buf()],
+            strict: true,
+        };
+        let rule = "  - {path: 'src/**', instructions: check}\n";
+        let limit = "\u{e9}".repeat(2048);
+        let valid = format!(
+            "path_instructions:\n{}  - {{path: '**', instructions: {limit}}}\n",
+            rule.repeat(49)
+        );
+        fs::write(&file, &valid).expect("write policy");
+        validate_config(&args).expect("accept 50 rules and 4 KiB");
+        // Valid glob syntax whose nested alternates exceed the matcher limit.
+        let nested = format!("{}x{}", "{a,b".repeat(90), "}".repeat(90));
+        for invalid in [
+            format!("path_instructions: [{{path: '{nested}', instructions: check}}]"),
+            format!("{valid}{rule}"),
+            format!("path_instructions: [{{path: '**', instructions: {limit}x}}]"),
+            "path_instructions: [{path: ' ', instructions: check}]".into(),
+            "path_instructions: [{path: '[', instructions: check}]".into(),
+            "path_instructions: [{path: '**', instructions: check, typo: true}]".into(),
+            "path_instructions: [{path: '**'}]".into(),
+            "path_instructions: null".into(),
+        ] {
+            fs::write(&file, &invalid).expect("write invalid policy");
+            assert!(validate_config(&args).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture errors must fail the test")]
     fn validate_config_strict_checks_approval_settings() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join(".auto_review.yaml");
