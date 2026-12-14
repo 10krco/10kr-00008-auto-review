@@ -167,6 +167,18 @@ pub(super) fn delta_files(diff: &str) -> Vec<ChangedFile> {
             "modified"
         }
         .clone_into(&mut file.status);
+        if section
+            .lines()
+            .take_while(|line| !line.starts_with("@@ "))
+            .any(|line| {
+                line == "GIT binary patch"
+                    || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+            })
+        {
+            file.additions = None;
+            file.deletions = None;
+            continue;
+        }
         let (added, deleted) = file_edits(section, |_, _, _| {}).line_counts();
         let add = u32::try_from(added).unwrap_or(u32::MAX);
         let del = u32::try_from(deleted).unwrap_or(u32::MAX);

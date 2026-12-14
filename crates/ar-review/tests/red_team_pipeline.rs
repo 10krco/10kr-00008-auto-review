@@ -2683,6 +2683,28 @@ async fn changed_files_table_uses_only_delta_edits() {
 }
 
 #[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_distinguishes_binary_changes_from_renames() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta: Some(concat!(
+            "diff --git a/icon b/icon\nBinary files a/icon and b/icon differ\n",
+            "diff --git a/logo b/logo\nnew file mode 100644\nGIT binary patch\nliteral 2\n",
+            "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n",
+            "diff --git a/link b/link\ndeleted file mode 100644\nBinary files a/link and /dev/null differ\n",
+            "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+icon\n",
+        )),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("| `new` | renamed | +0/-0 | 0 |"));
+    assert!(body.contains("| `icon` | modified | +?/-? | 0 |"));
+    assert!(body.contains("| `logo` | added | +?/-? | 0 |"));
+    assert!(body.contains("| `link` | modified | +?/-? | 0 |"));
+}
+
+#[tokio::test]
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
