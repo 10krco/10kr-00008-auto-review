@@ -1249,6 +1249,9 @@ mod tests {
     #[expect(clippy::indexing_slicing, reason = "The fixture has known JSON keys")]
     async fn signed_forgejo_metadata_edit_ignores_ineligible_deliveries() {
         use serde_json::json;
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let secret = hex::encode(bytes);
         let mut edit: serde_json::Value =
             serde_json::from_slice(&pr_payload("edited", false)).unwrap();
         edit["pull_request"]["state"] = json!("open");
@@ -1270,10 +1273,10 @@ mod tests {
             payload["sender"]["is_bot"] = json!(false);
             *payload.pointer_mut(field).unwrap() = value;
             let body = payload.to_string().into_bytes();
-            let sig = sign("s", &body);
+            let sig = sign(&secret, &body);
             let recorder = RecordingDispatcher::new();
             let (status, _) = send(
-                "s",
+                &secret,
                 "pull_request",
                 body,
                 Some(&sig),
@@ -1295,6 +1298,9 @@ mod tests {
     async fn signed_forgejo_metadata_edit_rechecks_once_without_semantic_review() {
         use crate::dedup::RecentDeliveries;
         use serde_json::json;
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let secret = hex::encode(bytes);
         for changes in [
             json!({"title":{"from":"old"}}),
             json!({"body":{"from":""}}),
@@ -1307,13 +1313,16 @@ mod tests {
             let body = payload.to_string();
             let recorder = RecordingDispatcher::new();
             let app = build_router(
-                AppState::new("s", Arc::<RecordingDispatcher>::clone(&recorder))
-                    .with_webhook_dedup(Arc::new(RecentDeliveries::new(8))),
+                AppState::new(
+                    secret.as_str(),
+                    Arc::<RecordingDispatcher>::clone(&recorder),
+                )
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8))),
             );
             for status in [StatusCode::ACCEPTED, StatusCode::OK] {
                 let request = Request::post("/webhooks/forgejo")
                     .header(EVENT_HEADER, "pull_request")
-                    .header(SIG_HEADER, sign("s", body.as_bytes()))
+                    .header(SIG_HEADER, sign(&secret, body.as_bytes()))
                     .header(DELIVERY_HEADER, "edit")
                     .body(Body::from(body.clone()))
                     .unwrap();
