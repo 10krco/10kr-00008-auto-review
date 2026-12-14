@@ -16,14 +16,18 @@ groups:
   - name: auto_review.recording
     interval: 30s
     rules:
-      # Per-second rate of completed reviews, both successful and
-      # failed. Lets dashboards show "review throughput".
+      # Throughput includes jobs that reached their budget.
       - record: auto_review:reviews_completed:rate5m
         expr: |
           rate(auto_review_reviews_completed_count[5m])
 
-      # Success rate over the last 10 minutes. Returns NaN when no
-      # reviews have completed yet (Prometheus handles this).
+      # Track pending reviews separately from infrastructure and model failures.
+      - record: auto_review:reviews_budget_exhausted:rate5m
+        expr: |
+          rate(auto_review_reviews_budget_exhausted_total[5m])
+
+      # Success rate among successes and failures over the last 5 minutes.
+      # Pending reviews are excluded. Returns NaN if both rates are zero.
       - record: auto_review:review_success_ratio:5m
         expr: |
           rate(auto_review_reviews_succeeded_total[5m])

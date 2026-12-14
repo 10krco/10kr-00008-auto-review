@@ -42,6 +42,7 @@ use std::env;
 use std::fs;
 use std::io::{stdout, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::time;
@@ -510,6 +511,21 @@ struct LlmProbeResult {
     model_ids: Vec<String>,
 }
 
+/// Remember a withheld review so the CLI does not promise a publication.
+#[derive(Default)]
+struct ReviewOnceBudget(OnceLock<()>);
+
+impl ar_orchestrator::ReviewObserver for ReviewOnceBudget {
+    fn record(&self, observation: ar_orchestrator::ReviewObservation) {
+        if matches!(
+            observation,
+            ar_orchestrator::ReviewObservation::BudgetExhausted { duration: _elapsed }
+        ) {
+            self.0.get_or_init(|| ());
+        }
+    }
+}
+
 /// Runtime-isolation posture as `/info` reports it, or as `doctor`
 /// derives it locally.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -609,6 +625,9 @@ pub struct StatusSummary {
     pub reviews_succeeded_total: u64,
     /// Reviews that failed, summed over failure causes.
     pub reviews_failed_total: u64,
+    /// Reviews left pending because the allowance ran out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviews_budget_exhausted_total: Option<u64>,
     /// Reviews that reached a terminal state.
     pub reviews_completed_count: u64,
     /// Reviews skipped, summed over skip reasons.
@@ -621,7 +640,7 @@ pub struct StatusSummary {
     pub webhook_rate_limited_total: u64,
     /// Chat-poller cycles run.
     pub poll_cycles_total: u64,
-    /// Succeeded over completed reviews; `None` before any completion.
+    /// Succeeded over completed reviews excluding budget exhaustion.
     pub success_rate: Option<f64>,
 }
 
@@ -647,7 +666,9 @@ impl StatusSummary {
             .saturating_add(skipped_trivial)
             .saturating_add(skipped_disabled);
         let completed = counter("auto_review_reviews_completed_count");
-        let success_rate = (completed > 0).then(|| counter_ratio(succeeded, completed));
+        let exhausted = counter("auto_review_reviews_budget_exhausted_total");
+        let decided = completed.saturating_sub(exhausted);
+        let success_rate = (decided > 0).then(|| counter_ratio(succeeded, decided));
         Self {
             version: version["version"].as_str().unwrap_or("unknown").to_owned(),
             bot_login: info["bot_login"].as_str().unwrap_or("unknown").to_owned(),
@@ -659,6 +680,7 @@ impl StatusSummary {
             jobs_dispatched_total: counter("auto_review_jobs_dispatched_total"),
             reviews_succeeded_total: succeeded,
             reviews_failed_total: failed_total,
+            reviews_budget_exhausted_total: (exhausted > 0).then_some(exhausted),
             reviews_completed_count: completed,
             reviews_skipped_total: skipped_total,
             webhook_signature_failures_total: counter(
@@ -692,12 +714,15 @@ impl StatusSummary {
         } else {
             "fallback to /healthz"
         };
+        let exhausted = self
+            .reviews_budget_exhausted_total
+            .map_or_else(String::new, |count| format!("  budget exhausted {count}\n"));
         let success_rate = self.success_rate.map_or_else(
             || "\u{2014} (no completions yet)".to_owned(),
             format_percent,
         );
         format!(
-            "auto_review status — {base}\n  version          {version}\n  bot login        {bot_login}\n  learnings        {learnings}\n  history          {history}\n  poller           {poller}\n  readiness probe  {readiness}\n\nRuntime isolation:\n  posture          {posture}\n  detail           {posture_detail}\n\nReview pipeline:\n  jobs dispatched  {jobs}\n  succeeded        {succeeded}\n  failed           {failed}\n  skipped          {skipped}\n  success rate     {success_rate}\n\nWebhook intake (rejection counters):\n  signature fails  {signature_failures}\n  payload fails    {payload_failures}\n  rate-limited     {rate_limited}\n\nPoller:\n  cycles total     {poll_cycles}\n",
+            "auto_review status — {base}\n  version          {version}\n  bot login        {bot_login}\n  learnings        {learnings}\n  history          {history}\n  poller           {poller}\n  readiness probe  {readiness}\n\nRuntime isolation:\n  posture          {posture}\n  detail           {posture_detail}\n\nReview pipeline:\n  jobs dispatched  {jobs}\n  succeeded        {succeeded}\n  failed           {failed}\n{exhausted}  skipped          {skipped}\n  success rate     {success_rate}\n\nWebhook intake (rejection counters):\n  signature fails  {signature_failures}\n  payload fails    {payload_failures}\n  rate-limited     {rate_limited}\n\nPoller:\n  cycles total     {poll_cycles}\n",
             version = self.version,
             bot_login = self.bot_login,
             learnings = self.learnings,
@@ -1075,9 +1100,9 @@ fn build_reasoning_llm(
             .context("build reasoning LLM provider")?
             .with_omit_temperature(omit_temperature),
     );
-    Ok(Arc::new(
+    Ok(Arc::new(ar_gateway::with_review_defaults(
         LlmRouter::new().with(ModelTier::Reasoning, provider),
-    ))
+    )))
 }
 
 /// Turn the literal `\n` escapes an env var carries into real newlines
@@ -1226,6 +1251,7 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
     // shot debug command, so the no-incremental fall-through is what
     // we want.
     let history = InMemoryReviewHistory::new();
+    let budget = ReviewOnceBudget::default();
     run_review_job(
         forgejo.as_ref(),
         &llm,
@@ -1240,13 +1266,15 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
         // fresh in-memory store via build_review_context's back-compat
         // path, then drops it.
         None,
-        // No observer either: review-once prints to stdout, doesn't
-        // export Prometheus metrics.
-        None,
+        Some(&budget),
         job,
     )
     .await;
-    println!("Done. Check the PR for the posted review.");
+    if budget.0.get().is_some() {
+        println!("Review budget exhausted. Check the pending commit status on the PR.");
+    } else {
+        println!("Done. Check the PR for the posted review.");
+    }
     Ok(())
 }
 
@@ -4005,12 +4033,17 @@ auto_review_reviews_failed_forgejo_total 1
 auto_review_reviews_failed_workspace_total 0
 auto_review_reviews_failed_llm_total 1
 auto_review_reviews_failed_unhealable_total 0
-auto_review_reviews_completed_count 10
+auto_review_reviews_budget_exhausted_total 1
+auto_review_reviews_completed_count 11
 ";
         let summary = StatusSummary::compute(&version, &info, metrics);
         assert_eq!(summary.reviews_succeeded_total, 8);
         assert_eq!(summary.reviews_failed_total, 2);
-        assert_eq!(summary.reviews_completed_count, 10);
+        assert_eq!(summary.reviews_completed_count, 11);
+        assert_eq!(summary.reviews_budget_exhausted_total, Some(1));
+        assert!(summary
+            .render_for_operator("here")
+            .contains("budget exhausted 1"));
         assert!((summary.success_rate.unwrap() - 0.8).abs() < 1e-9);
     }
 

@@ -1,3 +1,5 @@
+use crate::budget::{CostBudget, ReviewDefaults};
+use crate::pricing::PriceTable;
 use crate::types::{CompleteRequest, CompleteResponse, Error, LlmProvider, ModelTier};
 use alloc::sync::Arc;
 use std::collections::HashMap;
@@ -14,6 +16,10 @@ type UsageCollector = Arc<dyn Fn(ModelTier, &str, &str, u32, u32) + Send + Sync>
 /// cheap-tier model from cloud to local a single config change.
 #[derive(Clone, Default)]
 pub struct Router {
+    /// Spend shared by every clone in this review.
+    budget: Option<Arc<CostBudget>>,
+    /// Prices and limits to apply on the next review.
+    defaults: ReviewDefaults,
     /// Process-wide cap on in-flight provider calls. Shared (never
     /// copied) across every clone of this router, including clones that
     /// add usage collectors, so the cap holds no matter how many agents a
@@ -36,12 +42,21 @@ impl Router {
         semaphore.acquire().await.ok()
     }
 
+    /// The hard-limit result, including when a review ends on the call
+    /// that used the last of the budget.
+    #[inline]
+    #[must_use = "handle exhausted budgets before publishing the review"]
+    pub fn budget_error(&self) -> Option<Error> {
+        self.budget.as_ref()?.error()
+    }
+
     /// Run a completion on the provider configured for `tier`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NoProvider`] when `tier` has no provider, or the
-    /// provider's own error when the call fails.
+    /// provider's own error when the call fails. Returns [`Error::BudgetExceeded`]
+    /// without dispatch when prior calls have exhausted this review's limit.
     #[inline]
     pub async fn complete(
         &self,
@@ -51,10 +66,11 @@ impl Router {
         // Resolve the provider first so configuration errors return at
         // once instead of queueing behind the in-flight limit.
         let provider = self.provider(tier)?;
-        let resp = {
-            let _permit = self.acquire_inflight().await;
-            provider.complete(req).await
-        }?;
+        let _permit = self.acquire_inflight().await;
+        if let Some(error) = self.budget_error() {
+            return Err(error);
+        }
+        let resp = provider.complete(req).await?;
         self.record_usage(&**provider, tier, resp.input_tokens, resp.output_tokens);
         Ok(resp)
     }
@@ -64,22 +80,49 @@ impl Router {
     /// # Errors
     ///
     /// Returns [`Error::NoProvider`] when `tier` has no provider, or the
-    /// provider's own error when the call fails.
+    /// provider's own error when the call fails. Returns [`Error::BudgetExceeded`]
+    /// without dispatch when prior calls have exhausted this review's limit.
     #[inline]
     pub async fn embed(&self, tier: ModelTier, texts: &[String]) -> Result<Vec<Vec<f32>>, Error> {
         let provider = self.provider(tier)?;
-        let (vectors, input_tokens, output_tokens) = {
-            let _permit = self.acquire_inflight().await;
-            provider.embed_with_usage(texts).await
-        }?;
+        let _permit = self.acquire_inflight().await;
+        if let Some(error) = self.budget_error() {
+            return Err(error);
+        }
+        let (vectors, input_tokens, output_tokens) = provider.embed_with_usage(texts).await?;
         self.record_usage(&**provider, tier, input_tokens, output_tokens);
         Ok(vectors)
+    }
+
+    /// Begin a review with fresh spend counters. Unspecified limits inherit
+    /// this router’s effective limits, even on an already scoped router.
+    #[inline]
+    #[must_use = "use the returned router for the review"]
+    pub fn for_review(&self, repo_cost_cap_usd: Option<f64>, repo_token_cap: Option<u64>) -> Self {
+        let cost_cap_usd = repo_cost_cap_usd.or(self.defaults.cost_cap_usd);
+        let token_cap = repo_token_cap.or(self.defaults.token_cap);
+        if cost_cap_usd.is_none() && token_cap.is_none() {
+            return self.clone();
+        }
+        self.clone().with_budget(Arc::new(CostBudget::new(
+            Arc::clone(&self.defaults.prices),
+            cost_cap_usd,
+            token_cap,
+            self.defaults.soft_fraction,
+        )))
     }
 
     #[inline]
     #[must_use = "an empty router routes nothing until providers are added"]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Price table used to report the review's cost.
+    #[inline]
+    #[must_use = "consult this table for review cost estimates"]
+    pub fn prices(&self) -> &PriceTable {
+        &self.defaults.prices
     }
 
     /// The provider configured for `tier`.
@@ -100,9 +143,21 @@ impl Router {
         input_tokens: u32,
         output_tokens: u32,
     ) {
+        if self.budget.is_none() && self.usage_collector.is_none() {
+            return;
+        }
+        let provider_base_url = provider.provider_base_url();
+        let model_name = provider.provider_model_name(tier);
+        if let Some(budget) = self.budget.as_ref() {
+            budget.record(
+                tier,
+                &provider_base_url,
+                &model_name,
+                input_tokens,
+                output_tokens,
+            );
+        }
         if let Some(collector) = self.usage_collector.as_ref() {
-            let provider_base_url = provider.provider_base_url();
-            let model_name = provider.provider_model_name(tier);
             collector(
                 tier,
                 &provider_base_url,
@@ -113,10 +168,28 @@ impl Router {
         }
     }
 
+    /// Whether exploration should stop and remaining calls focus on a verdict.
+    #[inline]
+    #[must_use = "check the soft limit before continuing exploration"]
+    pub fn soft_exhausted(&self) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|budget| budget.soft_exhausted())
+    }
+
     #[inline]
     #[must_use = "the builder returns the configured router; dropping it discards the provider"]
     pub fn with(mut self, tier: ModelTier, provider: Arc<dyn LlmProvider>) -> Self {
         self.providers.insert(tier, provider);
+        self
+    }
+
+    /// Attach an existing budget to share spend across agents.
+    #[inline]
+    #[must_use = "the returned router enforces the supplied budget"]
+    pub fn with_budget(mut self, budget: Arc<CostBudget>) -> Self {
+        self.defaults = budget.defaults();
+        self.budget = Some(budget);
         self
     }
 
@@ -129,6 +202,26 @@ impl Router {
     #[must_use = "the builder returns the configured router; dropping it discards the limit"]
     pub fn with_inflight_limit(mut self, n: usize) -> Self {
         self.inflight = Some(Arc::new(Semaphore::new(n.clamp(1, Semaphore::MAX_PERMITS))));
+        self
+    }
+
+    /// Configure pricing and per-review defaults without limiting unrelated calls.
+    #[inline]
+    #[must_use = "the returned router carries the review defaults"]
+    pub fn with_review_defaults(
+        mut self,
+        prices: PriceTable,
+        cost_cap_usd: Option<f64>,
+        token_cap: Option<u64>,
+        soft_fraction: f64,
+    ) -> Self {
+        self.budget = None;
+        self.defaults = ReviewDefaults {
+            cost_cap_usd,
+            prices: Arc::new(prices),
+            soft_fraction,
+            token_cap,
+        };
         self
     }
 
@@ -182,8 +275,15 @@ mod tests {
     use core::iter;
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use core::time::Duration;
+    use std::io::sink;
     use tokio::sync::Notify;
+    use tokio::task::yield_now;
     use tokio::time::{sleep, timeout};
+    use tracing::subscriber::set_default;
+
+    const UNPRICED_COST: f64 = 0.0;
+    const REVIEW_LIMIT: f64 = 1.75;
+    const EMBEDDING_COST: f64 = 0.01;
 
     struct CountingProvider {
         label: &'static str,
@@ -255,6 +355,245 @@ mod tests {
 
         assert_eq!(cheap.calls.load(Ordering::SeqCst), 1);
         assert_eq!(reasoning.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reaching_token_cap_stops_calls_across_review_clones() {
+        use crate::testing::ScriptedProvider;
+
+        let provider = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
+            content: "ok".into(),
+            input_tokens: 7,
+            output_tokens: 3,
+        }]));
+        let review = Router::new()
+            .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider))
+            .for_review(None, Some(10));
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        let result = review.clone().complete(ModelTier::Cheap, req()).await;
+        assert_eq!(provider.call_count(), 1, "cap must stop provider dispatch");
+        assert!(matches!(
+            result,
+            Err(Error::BudgetExceeded {
+                cap_usd: None,
+                spent_usd: UNPRICED_COST
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn accumulated_decimal_charges_reach_the_dollar_limit() {
+        const CAP: f64 = 0.07;
+        use crate::testing::ScriptedProvider;
+        let prices = serde_json::from_str(r#"{"completion-model":{"input":5}}"#).unwrap();
+        let provider = Arc::new(ScriptedProvider::with_responses([2_000, 12_000].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let review = Router::new()
+            .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider))
+            .with_review_defaults(prices, Some(CAP), None, 0.6)
+            .for_review(None, None);
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        let result = review.complete(ModelTier::Cheap, req()).await;
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "a cent plus six cents reaches the seven-cent cap"
+        );
+        assert!(matches!(
+            result,
+            Err(Error::BudgetExceeded {
+                cap_usd: Some(_),
+                spent_usd
+            }) if spent_usd > UNPRICED_COST
+        ));
+    }
+
+    #[tokio::test]
+    async fn review_defaults_price_both_sides_and_keep_the_unoverridden_cap() {
+        use crate::testing::ScriptedProvider;
+        let prices =
+            serde_json::from_str(r#"{"completion-model":{"input":2,"output":3}}"#).unwrap();
+        let provider = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
+            content: "ok".into(),
+            input_tokens: 500_000,
+            output_tokens: 250_000,
+        }]));
+        let router = Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )
+            .with_review_defaults(prices, Some(REVIEW_LIMIT), Some(1), 0.6);
+        let review = router.for_review(None, Some(1_000_000));
+        review.complete(ModelTier::Reasoning, req()).await.unwrap();
+        assert!(matches!(
+            review.budget_error(),
+            Some(Error::BudgetExceeded {
+                cap_usd: Some(REVIEW_LIMIT),
+                spent_usd: REVIEW_LIMIT
+            })
+        ));
+        assert!(router.for_review(None, None).budget_error().is_none());
+    }
+
+    #[tokio::test]
+    async fn soft_limit_allows_a_verdict_until_the_hard_cap() {
+        use crate::testing::ScriptedProvider;
+        let provider = Arc::new(ScriptedProvider::with_responses([6, 4].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let review = Router::new()
+            .with(ModelTier::Cheap, provider)
+            .for_review(None, Some(10));
+        assert!(!review.soft_exhausted());
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(
+            review.soft_exhausted(),
+            "must signal soft exhaustion at 60%"
+        );
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(review.budget_error().is_some());
+    }
+
+    #[tokio::test]
+    async fn decimal_token_soft_limit_is_inclusive() {
+        use crate::pricing::default_openai_price_table;
+        use crate::testing::ScriptedProvider;
+        let provider = Arc::new(ScriptedProvider::with_responses([54_999, 1].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let review = Router::new()
+            .with(ModelTier::Cheap, provider)
+            .with_review_defaults(default_openai_price_table(), None, Some(100_000), 0.55)
+            .for_review(None, None);
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(!review.soft_exhausted());
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(review.soft_exhausted(), "55,000 tokens reaches 55%");
+        assert!(review.budget_error().is_none());
+    }
+
+    struct EmbeddingProvider(AtomicU32);
+
+    #[async_trait]
+    impl LlmProvider for EmbeddingProvider {
+        async fn complete(&self, _req: CompleteRequest) -> Result<CompleteResponse, Error> {
+            Err(Error::Unsupported)
+        }
+
+        async fn embed_with_usage(
+            &self,
+            _texts: &[String],
+        ) -> Result<(Vec<Vec<f32>>, u32, u32), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            yield_now().await;
+            Ok((vec![vec![1.0]], 500_000, 0))
+        }
+
+        fn embedding_model_name(&self) -> String {
+            "text-embedding-3-small".to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_embedding_rechecks_the_budget_after_acquiring_its_permit() {
+        let provider = Arc::new(EmbeddingProvider(AtomicU32::new(0)));
+        let review = Router::new()
+            .with(
+                ModelTier::Embedding,
+                Arc::<EmbeddingProvider>::clone(&provider),
+            )
+            .with_inflight_limit(1)
+            .for_review(Some(EMBEDDING_COST), None);
+        let texts = ["text".to_owned()];
+        let (first, queued) = tokio::join!(
+            biased;
+            review.embed(ModelTier::Embedding, &texts),
+            review.embed(ModelTier::Embedding, &texts),
+        );
+        first.unwrap();
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            queued,
+            Err(Error::BudgetExceeded {
+                cap_usd: Some(EMBEDDING_COST),
+                spent_usd: EMBEDDING_COST
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_model_warns_once_per_review_and_still_spends_tokens() {
+        use crate::testing::ScriptedProvider;
+        let warnings = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&warnings);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                sink()
+            })
+            .finish();
+        let _guard = set_default(subscriber);
+        let provider = Arc::new(ScriptedProvider::with_responses([1, 1, 1, 1].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        for expected in 1..=2 {
+            let review = router.for_review(Some(REVIEW_LIMIT), Some(2));
+            review.complete(ModelTier::Cheap, req()).await.unwrap();
+            review
+                .clone()
+                .complete(ModelTier::Cheap, req())
+                .await
+                .unwrap();
+            assert!(matches!(
+                review.budget_error(),
+                Some(Error::BudgetExceeded {
+                    spent_usd: UNPRICED_COST,
+                    cap_usd: None
+                })
+            ));
+            assert_eq!(warnings.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_another_review_resets_spend_and_preserves_the_limit() {
+        use crate::testing::ScriptedProvider;
+        let provider = Arc::new(ScriptedProvider::with_responses([1, 1].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let first = Router::new()
+            .with(ModelTier::Cheap, provider)
+            .for_review(None, Some(1));
+        first.complete(ModelTier::Cheap, req()).await.unwrap();
+        let next = first.for_review(None, None);
+        next.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(next.budget_error().is_some());
+        assert!(first.budget_error().is_some());
     }
 
     #[tokio::test]

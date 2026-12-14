@@ -122,6 +122,7 @@ pub struct Metrics {
     // ReviewObserver trait via `MetricsObserver`).
     pub reviews_started: AtomicU64,
     pub reviews_succeeded: AtomicU64,
+    pub reviews_budget_exhausted: AtomicU64,
     pub reviews_failed_forgejo: AtomicU64,
     pub reviews_failed_workspace: AtomicU64,
     pub reviews_failed_llm: AtomicU64,
@@ -147,7 +148,7 @@ pub struct Metrics {
     /// new `Skipped { reason }` string this metric sink wasn't
     /// updated to handle.
     pub reviews_skipped_unknown: AtomicU64,
-    /// Sum of all completed review durations (succeeded + failed) in
+    /// Sum of all completed review durations (including budget exhaustion) in
     /// milliseconds. Pair with `reviews_completed_count` to compute
     /// the running average. Not a proper histogram — operators who
     /// want p99 should scrape and downsample externally.
@@ -284,16 +285,13 @@ impl Metrics {
         verifier_dropped: u64,
     ) {
         self.reviews_succeeded.fetch_add(1, Ordering::Relaxed);
-        self.reviews_completed_count.fetch_add(1, Ordering::Relaxed);
-        self.review_duration_ms_sum
-            .fetch_add(duration_ms, Ordering::Relaxed);
         self.review_findings_sum
             .fetch_add(findings_count, Ordering::Relaxed);
         self.findings_buckets
             .record(FINDINGS_BUCKETS, findings_count);
         self.verifier_findings_dropped
             .fetch_add(verifier_dropped, Ordering::Relaxed);
-        self.bucket_duration(duration_ms);
+        self.record_completion(duration_ms);
     }
 
     #[inline]
@@ -314,6 +312,11 @@ impl Metrics {
             }
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        self.record_completion(duration_ms);
+    }
+
+    /// Account for the duration of every job that reached a terminal outcome.
+    fn record_completion(&self, duration_ms: u64) {
         self.reviews_completed_count.fetch_add(1, Ordering::Relaxed);
         self.review_duration_ms_sum
             .fetch_add(duration_ms, Ordering::Relaxed);
@@ -598,6 +601,11 @@ impl Metrics {
                 &self.reviews_succeeded,
             ),
             (
+                "auto_review_reviews_budget_exhausted_total",
+                "Review jobs left pending after reaching a cost or token cap.",
+                &self.reviews_budget_exhausted,
+            ),
+            (
                 "auto_review_reviews_failed_forgejo_total",
                 "Review jobs that failed talking to Forgejo (token, transport, 5xx).",
                 &self.reviews_failed_forgejo,
@@ -649,12 +657,12 @@ impl Metrics {
             ),
             (
                 "auto_review_review_duration_ms_sum",
-                "Sum of completed review durations (succeeded + failed) in milliseconds. Pair with reviews_completed_count to compute mean.",
+                "Sum of completed review durations (including budget exhaustion) in milliseconds. Pair with reviews_completed_count to compute mean.",
                 &self.review_duration_ms_sum,
             ),
             (
                 "auto_review_reviews_completed_count",
-                "Total reviews that ran to completion (succeeded or failed). Excludes skipped.",
+                "Total reviews that ran to completion (including budget exhaustion). Excludes skipped.",
                 &self.reviews_completed_count,
             ),
             (
@@ -924,6 +932,12 @@ impl ReviewObserver for MetricsObserver {
     fn record(&self, observation: ReviewObservation) {
         match observation {
             ReviewObservation::Started => self.metrics.record_review_started(),
+            ReviewObservation::BudgetExhausted { duration } => {
+                self.metrics
+                    .reviews_budget_exhausted
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_completion(duration_millis(duration));
+            }
             ReviewObservation::Succeeded {
                 approval,
                 duration,
@@ -1155,6 +1169,7 @@ mod tests {
             "auto_review_review_duration_ms_sum",
             "auto_review_review_findings_sum",
             "auto_review_review_queue_waits_total",
+            "auto_review_reviews_budget_exhausted_total",
             "auto_review_reviews_completed_count",
             "auto_review_reviews_failed_forgejo_total",
             "auto_review_reviews_failed_llm_total",
@@ -1243,6 +1258,25 @@ mod tests {
             extra.is_empty(),
             "render() exposes counters not in EXPECTED: {extra:?}"
         );
+    }
+
+    #[test]
+    fn budget_exhaustion_records_duration_without_counting_as_a_failure() {
+        let metrics = Arc::new(Metrics::new());
+        MetricsObserver::new(Arc::clone(&metrics)).record(ReviewObservation::BudgetExhausted {
+            duration: Duration::from_millis(175),
+        });
+        let out = metrics.render();
+        for sample in [
+            "auto_review_reviews_budget_exhausted_total 1",
+            "auto_review_reviews_completed_count 1",
+            "auto_review_review_duration_ms_sum 175",
+            "auto_review_reviews_succeeded_total 0",
+            "auto_review_reviews_failed_llm_total 0",
+            "auto_review_reviews_failed_unknown_total 0",
+        ] {
+            assert!(out.lines().any(|line| line == sample), "{sample}");
+        }
     }
 
     #[test]

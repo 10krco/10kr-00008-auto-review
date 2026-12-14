@@ -43,7 +43,11 @@ const SEARCH_MAX_HITS: usize = 64;
 /// carry provider bodies or model-chosen strings; keep log lines small.
 const FAILED_MESSAGE_CAP: usize = 1024;
 
-/// Trusted instruction sent without any repository text when the result cap binds.
+/// Request a verdict without additional exploration at the soft spending limit.
+const SOFT_REQUEST: &str =
+    "Review budget running low. Give your verdict now using the evidence gathered so far. Do not call any more tools.";
+
+/// Ask for a terminal answer when no more tool output fits.
 const TERMINAL_REQUEST: &str =
     "Tool result budget exhausted. Give your terminal answer now without calling more tools.";
 
@@ -310,6 +314,10 @@ where
     if remaining == 0 {
         messages.push(Message::user(TERMINAL_REQUEST));
     }
+    if remaining != 0 && router.soft_exhausted() {
+        remaining = 0;
+        messages.push(Message::user(SOFT_REQUEST));
+    }
     while stats.turns < limits.max_turns {
         stats.turns = stats.turns.saturating_add(1);
         let req = CompleteRequest {
@@ -343,6 +351,11 @@ where
         }
         if remaining == 0 {
             break;
+        }
+        if router.soft_exhausted() {
+            remaining = 0;
+            messages.push(Message::user(SOFT_REQUEST));
+            continue;
         }
         let Some(result) = toolbox.run(&action).await else {
             return failed(&format!("unknown tool: {}", action.tool), messages, stats);
@@ -758,6 +771,50 @@ mod tests {
         assert_eq!(toolbox.find_symbol("example", Some("struct")), "");
         fs::remove_file(python).expect("remove fixture");
         assert_eq!(hits, toolbox.find_symbol("example", None));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture and transcript must be present")]
+    async fn soft_limit_requests_a_verdict_instead_of_running_the_tool() {
+        use ar_llm::CompleteResponse;
+        let dir = tempfile::tempdir().expect("workspace");
+        let provider = Arc::new(ScriptedProvider::with_responses([
+            CompleteResponse {
+                content: r#"{"tool":"read_file"}"#.into(),
+                input_tokens: 5,
+                output_tokens: 1,
+            },
+            CompleteResponse {
+                content: r#"{"tool":"verdict","keep":true}"#.into(),
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ]));
+        let out = run_agent_loop(
+            &router(&provider).for_review(None, Some(10)),
+            ModelTier::Cheap,
+            SYSTEM,
+            vec![Message::user("start")],
+            "Action",
+            schema(),
+            &Toolbox::new(dir.path()),
+            LoopBudget {
+                max_turns: 4,
+                max_tool_result_bytes: 200,
+            },
+            verdict,
+        )
+        .await;
+        assert_eq!(out.stats.tool_calls, 0);
+        assert_eq!(out.end, LoopEnd::Terminal(true));
+        let requests = provider.requests();
+        let prompt = requests
+            .last()
+            .expect("final turn")
+            .messages
+            .last()
+            .expect("instruction");
+        assert!(prompt.content.contains("verdict"));
     }
 
     #[tokio::test]

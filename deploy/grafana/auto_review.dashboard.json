@@ -138,7 +138,7 @@
     {
       "type": "timeseries",
       "title": "Review outcomes (per second)",
-      "description": "Rate of succeeded vs failed reviews split by failure class. Spikes in a single class point at one subsystem; see OPERATIONS.md §3 for triage.",
+      "description": "Rate of successful reviews, reviews pending due to budget exhaustion, and failures by class. See OPERATIONS.md §3 for help diagnosing spikes in a single failure class.",
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 7},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
@@ -148,7 +148,8 @@
         {"expr": "rate(auto_review_reviews_failed_llm_total[5m])", "legendFormat": "failed: llm", "refId": "D"},
         {"expr": "rate(auto_review_reviews_failed_unhealable_total[5m])", "legendFormat": "failed: unhealable", "refId": "E"},
         {"expr": "rate(auto_review_reviews_failed_panic_total[5m])", "legendFormat": "failed: panic", "refId": "F"},
-        {"expr": "rate(auto_review_reviews_failed_unknown_total[5m])", "legendFormat": "failed: unknown", "refId": "G"}
+        {"expr": "rate(auto_review_reviews_failed_unknown_total[5m])", "legendFormat": "failed: unknown", "refId": "G"},
+        {"expr": "auto_review:reviews_budget_exhausted:rate5m", "legendFormat": "budget exhausted", "refId": "H"}
       ],
       "fieldConfig": {
         "defaults": {
