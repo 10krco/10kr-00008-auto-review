@@ -185,9 +185,11 @@ impl Toolbox {
             return "Tool error: invalid reference name.".into();
         };
         // ECMAScript allows dollar signs and join controls in identifiers.
+        // A leading hash belongs to a private name, never to a public spelling.
+        let leading = r"[^#\p{ID_Continue}$\u200C\u200D]";
         let separator = r"[^\p{ID_Continue}$\u200C\u200D]";
         let Ok(script) = Regex::new(&format!(
-            "(?:^|{separator}){}(?:$|{separator})",
+            "(?:^|{leading}){}(?:$|{separator})",
             regex::escape(name)
         )) else {
             return "Tool error: invalid reference name.".into();

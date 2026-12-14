@@ -997,6 +997,32 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_lambda_parameters_precede_writes() {
+        let dir = tempdir().expect("workspace");
+        for parameter in ["target", "target=None", "*target", "**target"] {
+            let source = format!("f = lambda {parameter}: (\n    target := normalize(target)\n)");
+            fs::write(dir.path().join("app.py"), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                "app.py:2",
+                "{parameter}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_private_names_are_distinct() {
+        let dir = tempdir().expect("workspace");
+        let source = "class C {\n  #target() {}\n  target() {}\n  run() {\n    this.target();\n    this.#target();\n  }\n}";
+        fs::write(dir.path().join("app.js"), source).expect("source");
+        let tools = Toolbox::new(dir.path());
+        assert_eq!(tools.find_references("target"), "app.js:5");
+        assert_eq!(tools.find_references("#target"), "app.js:6");
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn jsx_text_is_not_a_call() {
         let dir = tempdir().expect("workspace");
         let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";

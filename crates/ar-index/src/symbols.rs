@@ -56,6 +56,10 @@ const PYTHON_VERIFIER: &str = "
 (as_pattern alias: (as_pattern_target) @assignment)
 (global_statement (identifier) @existing)
 (nonlocal_statement (identifier) @existing)
+(lambda_parameters (identifier) @parameter)
+(lambda_parameters (default_parameter name: (identifier) @parameter))
+(lambda_parameters (list_splat_pattern (identifier) @parameter))
+(lambda_parameters (dictionary_splat_pattern (identifier) @parameter))
 (parameters (identifier) @parameter)
 (parameters (default_parameter name: (identifier) @parameter))
 (parameters (typed_default_parameter name: (identifier) @parameter))
@@ -100,6 +104,8 @@ const TS_VERIFIER: &str = "
 (variable_declarator name: (identifier) @binding)
 (function_signature name: (identifier) @binding)
 (method_signature name: (property_identifier) @binding)
+(method_definition name: (private_property_identifier) @name) @function
+(public_field_definition name: (private_property_identifier) @binding)
 (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (parenthesized_expression [(arrow_function) (function_expression)])]) @function
 ";
 
