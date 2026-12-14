@@ -1233,6 +1233,29 @@ def reset(target: int):
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn type_member_declarations_are_not_references() {
+        for (path, source) in [
+            ("app.go", "package main\ntype Reader interface { Read() error }\nfunc f(r Reader) { r.Read() }"),
+            ("app.rs", "// source\ntrait Reader { type Read; }\nfn f<T: Reader>(r: T::Read) {}"),
+            ("app.rs", "// source\nenum Mode { Read }\nfn f() { let _ = Mode::Read; }"),
+            ("app.rs", "// source\nstruct Mode { Read: bool }\nfn f(m: Mode) { let _ = m.Read; }"),
+            ("app.ts", "// source\ninterface Reader { Read: () => void }\nr.Read();"),
+            ("app.ts", "// source\nabstract class Reader { abstract Read(): void }\nr.Read();"),
+            ("app.ts", "// source\nenum Mode { Read }\nuse(Mode.Read);"),
+            ("app.ts", "// source\nenum Mode { Read = 1 }\nuse(Mode.Read);"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("Read"),
+                format!("{path}:3"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
         let dir = tempdir().expect("workspace");
         fs::write(
