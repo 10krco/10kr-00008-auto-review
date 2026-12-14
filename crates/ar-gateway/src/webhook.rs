@@ -2292,6 +2292,25 @@ mod tests {
                 "auto_review_finding_feedback_total{{verb=\"{verb}\"}} 0\n"
             )));
         }
+        let decisions: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("auto_review_approval_decisions_total{"))
+            .collect();
+        assert_eq!(decisions.len(), 15, "one series per mode and decision");
+        for mode in ["on", "shadow", "off"] {
+            for decision in [
+                "approved",
+                "would_approve",
+                "not_eligible",
+                "changes_requested",
+                "cleared_stale",
+            ] {
+                let sample = format!(
+                    "auto_review_approval_decisions_total{{mode=\"{mode}\",decision=\"{decision}\"}} 0"
+                );
+                assert!(decisions.contains(&sample.as_str()), "{sample}");
+            }
+        }
         for outcome in [
             "addressed",
             "not_addressed",

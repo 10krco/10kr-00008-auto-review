@@ -6,6 +6,22 @@ use core::iter;
 use globset::{Glob, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
+/// Approval policy result of the posted review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Approved for merge readiness.
+    Approved,
+    /// Posted a blocking review.
+    ChangesRequested,
+    /// Approved solely to clear an earlier change request after a refused dismissal.
+    ClearedStale,
+    /// Approval was disabled or eligibility checks did not pass.
+    NotEligible,
+    /// The review was ready under shadow policy.
+    WouldApprove,
+}
+
 /// Base-branch policy for automatic review events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
