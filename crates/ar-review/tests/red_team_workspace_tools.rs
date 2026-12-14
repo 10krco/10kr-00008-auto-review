@@ -939,6 +939,17 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_mixed_go_assignments() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("main.go"), "package main\nfunc f() {\nvar err error\nvalue, err := load()\nerr, next := again()\n}").expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("err"),
+            "main.go:4\nmain.go:5"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_skip_simple_bindings() {
         let dir = tempdir().expect("workspace");
         for (path, source) in [

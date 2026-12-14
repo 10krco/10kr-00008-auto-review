@@ -25,7 +25,8 @@ const GO_QUERY_SOURCE: &str = "
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const GO_VERIFIER: &str = "
 (var_spec_list (var_spec name: (identifier) @name) @static)
-(short_var_declaration left: (expression_list (identifier) @binding))
+; Multi-name short declarations may reassign existing variables.
+(short_var_declaration left: (expression_list . (identifier) @binding .))
 (function_declaration name: (identifier) @name)              @function
 (method_declaration   name: (field_identifier) @name)        @function
 (type_spec name: (type_identifier) @name) @struct
