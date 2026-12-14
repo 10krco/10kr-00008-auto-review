@@ -423,6 +423,14 @@ pub trait ReviewHost: Send + Sync {
         pr_number: u64,
     ) -> Result<PullRequestSummary, HostError>;
 
+    /// Stable repository identity for operator-approved issue sharing.
+    #[inline]
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, HostError> {
+        Err(HostError::new(format!(
+            "repository identity unavailable for {owner}/{repo}"
+        )))
+    }
+
     #[inline]
     /// Whether pagination may have hidden a newer conversation comment.
     async fn issue_comments_may_be_capped(&self, _count: usize) -> bool {

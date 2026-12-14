@@ -1328,6 +1328,21 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Repository {
+            id: u64,
+        }
+        let url = self
+            .url(&format!("repos/{owner}/{repo}"))
+            .map_err(|error| host_error(&error))?;
+        let repository: Repository = json_get(&self.issue_http, url)
+            .await
+            .map_err(|error| host_error(&error))?;
+        Ok(repository.id)
+    }
+
+    #[inline]
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         // Both lists use the same requested page size and server clamp.
         self.file_list_may_be_capped(count).await

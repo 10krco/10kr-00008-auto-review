@@ -624,7 +624,10 @@ lookups require an operator approval listing the repository as both
 source and destination. Other
 repositories on the same host require both `linked_issues.allow_cross_repo: true`
 on the destination base branch and an operator-approved provider, source
-and destination in `AR_ISSUE_SHARING` (empty by default). Private issue text could then reach the
+and destination in `AR_ISSUE_SHARING` (empty by default). Approvals
+bind both repository names to numeric IDs. The reviewer skips an issue
+if either identity is unavailable or changes during lookup.
+Private issue text could reach the
 model provider and appear in review comments visible to PR readers who
 cannot read the source issue. Fencing limits how the reviewer uses the
 text but does not keep it confidential.

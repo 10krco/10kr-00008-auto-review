@@ -255,3 +255,28 @@ async fn get_issue_rejects_transferred_issue() {
         .await
         .expect_err("transferred issue");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "integration test assertions"
+)]
+async fn issue_sharing_reads_repository_id() {
+    let id: u64 = 357;
+    let (server, client) = mock_host().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r"))
+        .and(header("authorization", "token test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":id})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let host: &dyn ReviewHost = &client;
+    assert_eq!(
+        host.get_repository_id("o", "r")
+            .await
+            .expect("repository ID"),
+        357
+    );
+}

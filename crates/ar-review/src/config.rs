@@ -209,11 +209,18 @@ impl ReviewSettings {
         self.agent_prompts.unwrap_or(true)
     }
 
-    /// Match a provider-specific source and destination in the operator policy.
-    pub(crate) fn allows_issue_sharing(&self, pair: &str) -> bool {
-        self.issue_sharing
-            .split(',')
-            .any(|entry| entry.trim().eq_ignore_ascii_case(pair))
+    /// Return stable source and destination IDs only for an approved direction.
+    pub(crate) fn issue_sharing_ids(&self, source: &str, destination: &str) -> Option<(u64, u64)> {
+        self.issue_sharing.split(',').find_map(|entry| {
+            let (source_spec, destination_spec) = entry.trim().split_once('>')?;
+            let (from, source_id) = source_spec.rsplit_once('@')?;
+            let (to, destination_id) = destination_spec.rsplit_once('@')?;
+            if !from.eq_ignore_ascii_case(source) || !to.eq_ignore_ascii_case(destination) {
+                return None;
+            }
+            let ids = (source_id.parse().ok()?, destination_id.parse().ok()?);
+            (ids.0 != 0 && ids.1 != 0).then_some(ids)
+        })
     }
 
     /// Closing reference policy from the base branch.

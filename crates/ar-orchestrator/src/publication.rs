@@ -205,6 +205,10 @@ impl ReviewHost for PublicationHost<'_> {
         self.host.get_pull_request(owner, repo, pr_number).await
     }
 
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, HostError> {
+        self.host.get_repository_id(owner, repo).await
+    }
+
     #[inline]
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         self.host.issue_comments_may_be_capped(count).await

@@ -451,6 +451,14 @@ impl ar_review::ReviewHost for RecordingHost {
         })
     }
 
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, ar_forge::HostError> {
+        match (owner, repo) {
+            ("owner", "repo") => Ok(1),
+            ("missing", "id") => Err(ar_forge::HostError::new("unavailable")),
+            _ => Ok(2),
+        }
+    }
+
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         self.cap.is_some_and(|limit| count >= limit)
     }
@@ -6455,7 +6463,7 @@ async fn guideline_digest_reaches_both_verifiers() {
 )]
 async fn linked_issues_limit_local_lookups_and_skip_non_issues() {
     let fixture = RecordingHost {
-        issue_sharing: "forgejo:owner/repo>owner/repo,forgejo:other/project>owner/repo",
+        issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:other/project@2>owner/repo@1",
         title: Some("Fixes #12".to_owned()),
         body: Some("Close other/project#9. Closes: #3. Resolves #7. Fixes #8"),
         ..Default::default()
@@ -6482,7 +6490,7 @@ async fn linked_issues_cross_repo_requires_explicit_opt_in_and_errors_are_skippe
     let yaml = "linked_issues: {allow_cross_repo: true, max_issues: 2}";
     parse_repo_config_strict(yaml).expect("valid settings");
     let fixture = RecordingHost {
-        issue_sharing: "forgejo:owner/repo>owner/repo,forgejo:org/repo>owner/repo",
+        issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:org/repo@2>owner/repo@1",
         body: Some("Fixes #4, closes OWNER/Repo#4, fixes https://host/a/b#3, resolves org/repo#5, fixes #6"),
         ..Default::default()
     };
@@ -6513,7 +6521,7 @@ async fn linked_issues_disabled_or_invalid_policy_skips_lookup_and_section() {
     ] {
         assert_eq!(parse_repo_config_strict(yaml).is_ok(), valid, "{yaml}");
         let fixture = RecordingHost {
-            issue_sharing: "forgejo:owner/repo>owner/repo,forgejo:org/repo>owner/repo",
+            issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:org/repo@2>owner/repo@1",
             body: Some("Fixes #1 and closes org/repo#2"),
             ..Default::default()
         };
@@ -6601,4 +6609,35 @@ async fn linked_issues_forgejo_local_requires_operator_approval() {
         .remove(0)
         .content
         .contains("Linked issues"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect issue requests when a repository is replaced"
+)]
+async fn linked_issues_reused_repository_names_do_not_inherit_approval() {
+    for pair in [
+        "forgejo:org/repo>owner/repo",
+        "forgejo:org/repo@2>owner/repo@99",
+        "forgejo:org/repo@99>owner/repo@1",
+        "forgejo:missing/id@2>owner/repo@1",
+    ] {
+        let fixture = RecordingHost {
+            issue_sharing: pair,
+            body: Some("Fixes org/repo#5 and fixes missing/id#6"),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(
+            fixture,
+            "linked_issues: {allow_cross_repo: true}",
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            host.issue_requests.lock().expect("requests").is_empty(),
+            "{pair}"
+        );
+    }
 }

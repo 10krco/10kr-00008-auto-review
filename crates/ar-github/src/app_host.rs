@@ -517,6 +517,15 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .get_repository_id(owner, repo, &token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         usize::try_from(crate::MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }

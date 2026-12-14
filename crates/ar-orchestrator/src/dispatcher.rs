@@ -2435,6 +2435,18 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             })
         }
 
+        async fn get_repository_id(
+            &self,
+            owner: &str,
+            repo: &str,
+        ) -> Result<u64, ar_forge::HostError> {
+            Ok(if (owner, repo) == ("alice", "widgets") {
+                1
+            } else {
+                2
+            })
+        }
+
         async fn list_changed_files(
             &self,
             owner: &str,
@@ -5198,7 +5210,7 @@ path_instructions:
 
     #[tokio::test]
     async fn linked_issue_sharing_requires_matching_operator_pair() {
-        let pairs = "github:wrong/host>alice/widgets,forgejo:other/repo>other/dest,forgejo:team/source>alice/widgets";
+        let pairs = "github:wrong/host@2>alice/widgets@1,forgejo:other/repo@2>other/dest@1,forgejo:team/source@2>alice/widgets@1";
         if rerun_with_issue_sharing(
             "dispatcher::tests::linked_issue_sharing_requires_matching_operator_pair",
             pairs,
@@ -5229,7 +5241,7 @@ path_instructions:
     async fn review_generation_includes_linked_issue_from_live_description() {
         if rerun_with_issue_sharing(
             "dispatcher::tests::review_generation_includes_linked_issue_from_live_description",
-            "forgejo:alice/widgets>alice/widgets",
+            "forgejo:alice/widgets@1>alice/widgets@1",
         ) {
             return;
         }
@@ -5249,7 +5261,7 @@ path_instructions:
 
     #[tokio::test]
     async fn review_generation_skips_linked_issue_when_base_config_is_unavailable() {
-        if rerun_with_issue_sharing("dispatcher::tests::review_generation_skips_linked_issue_when_base_config_is_unavailable","forgejo:alice/widgets>alice/widgets") { return; }
+        if rerun_with_issue_sharing("dispatcher::tests::review_generation_skips_linked_issue_when_base_config_is_unavailable","forgejo:alice/widgets@1>alice/widgets@1") { return; }
         let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
         let host = RecordingReviewHost {
             file_error: Some("API error 500: upstream unavailable".to_owned()),
