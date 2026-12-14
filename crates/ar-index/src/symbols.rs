@@ -44,7 +44,18 @@ const PYTHON_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const PYTHON_VERIFIER: &str = "
-(assignment left: (identifier) @binding)";
+(assignment left: (identifier) @assignment)
+(global_statement (identifier) @existing)
+(nonlocal_statement (identifier) @existing)
+(parameters (identifier) @binding)
+(parameters (default_parameter name: (identifier) @binding))
+(parameters (typed_default_parameter name: (identifier) @binding))
+(parameters (typed_parameter (identifier) @binding))
+(parameters (list_splat_pattern (identifier) @binding))
+(parameters (dictionary_splat_pattern (identifier) @binding))
+(aliased_import alias: (identifier) @binding)
+(import_statement name: (dotted_name . (identifier) @binding))
+(import_from_statement name: (dotted_name . (identifier) @binding))";
 
 /// Tree-sitter query capturing Rust definitions and their names.
 const RUST_QUERY_SOURCE: &str = "
@@ -181,6 +192,22 @@ pub enum ExtractError {
     Query(String),
 }
 
+/// Find the Python scope owning a binding. A definition's own name
+/// belongs to its enclosing scope, while parameters belong to the function.
+fn python_scope(identifier: Node<'_>) -> Option<usize> {
+    let mut node = identifier.parent()?;
+    if matches!(node.kind(), "function_definition" | "class_definition") {
+        node = node.parent()?;
+    }
+    while !matches!(
+        node.kind(),
+        "function_definition" | "class_definition" | "module"
+    ) {
+        node = node.parent()?;
+    }
+    Some(node.id())
+}
+
 /// Lines containing a definition's name, which may follow a decorator
 /// or the first line of a multiline declaration. Queries also mark
 /// simple local bindings with `@binding` so these definitions are
@@ -203,13 +230,26 @@ pub fn definition_lines(
         let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
         let name_index = query.capture_index_for_name("name");
         let binding_index = query.capture_index_for_name("binding");
+        let assignment = query.capture_index_for_name("assignment");
+        let existing = query.capture_index_for_name("existing");
+        let mut bound_scopes = BTreeSet::new();
         while let Some(found) = matches.next() {
             for capture in found.captures() {
-                if (Some(capture.index) == name_index || Some(capture.index) == binding_index)
-                    && capture.node.utf8_text(source.as_bytes()) == Ok(name)
+                let index = Some(capture.index);
+                if ![name_index, binding_index, assignment, existing].contains(&index)
+                    || capture.node.utf8_text(source.as_bytes()) != Ok(name)
                 {
-                    lines.insert(capture.node.start_position().row.saturating_add(1));
+                    continue;
                 }
+                // Python binds a bare name on its first assignment in a
+                // scope. A global or nonlocal declaration redirects writes.
+                if assignment.is_some() {
+                    let first = bound_scopes.insert(python_scope(capture.node));
+                    if index == existing || (index == assignment && !first) {
+                        continue;
+                    }
+                }
+                lines.insert(capture.node.start_position().row.saturating_add(1));
             }
         }
     }

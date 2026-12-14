@@ -950,6 +950,31 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_python_writes() {
+        let dir = tempdir().expect("workspace");
+        let source = "target = 1
+target = 2
+def outer():
+    target = 3
+    target = 4
+    def inner():
+        nonlocal target
+        target = 5
+def update():
+    global target
+    target = 6
+def reset(target: int):
+    target = 7
+";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:2\napp.py:5\napp.py:7\napp.py:8\napp.py:10\napp.py:11\napp.py:13"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_skip_simple_bindings() {
         let dir = tempdir().expect("workspace");
         for (path, source) in [
