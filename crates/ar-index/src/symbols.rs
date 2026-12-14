@@ -295,7 +295,10 @@ pub fn definition_lines(
             for capture in found.captures() {
                 let index = Some(capture.index);
                 if ![name_index, binding_index, assignment, existing, parameter].contains(&index)
-                    || capture.node.utf8_text(source.as_bytes()) != Ok(name)
+                    || !capture
+                        .node
+                        .utf8_text(source.as_bytes())
+                        .is_ok_and(|text| text == name || text.strip_prefix("r#") == Some(name))
                 {
                     continue;
                 }

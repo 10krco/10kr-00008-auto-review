@@ -1105,6 +1105,25 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn raw_rust_callers_share_a_name_with_ordinary_calls() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("a.rs"), "fn r#target() {}\nfn run() {\nr#target();\ntarget();\nobj.r#target();\nr#target!();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        let expected = "a.rs:3 in run\na.rs:4 in run\na.rs:5 in run\na.rs:6 in run";
+        assert_eq!(toolbox.find_callers("target"), expected);
+        assert_eq!(toolbox.find_callers("r#target"), expected);
+        assert_eq!(
+            toolbox.find_references("target"),
+            "a.rs:3\na.rs:4\na.rs:5\na.rs:6"
+        );
+        assert_eq!(
+            toolbox.find_references("r#target"),
+            "a.rs:3\na.rs:5\na.rs:6"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn script_local_bindings_are_distinct_from_uses() {
         for path in ["app.js", "app.ts", "app.tsx"] {
             for source in [

@@ -94,7 +94,9 @@ pub fn extract_call_sites_for_path(
         }
         if let Ok(name) = identifier.utf8_text(source.as_bytes()) {
             calls.push(CallSite {
-                callee: name.to_owned(),
+                // Rust raw identifiers have the same bare name as their
+                // ordinary spelling. No other supported identifier uses r#.
+                callee: name.strip_prefix("r#").unwrap_or(name).to_owned(),
                 enclosing: active
                     .last()
                     .filter(|symbol| symbol.lines.contains(&line))

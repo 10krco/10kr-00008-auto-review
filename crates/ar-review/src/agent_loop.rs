@@ -158,8 +158,10 @@ impl Toolbox {
         let Some(index) = self.calls.get_or_init(|| index_calls(&self.root)).as_ref() else {
             return "Tool error: workspace indexing failed.".into();
         };
+        // Lookups use bare names across all languages, including Rust's
+        // alternative spelling for identifiers that coincide with keywords.
         index
-            .get(name)
+            .get(name.strip_prefix("r#").unwrap_or(name))
             .into_iter()
             .flatten()
             .map(|location| {
