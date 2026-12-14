@@ -141,6 +141,15 @@ impl FileHunks {
         })
     }
 
+    /// If the anchor disappeared outside the expected range, include other validated edits.
+    pub(crate) fn moved_item(&self, finding: Finding) -> Option<JudgeItem> {
+        let mut file_level = finding.clone();
+        file_level.line_start = 0;
+        let mut item = self.judge_item(file_level)?;
+        item.finding = finding;
+        Some(item)
+    }
+
     /// Read Git headers only before the first hunk.
     fn parse(section: &str) -> Self {
         let mut file = Self {

@@ -101,6 +101,19 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
+    async fn edit_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, self.snapshot.number).await?;
+        self.host
+            .edit_review_comment(owner, repo, comment_id, body)
+            .await
+    }
+
     async fn file_list_may_be_capped(&self, count: usize) -> bool {
         self.host.file_list_may_be_capped(count).await
     }
@@ -113,6 +126,18 @@ impl ReviewHost for PublicationHost<'_> {
         head: &str,
     ) -> Result<String, HostError> {
         self.host.get_compare_diff(owner, repo, base, head).await
+    }
+
+    async fn get_file_content(
+        &self,
+        owner: &str,
+        repo: &str,
+        file_path: &str,
+        ref_: &str,
+    ) -> Result<Option<String>, HostError> {
+        self.host
+            .get_file_content(owner, repo, file_path, ref_)
+            .await
     }
 
     async fn get_pr_diff(

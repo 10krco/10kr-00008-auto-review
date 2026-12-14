@@ -1489,6 +1489,14 @@ pub async fn review_pull_request_with_workspace(
     review_pull_request_with_history(args, increment, workspace, None).await
 }
 
+/// Names included in the review context.
+fn review_paths(files: &[ChangedFile], ignored: &GlobSet) -> Vec<String> {
+    filter_changed_files(files, ignored)
+        .into_iter()
+        .map(|file| file.filename)
+        .collect()
+}
+
 /// Review the PR using persisted finding outcomes when available.
 ///
 /// # Errors
@@ -1507,10 +1515,7 @@ pub async fn review_pull_request_with_history(
     let raw_diff = full_review_diff(&args).await?;
     let changed_files = review_files(&args).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let paths: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
-        .into_iter()
-        .map(|file| file.filename)
-        .collect();
+    let paths = review_paths(&changed_files, args.ignored_paths);
     let (diff, withheld_paths, pruned_increment) =
         prepare_diffs(&raw_diff, increment, args.ignored_paths);
     let repo_full = format!("{}/{}", args.owner, args.repo);
@@ -1574,6 +1579,7 @@ pub async fn review_pull_request_with_history(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
+    let fixes = history::later::assess(&history, &args, &llm, pruned_increment.as_deref()).await;
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
@@ -1583,7 +1589,9 @@ pub async fn review_pull_request_with_history(
     let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
-    let verdict = review_verdict(&req.body, None, blocker);
+    let initial = review_verdict(&req.body, None, blocker);
+    let verdict =
+        history::later::since(&history, &args, store, fixes, &output, labels, initial).await;
     let (body, mut findings) = summary::render(
         &output, &verdict, profile, suppressed, mapped, &footer, &notice,
     );

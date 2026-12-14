@@ -60,6 +60,13 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             finding_id: "id".into(),
             review_id: 2,
         };
+        store
+            .record_addressed(&key, EvaluationSource::LlmJudge, 10)
+            .await?;
+        let rows = store.findings_for_pr(&run.pr).await?;
+        let provisional = rows.first().ok_or("posting")?;
+        assert_eq!(provisional.outcome, "addressed");
+        assert_eq!(provisional.final_head_sha, None);
         let mut evaluation = Evaluation {
             final_head_sha: "last".into(),
             outcome: Verdict::NotAddressed,
@@ -96,6 +103,9 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             };
             store.record_feedback(&key, &reply).await?;
         }
+        store
+            .record_addressed(&key, EvaluationSource::Deterministic, 15)
+            .await?;
         store.set_outcome(&key, &evaluation).await?;
         store.record_findings(&run, &findings).await?;
         store.begin_evaluation(&run.pr, "last", "closed").await?;

@@ -110,6 +110,18 @@ it keeps the details in the review to avoid posting a duplicate summary.
 If the host rejects a new summary comment, the bot submits those details
 with the review and omits the link.
 
+When the reviewed commit changes, **Since last review** groups findings
+as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap
+model configured, the bot checks its own open findings against the changes
+since the last review. It asks the model about edits within three lines of
+a finding or when the original code is gone. Deleting a file counts as a
+fix without a model call. Without a Cheap model, nothing is marked fixed.
+
+The bot adds `✅ **Addressed in <short sha>**` above the original comment.
+This leaves the thread available for discussion. Your explicit feedback
+takes precedence. The bot checks automated judgments again against the
+final commit when the pull request closes.
+
 The bot serializes updates for each PR within one process. If multiple
 instances review the same PR concurrently, they can post duplicate
 summaries or overwrite each other’s updates. Route each PR to one

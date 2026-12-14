@@ -1,0 +1,269 @@
+//! Assess open postings against a new reviewed revision before publication.
+use super::{message_text, Annotations, History, Occurrence};
+use crate::addressed::{
+    compare_for_judgment, judge_addressed, region_touched, Region, Verdict, DEFAULT_CONTEXT,
+};
+use crate::pipeline::ReviewArgs;
+use ar_index::findings::{EvaluationSource, Finding, FindingKey};
+use ar_index::sensitive::is_credential_path;
+use ar_index::FindingStore;
+use ar_llm::{ModelTier, Router};
+use ar_prompts::ReviewOutput;
+use core::fmt::Write as _;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Only created from the active, bot-authored marker set.
+#[expect(clippy::pub_with_shorthand, reason = "history internal")]
+pub(super) struct Open {
+    /// Original Markdown including all marker suffixes.
+    body: String,
+    /// Evidence for the judge.
+    finding: Finding,
+    /// Revision where the anchor originated.
+    head: Option<String>,
+    /// Inline comment ID.
+    id: u64,
+    /// Unambiguous durable posting.
+    key: Option<FindingKey>,
+}
+
+impl From<&Occurrence<'_>> for Open {
+    fn from(prior: &Occurrence<'_>) -> Self {
+        let marker = &prior.marker;
+        let finding = prior.stored.map_or_else(
+            || Finding {
+                category: String::new(),
+                finding_id: marker.id.into(),
+                fp_anchor: marker.anchor.into(),
+                fp_text: marker.text.into(),
+                line_start: marker
+                    .line
+                    .or(prior.report.line)
+                    .and_then(|line| u32::try_from(line).ok())
+                    .unwrap_or_default(),
+                line_end: marker
+                    .end
+                    .or(prior.report.end)
+                    .and_then(|line| u32::try_from(line).ok()),
+                path: prior.comment.path.clone(),
+                severity: String::new(),
+                message_excerpt: message_text(marker.content).chars().take(280).collect(),
+                title: marker
+                    .content
+                    .split_once(") **")
+                    .and_then(|(_, headline)| headline.split_once("** \u{2014}"))
+                    .map_or("", |pair| pair.0)
+                    .into(),
+            },
+            |row| row.finding.clone(),
+        );
+        Self {
+            body: prior.comment.body.clone(),
+            finding,
+            head: prior.stored.map(|row| row.head_sha.clone()),
+            id: prior.report.id,
+            key: prior.stored.map(|row| FindingKey {
+                pr: row.pr.clone(),
+                finding_id: marker.id.into(),
+                review_id: row.review_id,
+            }),
+        }
+    }
+}
+
+impl Open {
+    /// Persist only after the snapshot-guarded edit succeeds.
+    async fn edit(
+        &self,
+        args: &ReviewArgs<'_>,
+        store: Option<&dyn FindingStore>,
+        source: EvaluationSource,
+    ) -> bool {
+        let body = format!(
+            "\u{2705} **Addressed in {:.8}**\n\n{}",
+            args.head_sha, self.body
+        );
+        if args
+            .host
+            .edit_review_comment(args.owner, args.repo, self.id, &body)
+            .await
+            .is_err()
+        {
+            tracing::warn!(comment = self.id, "could not acknowledge finding");
+            return false;
+        }
+        if let (Some(db), Some(key)) = (store, self.key.as_ref()) {
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|time| i64::try_from(time.as_secs()).ok())
+                .unwrap_or_default();
+            if db.record_addressed(key, source, at).await.is_err() {
+                tracing::warn!(comment = self.id, "could not record addressed finding");
+            }
+        }
+        true
+    }
+}
+
+/// Assess a changed pair only. A missing Cheap provider disables even deterministic edits.
+#[expect(clippy::pub_with_shorthand, reason = "review pipeline internal")]
+pub(crate) async fn assess(
+    history: &History,
+    args: &ReviewArgs<'_>,
+    llm: &Router,
+    delta: Option<&str>,
+) -> Option<HashMap<u64, EvaluationSource>> {
+    let previous = args.previous_review_sha?.trim();
+    if previous.is_empty()
+        || args.head_sha.trim().is_empty()
+        || previous == args.head_sha.trim()
+        || history.unavailable
+    {
+        return None;
+    }
+    let mut fixes = HashMap::new();
+    if llm.provider(ModelTier::Cheap).is_err() {
+        return Some(fixes);
+    }
+    let evidence = compare_for_judgment(delta?, None, |_| true);
+    let mut ids = Vec::new();
+    let mut items = Vec::new();
+    for prior in &history.open {
+        let finding = &prior.finding;
+        if args.ignored_paths.is_match(&finding.path) || is_credential_path(&finding.path) {
+            continue;
+        }
+        let Some(file) = evidence.files.get(&finding.path) else {
+            continue;
+        };
+        let candidate =
+            match region_touched(file, finding.line_start, finding.line_end, DEFAULT_CONTEXT) {
+                Region::FileDeleted => {
+                    fixes.insert(prior.id, EvaluationSource::Deterministic);
+                    continue;
+                }
+                Region::Touched => file.judge_item(finding.clone()),
+                Region::Untouched
+                    if missing(args, finding, prior.head.as_deref().unwrap_or(previous)).await =>
+                {
+                    file.moved_item(finding.clone())
+                }
+                Region::Untouched => None,
+            };
+        if let Some(item) = candidate {
+            ids.push(prior.id);
+            items.push(item);
+        }
+    }
+    for (id, verdict) in ids.into_iter().zip(judge_addressed(llm, &items).await) {
+        if matches!(verdict, Verdict::Addressed(_)) {
+            fixes.insert(id, EvaluationSource::LlmJudge);
+        }
+    }
+    Some(fixes)
+}
+
+/// Only advertise successfully edited reports. Preserve the original marker byte-for-byte.
+#[expect(clippy::pub_with_shorthand, reason = "review pipeline internal")]
+pub(crate) async fn since(
+    history: &History,
+    args: &ReviewArgs<'_>,
+    store: Option<&dyn FindingStore>,
+    results: Option<HashMap<u64, EvaluationSource>>,
+    output: &ReviewOutput,
+    labels: &Annotations,
+    mut summary: String,
+) -> String {
+    let Some(fixes) = results else {
+        return summary;
+    };
+    let mut addressed = String::new();
+    let mut open = String::new();
+    let mut new = String::new();
+    let mut again = String::new();
+    for prior in &history.open {
+        let mut section = &mut open;
+        if let Some(source) = fixes.get(&prior.id) {
+            if prior.edit(args, store, *source).await {
+                section = &mut addressed;
+            }
+        }
+        list(section, &prior.finding.path, &prior.finding.title);
+    }
+    for finding in &output.findings {
+        list(
+            if labels.reappeared(finding) {
+                &mut again
+            } else {
+                &mut new
+            },
+            &finding.path,
+            &finding.title,
+        );
+    }
+    summary.push_str("\n\n## Since last review");
+    for (label, entries) in [
+        ("Addressed", addressed),
+        ("Still open", open),
+        ("New", new),
+        ("Reappeared", again),
+    ] {
+        summary.push_str("\n\n### ");
+        summary.push_str(label);
+        summary.push_str(if entries.is_empty() {
+            "\nNone"
+        } else {
+            &entries
+        });
+    }
+    summary
+}
+/// Keep each entry to a single line.
+fn list(section: &mut String, path: &str, title: &str) {
+    if write!(
+        section,
+        "\n- `{}` {}",
+        path.replace(['\r', '\n', '`'], " "),
+        title.replace(['\r', '\n'], " ")
+    )
+    .is_err()
+    {
+        tracing::warn!("could not render entry");
+    }
+}
+/// Read only to compare anchors locally. File content never enters the prompt.
+async fn missing(args: &ReviewArgs<'_>, finding: &Finding, previous: &str) -> bool {
+    let path = &finding.path;
+    let start = finding.line_start;
+    let end = finding
+        .line_end
+        .unwrap_or(start)
+        .clamp(start, start.saturating_add(2));
+    let Ok(Some(old)) = args
+        .host
+        .get_file_content(args.owner, args.repo, path, previous)
+        .await
+    else {
+        return false;
+    };
+    let anchor = old
+        .lines()
+        .skip(usize::try_from(start.saturating_sub(1)).unwrap_or(usize::MAX))
+        .take(
+            usize::try_from(end.saturating_sub(start))
+                .unwrap_or_default()
+                .saturating_add(1),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = anchor.trim();
+    if text.is_empty() {
+        return false;
+    }
+    args.host
+        .get_file_content(args.owner, args.repo, path, args.head_sha)
+        .await
+        .is_ok_and(|file| file.is_some_and(|head| !head.contains(text)))
+}

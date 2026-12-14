@@ -257,6 +257,38 @@ impl FindingStore for DynamoDbFindingStore {
         Ok(total)
     }
     #[inline]
+    async fn record_addressed(
+        &self,
+        key: &FindingKey,
+        source: EvaluationSource,
+        at: i64,
+    ) -> Result<(), sqlx::Error> {
+        let pr = &key.pr;
+        self.edit(pr, Some(key), |rows| {
+            if observation(rows, pr, key.review_id).is_some() {
+                return Ok(());
+            }
+            if let Some(entry) = posting(rows, pr, key) {
+                let row = &mut entry.row;
+                if row.outcome_source.is_none() && row.final_head_sha.is_none() {
+                    row.outcome = "addressed".into();
+                    row.outcome_source = Some(
+                        match source {
+                            EvaluationSource::Deterministic => "deterministic",
+                            EvaluationSource::LlmJudge => "llm_judge",
+                            EvaluationSource::Skipped => "skipped",
+                        }
+                        .into(),
+                    );
+                    row.outcome_at = Some(at);
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[inline]
     async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
         let pr = &key.pr;
         let sk = format!(

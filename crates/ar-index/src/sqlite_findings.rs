@@ -236,6 +236,32 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn record_addressed(
+        &self,
+        key: &FindingKey,
+        source: EvaluationSource,
+        at: i64,
+    ) -> Result<(), sqlx::Error> {
+        let pr = &key.pr;
+        sqlx::query(
+            "UPDATE review_findings SET outcome='addressed', outcome_source=?, outcome_at=?
+            WHERE finding_id=? AND review_id=? AND provider=? AND owner=? AND repo=? AND pr_number=?
+            AND outcome_source IS NULL AND observed_head IS NULL AND final_head_sha IS NULL",
+        )
+        .bind(source)
+        .bind(at)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[inline]
     async fn record_feedback(
         &self,
         key: &FindingKey,

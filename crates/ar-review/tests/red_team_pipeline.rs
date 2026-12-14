@@ -118,9 +118,14 @@ enum Rejection {
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent scripted host failures and provider capabilities"
+)]
 struct RecordingHost {
     cap: Option<usize>,
     changed_code: bool,
+    delta: Option<&'static str>,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
     during_summary: Option<ar_forge::PullReviewSummary>,
@@ -129,12 +134,15 @@ struct RecordingHost {
     history_failure: Option<&'static str>,
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
+    inline_edits: Mutex<Vec<(u64, String)>>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    no_cheap: bool,
     other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    previous: Option<&'static str>,
     prior: Vec<ar_forge::PrReviewComment>,
     prior_body: String,
     prior_event: Option<&'static str>,
@@ -250,6 +258,20 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(())
     }
 
+    async fn edit_review_comment(
+        &self,
+        _: &str,
+        _: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.inline_edits
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push((comment_id, body.to_owned()));
+        Ok(())
+    }
+
     async fn get_compare_diff(
         &self,
         _owner: &str,
@@ -258,6 +280,22 @@ impl ar_review::ReviewHost for RecordingHost {
         _head: &str,
     ) -> Result<String, ar_forge::HostError> {
         Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned())
+    }
+
+    async fn get_file_content(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _file_path: &str,
+        ref_: &str,
+    ) -> Result<Option<String>, ar_forge::HostError> {
+        Ok(self.delta.map(|_| {
+            if self.changed_code && ref_ == "head" {
+                "fixed".into()
+            } else {
+                "old".into()
+            }
+        }))
     }
 
     async fn get_pr_diff(
@@ -1822,16 +1860,23 @@ async fn try_submit(
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
     let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
-    let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
-    let llm = ar_llm::Router::new()
-        .with(
-            ar_llm::ModelTier::Reasoning,
-            Arc::<ScriptedProvider>::clone(&model),
-        )
-        .with(
+    let verifier = Arc::new(ScriptedProvider::new(vec![if host.delta.is_some() {
+        r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#
+    } else {
+        r#"{"verdicts":[]}"#
+    }]));
+    let reasoning = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Reasoning,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    let llm = if host.no_cheap {
+        reasoning
+    } else {
+        reasoning.with(
             ar_llm::ModelTier::Cheap,
             Arc::<ScriptedProvider>::clone(&verifier),
-        );
+        )
+    };
     let base_ref = review_base();
     let outcome = ar_review::pipeline::review_pull_request_with_history(
         ar_review::ReviewArgs {
@@ -1855,7 +1900,7 @@ async fn try_submit(
             repo_context: "",
             changed_files_override: None,
             diff_override: None,
-            previous_review_sha: None,
+            previous_review_sha: host.previous,
             verify_mode: ar_review::VerifyMode::Simple,
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
@@ -1864,7 +1909,7 @@ async fn try_submit(
                 ..Default::default()
             },
         },
-        None,
+        host.delta,
         None,
         store,
     )
@@ -2836,6 +2881,107 @@ fn with_inline(author: &str, body: String, review_id: Option<u64>) -> RecordingH
             side: None,
         }],
         ..RecordingHost::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public rerun with a copied marker and stored finding"
+)]
+async fn later_commit_acknowledges_only_bot_findings() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    const TOUCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -4 +4 @@\n-old\n+fixed\n";
+    const FAR: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-old\n+fixed\n";
+    const REMOVE: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    const FIRST: u32 = 1;
+    let candidate = serde_json::json!({"path":"src/lib.rs","line_start":FIRST,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate]).await;
+    let posted = first.posted.into_iter().next().expect("inline");
+    let body = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let finding = Finding {
+        finding_id: posted.id,
+        fp_anchor: posted.fp_anchor,
+        fp_text: posted.fp_text,
+        title: posted.title,
+        category: "correctness".into(),
+        severity: "error".into(),
+        ..judge_finding("src/lib.rs")
+    };
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for (author, previous, delta, changed, disabled, source) in [
+        ("bot", Some("previous"), REMOVE, false, true, None),
+        ("bot", Some("previous"), FAR, false, false, None),
+        ("bot", Some("previous"), FAR, true, false, Some("llm_judge")),
+        ("alice", Some("previous"), TOUCH, false, false, None),
+        ("bot", Some("head"), TOUCH, false, false, None),
+        ("bot", None, TOUCH, false, false, None),
+        (
+            "bot",
+            Some("previous"),
+            TOUCH,
+            false,
+            false,
+            Some("llm_judge"),
+        ),
+        (
+            "bot",
+            Some("previous"),
+            REMOVE,
+            false,
+            false,
+            Some("deterministic"),
+        ),
+    ] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline(author, body.clone(), Some(1));
+        fixture.previous = previous;
+        fixture.delta = Some(delta);
+        fixture.no_cheap = disabled;
+        fixture.changed_code = changed;
+        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        let edits = host.inline_edits.lock().expect("edits").clone();
+        assert_eq!(
+            edits.len(),
+            usize::from(source.is_some()),
+            "{author} {previous:?} {delta}"
+        );
+        let rows = store.findings_for_pr(&run.pr).await.expect("rows");
+        let row = rows.first().expect("stored");
+        assert_eq!(row.outcome_source.as_deref(), source);
+        if let Some(expected) = source {
+            assert_eq!(row.outcome, "addressed");
+            assert_eq!(
+                edits,
+                [(1, format!("\u{2705} **Addressed in head**\n\n{body}"))]
+            );
+            let summary = host.summary();
+            for label in [
+                "Since last review",
+                "Addressed",
+                "Still open",
+                "New",
+                "Reappeared",
+                "Original",
+            ] {
+                assert!(summary.contains(label), "{summary}");
+            }
+            assert_eq!(judge.requests().len(), usize::from(expected == "llm_judge"));
+        }
     }
 }
 
