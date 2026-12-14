@@ -888,6 +888,26 @@ mod identifier_lookups {
     use ar_review::agent_loop::Toolbox;
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_keep_script_dollar_signs_in_names() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("ui.tsx"),
+            "$target()\ntarget$more()\ntarget()",
+        )
+        .expect("source");
+        fs::write(dir.path().join("lib.js"), "$target()\ntarget$more()").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(toolbox.find_references("target"), "ui.tsx:3");
+        for (name, row) in [("$target", "1"), ("target$more", "2")] {
+            let references = toolbox.find_references(name);
+            let mut hits = references.lines().collect::<Vec<_>>();
+            hits.sort_unstable();
+            assert_eq!(hits, [format!("lib.js:{row}"), format!("ui.tsx:{row}")]);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_skip_simple_bindings() {
         let dir = tempdir().expect("workspace");
         for (path, source) in [

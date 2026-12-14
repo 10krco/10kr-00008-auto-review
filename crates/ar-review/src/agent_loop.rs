@@ -174,14 +174,33 @@ impl Toolbox {
             return "Tool error: find_references requires a name.".into();
         }
         // Half boundaries also work for literal names starting or ending in punctuation.
-        let Ok(pattern) = Regex::new(&format!(
+        let Ok(ordinary) = Regex::new(&format!(
             r"\b{{start-half}}{}\b{{end-half}}",
+            regex::escape(name)
+        )) else {
+            return "Tool error: invalid reference name.".into();
+        };
+        // ECMAScript allows dollar signs and join controls in identifiers.
+        let separator = r"[^\p{ID_Continue}$\u200C\u200D]";
+        let Ok(script) = Regex::new(&format!(
+            "(?:^|{separator}){}(?:$|{separator})",
             regex::escape(name)
         )) else {
             return "Tool error: invalid reference name.".into();
         };
         let mut hits = Vec::new();
         let result = visit_workspace(&self.root, |path, source| {
+            let pattern = match path.rsplit_once('.') {
+                Some((_, ext))
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+                    ) =>
+                {
+                    &script
+                }
+                _ => &ordinary,
+            };
             if !pattern.is_match(source) {
                 return true;
             }

@@ -125,7 +125,13 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
             "member_expression" => target.child_by_field_name("property")?,
             "scoped_identifier" => target.child_by_field_name("name")?,
             "generic_function" => target.child_by_field_name("function")?,
-            "parenthesized_expression" => target.named_child(0)?,
+            "parenthesized_expression" => {
+                let mut cursor = target.walk();
+                let expression = target
+                    .named_children(&mut cursor)
+                    .find(|child| !child.is_extra())?;
+                expression
+            }
             _ => return None,
         };
     }
@@ -155,6 +161,11 @@ mod tests {
     #[test]
     fn chained_calls_preserve_source_order() {
         check("a.py", "factory().run()", &[("factory", 1), ("run", 1)]);
+    }
+
+    #[test]
+    fn commented_callee() {
+        check("a.ts", "(/* note */ target)()", &[("target", 1)]);
     }
 
     #[test]
