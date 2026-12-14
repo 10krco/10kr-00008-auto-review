@@ -1033,6 +1033,28 @@ mod policy {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "set the submitted review's state and revision in the JSON fixture"
+    )]
+    async fn chat_policy_explains_summary_only_runs_cannot_authorize_approval() {
+        let mut stale = policy_review(3, "Ready");
+        stale["commit_id"] = "previous".into();
+        stale["state"] = "APPROVED".into();
+        let (endpoint, response) =
+            chat_policy_response("carol", "approval: {mode: on}", &[stale]).await;
+        assert!(endpoint.ends_with("/comments"), "{response}");
+        assert!(
+            response
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|message| message.contains("summary-only")
+                    && message.contains("current commit")),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
     async fn chat_policy_rejects_bot_author() {
         let (endpoint, response) = policy_with_first_read(
             "AUTO-REVIEW",

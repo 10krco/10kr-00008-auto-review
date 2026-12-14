@@ -1038,15 +1038,26 @@ async fn post_summary(args: &ReviewArgs<'_>, bot: &str, body: &str) -> Option<u6
 }
 
 /// Distinguish concurrent attempts even when they review the same commit.
-fn pending_notice(
+async fn pending_notice(
     target: &SummaryTarget,
     args: &ReviewArgs<'_>,
     req: &CreateReviewRequest,
-    prior: Option<&PullReviewSummary>,
+    bot: &str,
 ) -> String {
+    // Dismissal must use the review we assessed. Suppression must instead
+    // reflect any decision submitted or dismissed while the model was working.
+    let prior = if req.comments.is_empty() {
+        args.host
+            .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
+            .await
+            .ok()
+            .and_then(|reviews| latest_bot_review(reviews, bot))
+    } else {
+        None
+    };
     if !needs_review(
         req.event,
-        prior.map(|review| review.state.as_str()),
+        prior.as_ref().map(|review| review.state.as_str()),
         !req.comments.is_empty(),
         title_has_marker(args.pr_title) || body_has_section(args.pr_body),
     ) {
@@ -1521,7 +1532,7 @@ pub async fn review_pull_request_with_history(
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
-    let notice = pending_notice(&target, &args, &req, reviewer.1);
+    let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let verdict = review_verdict(&req.body, None, blocker);
     let (body, mut findings) = summary::render(
         &output, &verdict, profile, suppressed, mapped, &footer, &notice,

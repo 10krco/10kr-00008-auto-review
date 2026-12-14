@@ -126,6 +126,7 @@ struct RecordingHost {
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     history_failure: Option<&'static str>,
+    initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
@@ -452,7 +453,14 @@ impl ar_review::ReviewHost for RecordingHost {
                 commit_id: None,
                 dismissed: false,
                 id: 22,
-                state: self.prior_event.unwrap_or("REQUEST_CHANGES").to_owned(),
+                state: self
+                    .initial_event
+                    .lock()
+                    .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                    .take()
+                    .or(self.prior_event)
+                    .unwrap_or("REQUEST_CHANGES")
+                    .to_owned(),
                 user: ar_forge::PrReviewCommentUser {
                     is_bot: true,
                     login: "bot".to_owned(),
@@ -4641,4 +4649,25 @@ async fn unchanged_verdict_updates_only_the_summary() {
                 .starts_with("<!-- auto-review:summary v1 -->"));
         }
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe the decision at publication through the public pipeline"
+)]
+async fn summary_rechecks_the_latest_decision_before_skipping() {
+    let fixture = RecordingHost {
+        initial_event: Mutex::new(Some("COMMENT")),
+        prior_event: Some("APPROVED"),
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(fixture, "", Vec::new()).await;
+    assert!(outcome.review_id.is_some());
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert_eq!(
+        reviews.first().expect("review").event,
+        ar_forge::ReviewEvent::Comment
+    );
 }

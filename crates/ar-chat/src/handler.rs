@@ -655,7 +655,7 @@ impl ChatHandler<'_> {
                 Some(RecordedRecommendation::Ready(id)) if !pr.author_login.eq_ignore_ascii_case(ctx.bot_login) => Some(id),
                 Some(RecordedRecommendation::Ready(_)) => return self.post(ctx, "I can't approve a PR authored by the review bot.").await,
                 Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
-                _ => return self.post(ctx, "I can't verify a Ready recommendation for the current PR. Please request a new review.").await,
+                _ => return self.post(ctx, "I can't verify a Ready recommendation in a submitted review for the current commit. You can request a new review, but a summary-only update cannot authorize approval. Ask a maintainer to review the PR if the verdict stays the same.").await,
             }
         } else {
             None
