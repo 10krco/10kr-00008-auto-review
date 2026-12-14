@@ -240,6 +240,8 @@ pub enum AgentsMode {
     /// Include all sections, subject to the shared prompt budget.
     #[default]
     Full,
+    /// Include only explicitly headed review sections.
+    ReviewRulesOnly,
 }
 
 /// Optional repository conventions.

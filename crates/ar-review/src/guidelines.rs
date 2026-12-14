@@ -3,6 +3,7 @@
 use crate::config::{GuidelineFiles, Source};
 use alloc::collections::BTreeSet;
 use globset::GlobBuilder;
+use pulldown_cmark::{Event, HeadingLevel, Parser, TagEnd};
 use serde::Deserialize;
 
 /// Only these two fields affect review selection.
@@ -30,6 +31,44 @@ pub struct GuidelineSource {
 pub trait BaseTree {
     /// A regular file if present.
     fn lookup(&self, path: &str) -> Option<&GuidelineSource>;
+}
+
+/// Keep every review section distinct, retaining the original Markdown
+/// and line endings in both the sections and the remaining file.
+pub fn split_agents(text: &str) -> (Vec<String>, String) {
+    let mut rules = Vec::new();
+    let mut general = String::new();
+    let mut target = &mut general;
+    let mut start = 0;
+    let mut depth: usize = 0;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if matches!(event, Event::End(_)) {
+            depth = depth.saturating_sub(1);
+        }
+        let Event::Start(tag) = event else {
+            continue;
+        };
+        if depth == 0 && tag.to_end() == TagEnd::Heading(HeadingLevel::H2) {
+            // The parser begins the span at the marker, after indentation.
+            let boundary = text
+                .get(..range.start)
+                .unwrap_or_default()
+                .trim_end_matches(' ')
+                .len();
+            target.push_str(text.get(start..boundary).unwrap_or_default());
+            start = boundary;
+            let title = text.get(range).unwrap_or_default().trim();
+            target = if review_heading(title) {
+                rules.push(String::new());
+                rules.last_mut().unwrap_or(&mut general)
+            } else {
+                &mut general
+            };
+        }
+        depth = depth.saturating_add(1);
+    }
+    target.push_str(text.get(start..).unwrap_or_default());
+    (rules, general)
 }
 
 /// Strip complete delimiter lines, leaving Markdown unchanged.
@@ -84,6 +123,21 @@ fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
         };
         false
     })
+}
+
+/// Every top-level H2 is a boundary. Only the two named ATX headings
+/// start rules. A closing hash sequence requires preceding whitespace.
+fn review_heading(heading: &str) -> bool {
+    let Some(title) = heading.strip_prefix("##") else {
+        return false;
+    };
+    let without_hashes = title.trim_end_matches('#');
+    let name = if without_hashes.ends_with([' ', '\t']) {
+        without_hashes.trim()
+    } else {
+        title.trim()
+    };
+    name.eq_ignore_ascii_case("Code Review Rules") || name.eq_ignore_ascii_case("Review guidelines")
 }
 
 /// Return just the instruction body, or the recorded skip reason.
@@ -231,6 +285,18 @@ mod tests {
         fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
             self.iter().find(|entry| entry.path == path)
         }
+    }
+
+    #[test]
+    fn guideline_fences_and_h2_boundaries_preserve_markdown() {
+        let preamble =
+            "    ## Review guidelines\r\n````md\r\n```\r\n## Code Review Rules\r\n````\r\n";
+        let rule = "  ##\tReview guidelines ###\r\nrule\r\n##no-space\r\n";
+        let rest = "##\r\nother\r\n~~~\r\n## Review guidelines\r\n";
+        assert_eq!(
+            split_agents(&format!("{preamble}{rule}{rest}")),
+            (vec![rule.to_owned()], format!("{preamble}{rest}"))
+        );
     }
 
     #[test]

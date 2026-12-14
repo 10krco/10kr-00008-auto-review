@@ -5,10 +5,10 @@
 //! checks it out, and removes the credential-bearing `origin` remote. The
 //! returned [`PreparedWorkspace`] auto-deletes its tempdir when dropped.
 
-use crate::config::{GuidelineFiles, Source};
+use crate::config::{AgentsMode, GuidelineFiles, Source};
 use crate::error::ReviewError;
 use crate::guidelines::{
-    candidates, scoped_instructions, select_guidelines, BaseTree, GuidelineSource,
+    candidates, scoped_instructions, select_guidelines, split_agents, BaseTree, GuidelineSource,
 };
 use alloc::borrow::Cow;
 use ar_forge::ChangedFile;
@@ -247,11 +247,27 @@ impl PreparedWorkspace {
             return;
         };
         let scoped = scoped_metadata(self.path(), tree, changed).await;
-        for entry in select_guidelines(&files, changed, &tree.config)
-            .into_iter()
-            .chain(&scoped)
+        let selected = select_guidelines(&files, changed, &tree.config);
+        // Revisit pinned AGENTS blobs in full mode instead of buffering an
+        // unbounded number of general sections while collecting rules.
+        let (first, general) = selected.split_at(
+            selected
+                .partition_point(|entry| !is_agents(entry) && !entry.path.ends_with("CLAUDE.md")),
+        );
+        let rules = general.iter().copied().filter(|entry| is_agents(entry));
+        let rest = general
+            .iter()
+            .copied()
+            .filter(|entry| tree.config.agents_md == AgentsMode::Full || !is_agents(entry));
+        for (entry, sections) in first
+            .iter()
+            .copied()
+            .map(|entry| (entry, false))
+            .chain(rules.map(|entry| (entry, true)))
+            .chain(rest.chain(&scoped).map(|entry| (entry, false)))
         {
-            let Ok(status) = append_guideline(self.path(), entry, blocks, nonce, changed).await
+            let Ok(status) =
+                append_guideline(self.path(), entry, blocks, nonce, changed, sections).await
             else {
                 tracing::warn!(path = ?entry.path, "guideline blob unavailable");
                 continue;
@@ -680,19 +696,47 @@ async fn append_guideline(
     blocks: &mut GuidelineBlocks,
     nonce: &str,
     changed: &[String],
+    sections: bool,
 ) -> Result<GuidelineStatus, WorkspaceError> {
     if entry.size > 64 * 1024 {
         return Ok(GuidelineStatus::TooLarge);
     }
-    // A scoped file's Markdown can be shorter than its header. Preflight
+    // A selected section or body can be shorter than the source. Preflight
     // only the fence here and let push_file budget the parsed body.
     let scoped = entry.path.ends_with(".instructions.md");
-    let minimum = if scoped { 0 } else { entry.size };
+    let minimum = if scoped || is_agents(entry) {
+        0
+    } else {
+        entry.size
+    };
     if !blocks.can_fit_file(&entry.path, minimum, nonce) {
         return Ok(GuidelineStatus::OverBudget);
     }
     let bytes = git_stdout_in(root, &["cat-file", "blob", &entry.oid]).await?;
     let text = String::from_utf8_lossy(&bytes);
+    if is_agents(entry) {
+        let (rules, general) = split_agents(&text);
+        if sections {
+            if rules.is_empty() {
+                return Ok(GuidelineStatus::Skipped("no review sections"));
+            }
+            // Truncation can be local to one block. Later sections
+            // still get their own share of the remaining prompt budget.
+            let mut result = GuidelineStatus::Applied;
+            for rule in rules {
+                let status = blocks.push_review_rules(&entry.path, &rule, nonce);
+                tracing::debug!(path = ?entry.path, ?status, "review rules");
+                if status != GuidelineStatus::Applied {
+                    result = status;
+                }
+            }
+            return Ok(result);
+        }
+        if general.trim().is_empty() {
+            return Ok(GuidelineStatus::Skipped("no general guidance"));
+        }
+        return Ok(blocks.push_file(&entry.path, &general, nonce));
+    }
     let body = if scoped {
         match scoped_instructions(&text, changed) {
             Ok(body) => body,
@@ -717,6 +761,11 @@ fn valid_branch(name: &str) -> bool {
         && name.split('/').all(|part| {
             !part.is_empty() && !part.starts_with('.') && part.strip_suffix(".lock").is_none()
         })
+}
+
+/// Selection only includes known file names.
+fn is_agents(entry: &GuidelineSource) -> bool {
+    entry.path == "AGENTS.md" || entry.path.ends_with("/AGENTS.md")
 }
 
 /// Decode one NUL-delimited ls-tree record.

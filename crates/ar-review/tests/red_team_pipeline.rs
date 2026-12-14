@@ -4763,6 +4763,86 @@ async fn scoped_guideline_body_exactly_fits_after_stripping_header() {
     );
 }
 
+/// Base rules from every ancestor precede even the root's long general notes.
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    clippy::absolute_paths,
+    reason = "integration fixture setup must succeed"
+)]
+async fn agents_guideline_sections_are_prioritized_and_selectable() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| guideline_git(root.path(), args);
+    git(&["init", "-b", "main"]);
+    std::fs::create_dir_all(root.path().join("src")).expect("directory");
+    std::fs::write(root.path().join("AGENTS.md"), format!(
+        "ROOT-NOTES\n- ```md\n  ## Review guidelines\n  FAKE-RULE\n  ```\n\n## Build\n```md\n## Code Review Rules\nEXAMPLE\n```\n{}\n## cOde ReVieW Rules\nROOT-RULE\n### Details\nDETAIL\n1. NUMBERED\n---\n- Check changes to\n  WRAPPED-RULE\n---\n\n`Tooling`\n-------\nTOOLS-NOTES\n", "x".repeat(9000)
+    )).expect("root");
+    std::fs::write(root.path().join("src/AGENTS.md"), format!(
+        "## Review guidelines\nLOCAL-RULE\n~~~~\n## Example\n~~~~\nSTILL-RULE\n## Build\nBUILD-NOTES\n## Code Review Rules\nSECOND-RULE\n{}\n## Review guidelines\nFINAL-RULE", "y".repeat(9000)
+    )).expect("local");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let files = ["src/file.rs".to_owned()];
+    for mode in ["full", "review_rules_only"] {
+        let config = parse_repo_config_strict(&format!("guideline_files: {{agents_md: {mode}}}"))
+            .expect("config")
+            .guideline_files()
+            .expect("guidelines");
+        let workspace = ar_review::workspace::prepare_with_guidelines(
+            &format!("file://{}", root.path().display()),
+            &git(&["rev-parse", "HEAD"]),
+            None,
+            None,
+            "main",
+            &config,
+        )
+        .await
+        .expect("workspace");
+        let mut guidelines = GuidelineBlocks::default();
+        workspace
+            .append_guidelines(&files, &mut guidelines, NONCE)
+            .await;
+        let digest = guidelines.rules_digest();
+        assert!(digest.contains("ROOT-RULE") && digest.contains("SECOND-RULE"));
+        assert!(!digest.contains("FAKE-RULE"));
+        assert!(!digest.contains("TOOLS-NOTES"));
+        assert!(!digest.contains("BUILD-NOTES") && !digest.contains("EXAMPLE"));
+        let prompt = render_review_prompt(&ReviewPromptInputs {
+            repo_full_name: "o/r",
+            pr_number: 1,
+            pr_title: "fix",
+            pr_body: "",
+            diff: "+change",
+            changed_files: &files,
+            guidelines,
+            repo_context: "",
+            previous_review_sha: None,
+            prior_discussion: "",
+            fence_nonce: NONCE,
+        });
+        let before_notes = prompt.split("ROOT-NOTES").next().expect("prefix");
+        assert_eq!(before_notes.matches("review rules").count(), 4);
+        for rule in [
+            "ROOT-RULE",
+            "DETAIL",
+            "NUMBERED",
+            "WRAPPED-RULE",
+            "LOCAL-RULE",
+            "STILL-RULE",
+            "SECOND-RULE",
+            "FINAL-RULE",
+        ] {
+            assert!(before_notes.contains(rule), "missing {rule}");
+            assert_eq!(prompt.matches(rule).count(), 1);
+        }
+        for note in ["ROOT-NOTES", "EXAMPLE", "BUILD-NOTES", "FAKE-RULE"] {
+            assert_eq!(prompt.contains(note), mode == "full", "{note}");
+        }
+    }
+}
+
 /// T3b: the checkout contains head-only guidance, while the base has multiple rules.
 #[tokio::test]
 #[expect(
