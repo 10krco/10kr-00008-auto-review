@@ -701,7 +701,10 @@ fn valid_branch(name: &str) -> bool {
 /// Decode one NUL-delimited ls-tree record.
 fn regular_guideline(record: &[u8]) -> Option<GuidelineSource> {
     let (meta, path) = str::from_utf8(record).ok()?.split_once('\t')?;
-    if !matches!(path.rsplit('/').next()?, "AGENTS.md" | "CLAUDE.md") {
+    if !matches!(
+        path.rsplit('/').next()?,
+        "AGENTS.md" | "CLAUDE.md" | "REVIEW.md" | "BUGBOT.md"
+    ) {
         return None;
     }
     let mut fields = meta.split_ascii_whitespace();

@@ -209,11 +209,12 @@ async fn run_stages(
         }
     }
     let pre_verify_count = output.findings.len();
+    let rules = args.guidelines.rules_digest();
     let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {
-            verify_agentic_with_evidence(&llm, output, workspace, diff).await
+            verify_agentic_with_evidence(&llm, output, workspace, diff, rules).await
         }
-        _ => verify_with_evidence(&llm, output, diff).await,
+        _ => verify_with_evidence(&llm, output, diff, rules).await,
     };
     output = verification.output;
     // Snapshot the post-verifier count BEFORE the severity-floor /

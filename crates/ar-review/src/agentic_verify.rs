@@ -26,7 +26,7 @@
 use crate::agent_loop::{run_agent_loop, LoopEnd, Toolbox};
 use crate::diff::{cap_for_prompt, CHEAP_TIER_DIFF_CAP};
 use crate::error::ReviewError;
-use crate::verify::Verification;
+use crate::verify::{verifier_instructions, Verification};
 use ar_llm::{Message, ModelTier, Router};
 use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
@@ -113,7 +113,7 @@ pub async fn verify_findings_agentic(
     diff: &str,
 ) -> Result<ReviewOutput, ReviewError> {
     Ok(
-        verify_agentic_with_evidence(router, output, workspace_path, diff)
+        verify_agentic_with_evidence(router, output, workspace_path, diff, "")
             .await
             .output,
     )
@@ -129,6 +129,7 @@ pub(super) async fn verify_agentic_with_evidence(
     output: ReviewOutput,
     workspace_path: &Path,
     diff: &str,
+    rules_digest: &str,
 ) -> Verification {
     if router.provider(ModelTier::Cheap).is_err() || output.findings.is_empty() {
         return Verification::unavailable(output);
@@ -141,7 +142,16 @@ pub(super) async fn verify_agentic_with_evidence(
     let mut uncertain = Vec::new();
     let mut complete = true;
     for finding in findings {
-        match verify_one(router, &finding, workspace_path, diff, DEFAULT_MAX_TURNS).await {
+        match verify_one(
+            router,
+            &finding,
+            workspace_path,
+            diff,
+            rules_digest,
+            DEFAULT_MAX_TURNS,
+        )
+        .await
+        {
             Verdict::Keep => kept.push(finding),
             Verdict::Uncertain => {
                 complete = false;
@@ -177,14 +187,19 @@ async fn verify_one(
     finding: &ReviewFinding,
     workspace_path: &Path,
     diff: &str,
+    rules_digest: &str,
     max_turns: usize,
 ) -> Verdict {
     let toolbox = Toolbox::new(workspace_path);
     let outcome = run_agent_loop(
         router,
         ModelTier::Cheap,
-        SYSTEM_PROMPT,
-        vec![Message::user(initial_user_prompt(finding, diff))],
+        &verifier_instructions(SYSTEM_PROMPT),
+        vec![Message::user(initial_user_prompt(
+            finding,
+            diff,
+            rules_digest,
+        ))],
         "AgentAction",
         agent_action_schema(),
         &toolbox,
@@ -212,13 +227,16 @@ async fn verify_one(
 }
 
 /// Render the first user message: the finding, then the capped diff.
-fn initial_user_prompt(finding: &ReviewFinding, diff: &str) -> String {
+fn initial_user_prompt(finding: &ReviewFinding, diff: &str, rules_digest: &str) -> String {
     let capped = cap_for_prompt(
         diff,
         CHEAP_TIER_DIFF_CAP,
         "[diff truncated for agentic verifier]",
     );
     let mut out = String::with_capacity(capped.len().saturating_add(512));
+    out.push_str("Base rules\n");
+    out.push_str(rules_digest);
+    out.push_str("End base rules\n");
     out.push_str("Finding to verify:\n");
     #[expect(
         clippy::let_underscore_must_use,

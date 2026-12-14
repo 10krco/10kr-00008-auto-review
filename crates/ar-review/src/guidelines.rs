@@ -20,7 +20,48 @@ pub trait BaseTree {
     fn lookup(&self, path: &str) -> Option<&GuidelineSource>;
 }
 
-/// Stable depth, directory and then file-family order.
+/// REVIEW.md alone omits test, example and vendored subtrees.
+fn excluded_review(path: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "test",
+        "tests",
+        "__tests__",
+        "testdata",
+        "fixtures",
+        "__fixtures__",
+        "golden",
+        "corpus",
+        "snapshots",
+        "__snapshots__",
+        "example",
+        "examples",
+        "sample",
+        "samples",
+        "demo",
+        "demos",
+        "generated",
+        "vendor",
+        "third_party",
+        "third-party",
+        "thirdparty",
+        "node_modules",
+        "bower_components",
+        "external",
+        "extern",
+        "deps",
+        "godeps",
+        "pods",
+        "carthage",
+        "site-packages",
+        "contrib",
+    ];
+    path.strip_suffix("/REVIEW.md").is_some_and(|dirs| {
+        dirs.split('/')
+            .any(|part| EXCLUDED.iter().any(|name| part.eq_ignore_ascii_case(name)))
+    })
+}
+
+/// Review-only files first, then depth, directory and family order within each group.
 pub fn select_guidelines<'tree>(
     tree: &'tree dyn BaseTree,
     changed: &[String],
@@ -29,12 +70,19 @@ pub fn select_guidelines<'tree>(
     candidates(changed, cfg)
         .into_iter()
         .filter_map(|path| tree.lookup(&path))
+        .filter(|entry| {
+            if excluded_review(&entry.path) {
+                tracing::debug!(path = ?entry.path, status = "excluded dir", "repository guideline");
+                return false;
+            }
+            true
+        })
         .collect()
 }
 
 /// Literal metadata queries in the same order as selection.
 pub fn candidates(changed: &[String], cfg: &GuidelineFiles) -> Vec<String> {
-    if !cfg.enabled || changed.is_empty() {
+    if !cfg.enabled {
         return Vec::new();
     }
     let mut dirs = BTreeSet::from([(usize::default(), "")]);
@@ -46,6 +94,17 @@ pub fn candidates(changed: &[String], cfg: &GuidelineFiles) -> Vec<String> {
         }
     }
     let mut files = Vec::new();
+    for &(_, prefix) in &dirs {
+        if cfg.sources.contains(&Source::ReviewMd) {
+            files.push(format!("{prefix}REVIEW.md"));
+        }
+        if cfg.sources.contains(&Source::Bugbot) {
+            files.push(format!("{prefix}.cursor/BUGBOT.md"));
+        }
+    }
+    if changed.is_empty() {
+        return files;
+    }
     for (_, prefix) in dirs {
         if cfg.sources.contains(&Source::AgentsMd) {
             files.push(format!("{prefix}AGENTS.md"));
@@ -68,6 +127,24 @@ mod tests {
     impl BaseTree for Vec<GuidelineSource> {
         fn lookup(&self, path: &str) -> Option<&GuidelineSource> {
             self.iter().find(|entry| entry.path == path)
+        }
+    }
+
+    #[test]
+    fn review_sources_follow_the_allowlist_even_without_changed_paths() {
+        for (source, path) in [
+            (Source::ReviewMd, "REVIEW.md"),
+            (Source::Bugbot, ".cursor/BUGBOT.md"),
+        ] {
+            let cfg = GuidelineFiles {
+                sources: vec![source],
+                ..GuidelineFiles::default()
+            };
+            assert_eq!(candidates(&[], &cfg), [path]);
+            assert_eq!(
+                candidates(&["src/lib.rs".into()], &cfg),
+                [path.to_owned(), format!("src/{path}")]
+            );
         }
     }
 

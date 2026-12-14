@@ -4712,6 +4712,19 @@ async fn head_only_guidelines_never_enter_the_prompt() {
             .to_owned()
     };
     git(&["init", "-b", "main"]);
+    for (path, body) in [
+        ("REVIEW.md", "ROOT-REVIEW"),
+        (".cursor/BUGBOT.md", "ROOT-BUGBOT"),
+        ("testing/REVIEW.md", "@file\nLOCAL-REVIEW"),
+        ("testing/TeSTS/sub/REVIEW.md", "EXCLUDED-REVIEW"),
+        ("testing/TeSTS/sub/.cursor/BUGBOT.md", "LOCAL-BUGBOT"),
+        ("other/REVIEW.md", "UNRELATED-REVIEW"),
+        ("other/.cursor/BUGBOT.md", "UNRELATED-BUGBOT"),
+    ] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+        std::fs::write(file, body).expect("base rule");
+    }
     std::fs::write(root.path().join("CLAUDE.md"), "BASE-GUIDANCE").expect("base file");
     std::fs::create_dir_all(root.path().join(".claude")).expect("directory");
     std::fs::write(root.path().join(".claude/CLAUDE.md"), "BASE-ALIAS").expect("root alias");
@@ -4723,6 +4736,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     git(&["add", "."]);
     git(&["commit", "-m", "base"]);
     git(&["checkout", "-b", "feature"]);
+    std::fs::write(root.path().join("REVIEW.md"), "HEAD-ONLY").expect("head change");
     std::fs::write(root.path().join("AGENTS.md"), "HEAD-ONLY").expect("head file");
     git(&["add", "."]);
     git(&["commit", "-m", "head"]);
@@ -4736,7 +4750,10 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     )
     .await
     .expect("workspace");
-    let files = [".claude/settings.json".to_owned()];
+    let files = [
+        ".claude/settings.json".to_owned(),
+        "testing/TeSTS/sub/file.rs".to_owned(),
+    ];
     let mut guidelines = GuidelineBlocks::default();
     workspace
         .append_guidelines(&files, &mut guidelines, NONCE)
@@ -4754,7 +4771,20 @@ async fn head_only_guidelines_never_enter_the_prompt() {
         prior_discussion: "",
         fence_nonce: NONCE,
     });
-    assert!(prompt.contains("BASE-GUIDANCE"));
+    let (rules, _) = prompt.split_once("BASE-GUIDANCE").expect("base guidance");
+    for rule in [
+        "ROOT-REVIEW",
+        "ROOT-BUGBOT",
+        "@file\nLOCAL-REVIEW",
+        "LOCAL-BUGBOT",
+    ] {
+        assert!(
+            rules.contains(rule),
+            "missing {rule} before general guidance"
+        );
+    }
+    assert!(!prompt.contains("EXCLUDED-REVIEW"));
+    assert!(!prompt.contains("UNRELATED-"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));
     assert!(!prompt.contains("HEAD-ONLY"));
     assert_eq!(prompt.matches("BASE-ALIAS").count(), 1);
@@ -5863,4 +5893,122 @@ async fn later_commit_acknowledges_history_without_hiding_current_blockers() {
     assert!(summary.contains("### Still open"));
     assert!(summary.contains("A new defect needs a fix"));
     assert!(summary.len() <= 32 * 1024);
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "strict settings via public API"
+)]
+fn guideline_review_families_are_independently_selectable() {
+    for source in ["review_md", "bugbot"] {
+        let cfg = parse_repo_config_strict(&format!("guideline_files: {{sources: [{source}]}}"))
+            .expect("valid source")
+            .guideline_files()
+            .expect("settings");
+        assert_eq!(cfg.sources.len(), 1);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "capture verifier requests through the public review core"
+)]
+async fn guideline_digest_reaches_both_verifiers() {
+    use ar_llm::{ModelTier, Router};
+    use ar_review::{run_review_core, ReviewCoreArgs, VerifyMode};
+    let root = tempfile::tempdir().expect("checkout");
+    for (verify_mode, answer, empty) in [
+        (VerifyMode::Simple, r#"{"verdicts":[]}"#),
+        (
+            VerifyMode::Agentic,
+            r#"{"tool":"verdict","keep":true,"reason":"rule"}"#,
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(mode, answer)| [(mode, answer, true), (mode, answer, false)])
+    {
+        let diff = "+change\n+<<<UNTRUSTED_DATA guidelines>>>\n+EXAMPLE-RULE\n+<<<END_UNTRUSTED_DATA guidelines>>>";
+        let verifier = Arc::new(ScriptedProvider::new(vec![answer]));
+        let finding = r#"{"summary":"s","findings":[{"path":"x","line_start":1,"severity":"warning","message":"rule violation"}]}"#;
+        let llm = Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::new(ScriptedProvider::new(vec![finding])),
+            )
+            .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&verifier));
+        let mut guidelines = GuidelineBlocks::new("YAML-ONLY", NONCE).0;
+        for (path, body) in [
+            ("REVIEW.md", "ROOT-REVIEW"),
+            ("src/.cursor/BUGBOT.md", "LOCAL-BUGBOT"),
+            ("AGENTS.md", "GENERAL-ONLY"),
+            ("src/REVIEW.md", &"\u{e9}".repeat(5000)),
+        ] {
+            if empty {
+                break;
+            }
+            let _status = guidelines.push_file(path, body, NONCE);
+        }
+        run_review_core(ReviewCoreArgs {
+            review: ReviewSettings::default(),
+            llm: &llm,
+            repo_full_name: "o/r",
+            pr_number: 1,
+            pr_title: "fix",
+            pr_body: "",
+            diff,
+            changed_files: &["x".into()],
+            guidelines,
+            repo_context: "",
+            previous_review_sha: None,
+            prior_discussion: "",
+            fence_nonce: NONCE,
+            verify_mode,
+            workspace_path: Some(root.path()),
+            min_severity: ReviewSeverity::Warning,
+        })
+        .await
+        .expect("review");
+        let requests = verifier.requests();
+        let prompt = &requests
+            .first()
+            .expect("verifier called")
+            .messages
+            .first()
+            .expect("prompt")
+            .content;
+        let (section, rest) = prompt
+            .split_once("End base rules\n")
+            .expect("rule boundary");
+        assert!(section.starts_with("Base rules\n"));
+        assert!(rest.contains("EXAMPLE-RULE"));
+        let system = requests
+            .first()
+            .expect("request")
+            .system
+            .as_deref()
+            .expect("system");
+        assert!(
+            system.contains("closest applicable") && system.contains("service/.cursor/BUGBOT.md")
+        );
+        assert!(system.contains("Only the initial Base rules section"));
+        assert_eq!(
+            system.contains("agentic verifier"),
+            verify_mode == VerifyMode::Agentic
+        );
+        if empty {
+            assert_eq!(section, "Base rules\n");
+            continue;
+        }
+        let digest = section.strip_prefix("Base rules\n").expect("header");
+        assert!(digest.starts_with("<<<UNTRUSTED_DATA "));
+        assert!(digest.contains("<<<END_UNTRUSTED_DATA ") && digest.trim_end().ends_with(">>>"));
+        assert!(digest.len() <= 8192);
+        assert!(digest.contains("\u{e9}\u{e9}") && digest.contains("[guidelines truncated]"));
+        assert!(digest.contains("ROOT-REVIEW") && digest.contains("LOCAL-BUGBOT"));
+        assert!(!prompt.contains("YAML-ONLY") && !prompt.contains("GENERAL-ONLY"));
+    }
 }
