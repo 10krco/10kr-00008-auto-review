@@ -110,6 +110,17 @@ it keeps the details in the review to avoid posting a duplicate summary.
 If the host rejects a new summary comment, the bot submits those details
 with the review and omits the link.
 
+Expand **Changed files** to see each file’s status, additions, deletions
+and new finding count, including findings that exceeded the inline limit.
+The table lists up to 50 files, starting with the most findings and sorting
+ties by path. It skips ignored paths and shows `?` for unavailable counts.
+On incremental reviews, the files and line counts cover only the changes
+since the previous review. If a local comparison reaches its read limit,
+the table says **partial** and omits counts for the potentially incomplete
+last file. If the forge may have capped its file list, the table says
+**possibly partial**. In either case the number of omitted files is a
+lower bound.
+
 When the reviewed commit changes, **Since last review** groups findings
 as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap
 model configured, the bot checks its own open findings against the changes

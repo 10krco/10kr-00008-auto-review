@@ -137,11 +137,14 @@ struct RecordingHost {
     cap: Option<usize>,
     changed_code: bool,
     delta: Option<&'static str>,
+    delta_truncated: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
     during_summary: Option<ar_forge::PullReviewSummary>,
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
+    files: Vec<ar_forge::ChangedFile>,
+    files_capped: bool,
     history_failure: Option<&'static str>,
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
@@ -293,6 +296,10 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(())
     }
 
+    async fn file_list_may_be_capped(&self, _count: usize) -> bool {
+        self.files_capped
+    }
+
     async fn get_compare_diff(
         &self,
         _owner: &str,
@@ -421,6 +428,9 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::ChangedFile>, ar_forge::HostError> {
+        if !self.files.is_empty() {
+            return Ok(self.files.clone());
+        }
         let primary = ar_forge::ChangedFile {
             filename: "src/lib.rs".to_owned(),
             status: "modified".to_owned(),
@@ -1151,7 +1161,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             "1 blocking findings",
             "2 routed to summary",
             "Build entry point breaks",
-            "src/lib.rs",
+            "## File-level blockers\n\n- src/lib.rs",
             "The file-level change breaks the build entry point.",
             "Review packaging rules",
         ] {
@@ -1977,7 +1987,7 @@ async fn try_submit(
             provider: "forgejo",
             finding_feedback_hint: true,
             approval: config.approval().map_err(|_invalid| "invalid config"),
-            increment_truncated: false,
+            increment_truncated: host.delta_truncated,
             author_login: "alice",
             host: &host,
             llm: &llm,
@@ -2605,6 +2615,158 @@ async fn summary_omits_entire_over_budget_findings() {
     assert!(outcome.warnings > 0 && outcome.warnings < 16);
     assert_eq!(summary.matches("Begin ").count(), outcome.warnings);
     assert_eq!(summary.matches(" End").count(), outcome.warnings);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect published summaries through the recording host"
+)]
+async fn changed_files_table_tracks_review_scope() {
+    const LINE: u32 = 1;
+    const FILES: u8 = 51;
+    let files = (0..FILES)
+        .rev()
+        .map(|index| ar_forge::ChangedFile {
+            filename: format!("a|{index:02}"),
+            status: "added".into(),
+            additions: Some(3),
+            deletions: Some(0),
+            changes: 3,
+            patch: None,
+            previous_filename: None,
+        })
+        .chain([ar_forge::ChangedFile {
+            filename: "src/lib.rs".into(),
+            status: "modified".into(),
+            additions: Some(8),
+            deletions: Some(4),
+            changes: 12,
+            patch: None,
+            previous_filename: None,
+        }])
+        .collect();
+    let fixture = RecordingHost {
+        files,
+        ..RecordingHost::default()
+    };
+    let findings = vec![
+        serde_json::json!({"message":"Inline","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+        serde_json::json!({"message":"Overflow","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+    ];
+    let (host, _, _, _) = submit_to(fixture, "review: {max_inline_comments: 1}", findings).await;
+    let body = host.summary();
+    let (_, table) = body
+        .split_once("<details><summary>Changed files (52)</summary>\n\n")
+        .expect("full inventory");
+    let (rows, _) = table.split_once("</details>").expect("closed table");
+    assert!(rows.starts_with("| File | Status | +/- | Findings |\n"));
+    assert!(
+        rows.contains("| `src/lib.rs` | modified | +8/-4 | 2 |\n| `a\\|00` | added | +3/-0 | 0 |")
+    );
+    assert!(rows.contains("`a\\|48`"));
+    assert!(!rows.contains("`a\\|49`"));
+    assert!(rows.contains("+2 more"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_uses_only_delta_edits() {
+    let fixture = RecordingHost {
+        files_capped: true,
+        scenario: DiffScenario::TwoFiles,
+        previous: Some("previous"),
+        delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n---old\n+++new\n+next\ndiff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("<details><summary>Changed files (2)</summary>"));
+    assert!(
+        body.contains("| `gone` | removed | +0/-1 | 0 |\n| `src/lib.rs` | modified | +2/-1 | 0 |")
+    );
+    assert!(!body.contains("`src/b.rs`"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_distinguishes_binary_changes_from_renames() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta: Some(concat!(
+            "diff --git a/icon b/icon\nBinary files a/icon and b/icon differ\n",
+            "diff --git a/logo b/logo\nnew file mode 100644\nGIT binary patch\nliteral 2\n",
+            "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n",
+            "diff --git a/link b/link\ndeleted file mode 100644\nBinary files a/link and /dev/null differ\n",
+            "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+icon\n",
+        )),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("| `new` | renamed | +0/-0 | 0 |"));
+    assert!(body.contains("| `icon` | modified | +?/-? | 0 |"));
+    assert!(body.contains("| `logo` | added | +?/-? | 0 |"));
+    assert!(body.contains("| `link` | modified | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_marks_truncated_delta() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta_truncated: true,
+        delta: Some(concat!(
+            "diff --git a/first b/first\n--- a/first\n+++ b/first\n@@ -1 +1 @@\n-old\n+new\n",
+            "diff --git a/last b/last\n--- a/last\n+++ b/last\n@@ -1 +1,3 @@\n-old\n+partial",
+        )),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("<summary>Changed files (partial)</summary>"));
+    assert!(body.contains("| `first` | modified | +1/-1 | 0 |"));
+    assert!(body.contains("| `last` | modified | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_handles_incomplete_headers() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta_truncated: true,
+        delta: Some("diff --git a/last b/last\ndeleted file mo"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    assert!(host.summary().contains("| `last` | unknown | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_qualifies_possibly_capped_lists() {
+    const FILES: u8 = 51;
+    let files = (0..FILES)
+        .map(|index| ar_forge::ChangedFile {
+            filename: format!("file-{index}"),
+            status: "modified".into(),
+            additions: Some(1),
+            deletions: Some(1),
+            changes: 2,
+            patch: None,
+            previous_filename: None,
+        })
+        .collect();
+    let fixture = RecordingHost {
+        files,
+        files_capped: true,
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("<summary>Changed files (possibly partial)</summary>"));
+    assert!(body.contains("At least 1 more"));
 }
 
 #[tokio::test]

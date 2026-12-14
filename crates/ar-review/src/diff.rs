@@ -13,6 +13,7 @@
 use crate::ignored::{extract_diff_path, split_diff_sections};
 use crate::scope::file_edits;
 use alloc::borrow::Cow;
+use ar_forge::ChangedFile;
 use core::iter;
 use core::ops::RangeInclusive;
 use std::collections::HashMap;
@@ -123,6 +124,84 @@ impl RightSideRanges<'_> {
                 })
         })
     }
+}
+
+/// Reconstruct the compare inventory, even for files absent from the PR.
+/// A type change can be represented by a deletion and addition at one path.
+#[expect(clippy::pub_with_shorthand, reason = "used by the review pipeline")]
+pub(super) fn delta_files(diff: &str, truncated: bool) -> Vec<ChangedFile> {
+    let mut files = HashMap::new();
+    // Drop any incomplete header line before decoding filenames.
+    let complete_lines = if truncated {
+        diff.rsplit_once('\n').map_or("", |(complete, _)| complete)
+    } else {
+        diff
+    };
+    let mut sections = split_diff_sections(complete_lines).into_iter();
+    while let Some(section) = sections.next() {
+        let Some(path) = extract_diff_path(section) else {
+            continue;
+        };
+        let file = files.entry(path).or_insert_with_key(|name| ChangedFile {
+            filename: name.to_string(),
+            status: String::new(),
+            additions: Some(0),
+            deletions: Some(0),
+            changes: 0,
+            patch: None,
+            previous_filename: None,
+        });
+        let incomplete = truncated && sections.len() == 0;
+        let status = section
+            .lines()
+            .take_while(|line| !line.starts_with("@@ "))
+            .find_map(|line| {
+                if line.starts_with("new file mode ") || line == "--- /dev/null" {
+                    Some("added")
+                } else if line.starts_with("deleted file mode ") || line == "+++ /dev/null" {
+                    Some("removed")
+                } else if line.starts_with("rename to ") {
+                    Some("renamed")
+                } else if line.starts_with("copy to ") {
+                    Some("copied")
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if incomplete && !section.lines().any(|line| line.starts_with("@@ ")) {
+                    "unknown"
+                } else {
+                    "modified"
+                }
+            });
+        if file.status.is_empty() {
+            status
+        } else {
+            "modified"
+        }
+        .clone_into(&mut file.status);
+        if incomplete
+            || section
+                .lines()
+                .take_while(|line| !line.starts_with("@@ "))
+                .any(|line| {
+                    line == "GIT binary patch"
+                        || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+                })
+        {
+            file.additions = None;
+            file.deletions = None;
+            continue;
+        }
+        let (added, deleted) = file_edits(section, |_, _, _| {}).line_counts();
+        let add = u32::try_from(added).unwrap_or(u32::MAX);
+        let del = u32::try_from(deleted).unwrap_or(u32::MAX);
+        file.additions = file.additions.map(|n| n.saturating_add(add));
+        file.deletions = file.deletions.map(|n| n.saturating_add(del));
+        file.changes = file.changes.saturating_add(add).saturating_add(del);
+    }
+    files.into_values().collect()
 }
 
 /// Index the right side of a unified diff without expanding declared line counts.

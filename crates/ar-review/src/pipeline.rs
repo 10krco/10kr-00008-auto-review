@@ -5,7 +5,7 @@
 use crate::approval::{ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode};
 use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
-use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
+use crate::diff::{cap_diff, delta_files, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
@@ -13,7 +13,7 @@ use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
     finding_to_comment, map_review_with_evidence, PostedFinding, Posting, PublishedFindings,
 };
-use crate::noise::effective_policy;
+use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
     effective_bot_review, latest_bot_review, ready_verdict, recommendation_paragraph, try_dismiss,
     DismissFailure,
@@ -1255,7 +1255,7 @@ fn posting_context<'run>(
     args: &'run ReviewArgs<'_>,
     repo_full: &'run str,
     diff: &'run str,
-    max_inline_comments: usize,
+    noise: &NoisePolicy,
     workspace: Option<&'run PreparedWorkspace>,
 ) -> Posting<'run> {
     Posting {
@@ -1266,7 +1266,7 @@ fn posting_context<'run>(
         diff,
         head_sha: args.head_sha,
         hint: args.finding_feedback_hint,
-        max_inline_comments,
+        max_inline_comments: noise.max_inline_comments,
         owner_repo: repo_full,
         pr: args.pr_number,
         provider: args.provider,
@@ -1418,35 +1418,42 @@ async fn apply_approval(
 }
 
 /// Collect the same eligibility evidence for all posting modes.
-async fn approval_inputs<'review>(
+async fn evidence<'review>(
     args: &'review ReviewArgs<'_>,
     changed_files: &'review [ChangedFile],
     bot_login: &'review str,
     increment: Option<&'review str>,
     policy: &ApprovalPolicy,
-) -> ApprovalInputs<'review> {
-    ApprovalInputs {
-        flags: approval_flags(args, changed_files.len(), policy).await,
+) -> (ApprovalInputs<'review>, summary::Inventory) {
+    let capped = args.changed_files_override.is_none()
+        && args.host.file_list_may_be_capped(changed_files.len()).await;
+    let inventory = match increment {
+        Some(_) if args.increment_truncated => summary::Inventory::Partial,
+        None if capped => summary::Inventory::PossiblyCapped,
+        _ => summary::Inventory::Complete,
+    };
+    let inputs = ApprovalInputs {
+        flags: approval_flags(args, capped, policy),
         author_login: args.author_login,
         bot_login,
         changed_files,
         increment,
         ..ApprovalInputs::default()
-    }
+    };
+    (inputs, inventory)
 }
 
 /// Identify missing evidence that prevents a confident recommendation.
-async fn approval_flags(
+fn approval_flags(
     args: &ReviewArgs<'_>,
-    file_count: usize,
+    capped: bool,
     policy: &ApprovalPolicy,
 ) -> Vec<&'static str> {
     let mut flags = Vec::new();
     if let Err(reason) = args.approval {
         flags.push(reason);
     }
-    if args.changed_files_override.is_none() && args.host.file_list_may_be_capped(file_count).await
-    {
+    if capped {
         flags.push("incomplete file list");
     }
     if policy.max_changed_lines > 0 && args.increment_truncated {
@@ -1591,19 +1598,19 @@ async fn review_with_walkthrough(
     .await;
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
-    let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy);
+    let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
     let noise = effective_policy(&args.review, args.min_severity);
-    let cap = noise.max_inline_comments;
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &output,
-        &posting_context(&args, &repo_full, &diff, cap, workspace),
+        &posting_context(&args, &repo_full, &diff, &noise, workspace),
         metadata_blocker.is_some(),
         labels,
         &thread_status,
         withheld_paths,
-        (&config_advisory, inputs.await, policy),
+        (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
+    let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
@@ -1615,6 +1622,8 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &output, labels).await;
     mapped.reconcile(open, addressed);
     let header = summary::Header {
+        inventory: scope,
+        files: summary::inventory(&inventory, args.ignored_paths),
         decision,
         metadata: blocker.is_some(),
         mode: policy.mode,
@@ -1647,6 +1656,15 @@ async fn review_with_walkthrough(
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
+}
+
+/// Keep the forge inventory for full runs and reconstruct comparisons from their own diff.
+fn table_files<'review>(
+    full: Cow<'review, [ChangedFile]>,
+    increment: Option<&str>,
+    truncated: bool,
+) -> Cow<'review, [ChangedFile]> {
+    increment.map_or(full, |delta| delta_files(delta, truncated).into())
 }
 
 /// Record the base revision before requesting the diff.

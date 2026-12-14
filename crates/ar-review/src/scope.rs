@@ -16,6 +16,13 @@ pub struct FileEdits {
     file_delta: bool,
 }
 
+impl FileEdits {
+    /// Count hunk edits only, excluding context and file headers.
+    pub fn line_counts(&self) -> (usize, usize) {
+        (self.added.len(), self.deleted.len())
+    }
+}
+
 /// Index of changed files and reviewable edits in the PR patch.
 pub struct PrScope<'diff>(HashMap<Cow<'diff, str>, FileEdits>);
 
