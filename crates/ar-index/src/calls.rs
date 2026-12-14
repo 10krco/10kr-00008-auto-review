@@ -128,6 +128,7 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
             "generic_function" => target.child_by_field_name("function")?,
             "parenthesized_expression"
             | "non_null_expression"
+            | "instantiation_expression"
             | "as_expression"
             | "satisfies_expression"
             | "type_assertion" => {

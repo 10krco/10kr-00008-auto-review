@@ -1053,6 +1053,20 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn generic_instantiation_preserves_callers() {
+        for path in ["app.ts", "app.tsx"] {
+            let dir = tempdir().expect("workspace");
+            let source = "function build() {\n target<number>();\n (target<number>)();\n (obj.target<number>)();\n}";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:2 in build\n{path}:3 in build\n{path}:4 in build")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn jsx_text_is_not_a_call() {
         let dir = tempdir().expect("workspace");
         let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
