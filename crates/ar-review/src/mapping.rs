@@ -8,7 +8,7 @@ use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::history::Annotations;
 use crate::noise::rank_and_cap;
 use crate::noise::Suppressed;
-use crate::outstanding::FAILED_METADATA;
+use crate::outstanding::{CODE_READY, FAILED_METADATA};
 use crate::pipeline::PublicationCounts;
 use crate::scope::posted_range;
 use crate::summary::{bounded, Counts, REVIEW_BODY_MAX_BYTES};
@@ -494,11 +494,12 @@ pub(super) fn map_review_with_evidence(
         .filter(|finding| finding.severity == ReviewSeverity::Warning)
         .count();
     inputs.notes = advisory.saturating_sub(inputs.warnings);
-    if metadata_blocks {
-        inputs.flags.push("PR metadata requires changes");
-    }
     include_open_matches(&mut inputs, labels);
-    let mut summary = decision_line(verdict, &inputs, metadata_blocks);
+    if threads.blocks() {
+        inputs.flags.push("review threads require attention");
+    }
+    let code_ready = recommend(&inputs, policy) == MergeRecommendation::Ready;
+    let mut summary = decision_line(verdict, &inputs, metadata_blocks, code_ready);
     if !labels.deduplicated.is_empty() {
         summary.push_str("\n\n");
         summary.push_str(&labels.deduplicated.len().to_string());
@@ -516,8 +517,8 @@ pub(super) fn map_review_with_evidence(
         open: labels.deduplicated.len(),
         addressed: 0,
     };
-    if threads.blocks() {
-        inputs.flags.push("review threads require attention");
+    if metadata_blocks {
+        inputs.flags.push("PR metadata requires changes");
     }
     summary.push_str("\n\nMerge recommendation: ");
     let recommendation = recommend(&inputs, policy);
@@ -556,7 +557,12 @@ pub(super) fn map_review_with_evidence(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) fn decision_line(verdict: &str, inputs: &ApprovalInputs<'_>, metadata: bool) -> String {
+pub(super) fn decision_line(
+    verdict: &str,
+    inputs: &ApprovalInputs<'_>,
+    metadata: bool,
+    code_ready: bool,
+) -> String {
     let advisory = inputs.warnings.saturating_add(inputs.notes);
     let mut line = format!(
         "**{verdict}** \u{2014} Blocking findings: {}. Non-blocking findings: {advisory}.",
@@ -566,6 +572,9 @@ pub(super) fn decision_line(verdict: &str, inputs: &ApprovalInputs<'_>, metadata
         line.push_str(" Notes: ");
         line.push_str(&inputs.notes.to_string());
         line.push('.');
+    }
+    if code_ready {
+        line.push_str(CODE_READY);
     }
     if metadata {
         line.push_str(FAILED_METADATA);

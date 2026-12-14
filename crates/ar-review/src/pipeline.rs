@@ -1454,12 +1454,11 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let bot = host.bot_login().await?;
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
     let mut reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    let Some(prior) = metadata_baseline(&mut reviews, &bot) else {
+    let Some(prior) = metadata_baseline(&mut reviews, &bot)
+        .filter(|review| review.commit_id.as_deref() == Some(args.head_sha))
+    else {
         return Ok(None);
     };
-    if prior.commit_id.as_deref() != Some(args.head_sha) {
-        return Ok(None);
-    }
     let state = bot_review_state(host, owner, repo, pr, &prior).await;
     if state.has_error_findings
         || (state.metadata_failed
@@ -1514,6 +1513,10 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     }
     let files = review_files(&args).await?;
     let (mut inputs, _) = evidence(&args, &files, &bot, None, policy).await;
+    // A refreshed file inventory cannot prove completeness of a prior increment.
+    if !state.code_ready {
+        inputs.flags.push("full review eligibility unconfirmed");
+    }
     inputs.notes = state.notes;
     inputs.warnings = state.advisory.saturating_sub(state.notes);
     let (event, label) = if failed {
@@ -1522,7 +1525,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     } else {
         (ReviewEvent::Comment, "Comment")
     };
-    let receipt = decision_line(label, &inputs, failed);
+    let receipt = decision_line(label, &inputs, failed, state.code_ready);
     let recommendation = recommend(&inputs, policy);
     let mut request = CreateReviewRequest {
         body: format!("{receipt}\n\nMerge recommendation: {recommendation}{RECHECK}"),

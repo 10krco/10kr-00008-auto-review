@@ -13,12 +13,21 @@ pub const CHAT_APPROVAL_RECEIPT: &str = "Approved on request under the base bran
 )]
 pub(super) const FAILED_METADATA: &str = " The pre-merge PR metadata check also requires changes.";
 
+/// Positive evidence from the original review, independent of the metadata gate.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const CODE_READY: &str = " Code review eligible.";
+
 /// The latest decision by the configured bot, or latest comment if no decision exists.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct BotReviewState {
     /// Advisory count retained for policy re-evaluation.
     pub advisory: usize,
+    /// The original review could recommend approval apart from PR metadata.
+    pub code_ready: bool,
     /// Inline Error comments for chat's override summary.
     pub error_findings: Vec<String>,
     /// Host-normalized review state.
@@ -465,6 +474,7 @@ pub(super) async fn bot_review_state(
         .unwrap_or_default();
     BotReviewState {
         advisory,
+        code_ready: receipt.contains(CODE_READY),
         notes: count(" Notes: ")
             .filter(|notes| *notes <= advisory)
             .unwrap_or_default(),

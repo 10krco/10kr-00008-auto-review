@@ -5551,6 +5551,83 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
 
 #[tokio::test]
 #[expect(
+    clippy::absolute_paths,
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe eligibility through a full review and a passing recheck"
+)]
+async fn metadata_recheck_preserves_increment_eligibility() {
+    const YAML: &str = "approval: {mode: on, max_changed_lines: 10}";
+    let config: ar_review::RepoConfig = serde_yaml::from_str(YAML).expect("policy");
+    for truncated in [true, false] {
+        let first = RecordingHost {
+            title: Some("x".repeat(90)),
+            previous: Some("previous"),
+            delta_truncated: truncated,
+            delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            ..Default::default()
+        };
+        let (full, _, _, _) = submit_to(first, YAML, Vec::new()).await;
+        let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
+        assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
+        let host = RecordingHost {
+            prior_event: Some("REQUEST_CHANGES"),
+            prior_head: Some("head".to_owned()),
+            prior_body: previous.body,
+            ..Default::default()
+        };
+        let base_ref = review_base();
+        let llm = ar_llm::Router::new().with(
+            ar_llm::ModelTier::Cheap,
+            Arc::new(ScriptedProvider::new(vec![
+                r#"{"passed":true,"rationale":"ok","offending_text":""}"#,
+            ])),
+        );
+        ar_review::pipeline::recheck_metadata(ar_review::ReviewArgs {
+            review: config.review(),
+            provider: "forgejo",
+            finding_feedback_hint: true,
+            approval: config.approval().map_err(|_invalid| "invalid config"),
+            increment_truncated: host.delta_truncated,
+            author_login: "alice",
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: host.unavailable_on_head.unwrap_or("head"),
+            base_ref: &base_ref,
+            pr_title: host.title.as_deref().unwrap_or("fix: something"),
+            pr_body: "body",
+            ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
+            config_path: ".auto_review.yaml",
+            guidelines: "",
+            repo_context: &ar_review::ReviewContext::default(),
+            changed_files_override: None,
+            diff_override: None,
+            previous_review_sha: host.previous,
+            verify_mode: ar_review::VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Warning,
+            pr_metadata_check: ar_review::config::PrMetadataCheck {
+                enabled: true,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("recheck");
+        let verdict = host.posted_reviews.into_inner().expect("reviews").remove(0);
+        let expected = if truncated {
+            ar_forge::ReviewEvent::Comment
+        } else {
+            ar_forge::ReviewEvent::Approved
+        };
+        assert_eq!(verdict.event, expected, "truncated: {truncated}");
+    }
+}
+
+#[tokio::test]
+#[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
     reason = "exercise public review with two heads"

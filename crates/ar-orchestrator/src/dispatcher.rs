@@ -3307,7 +3307,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         };
         let mut fake = RecordingReviewHost {
                 prior_event: Some(prior),
-                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: {advisory}. The pre-merge PR metadata check also requires changes.")),
+                prior_metadata: Some(format!("**Changes requested** \u{2014} Blocking findings: {errors}. Non-blocking findings: {advisory}. Code review eligible. The pre-merge PR metadata check also requires changes.")),
                 ..RecordingReviewHost::default()
             };
         if !config.is_empty() {
