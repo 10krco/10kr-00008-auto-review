@@ -573,7 +573,8 @@ twice so that review rules get space first.
 3. Collect `## Code Review Rules` and `## Review guidelines` sections from
    every selected `AGENTS.md`. Each section gets its own `review rules` block
    before general notes. Heading names ignore case. Sections end at the next
-   level-two heading or end of file. Headings inside fenced code are ignored.
+   top-level H2 or end of file. Headings inside fenced code, lists and
+   block quotes are ignored.
    The simple and agentic verifiers share an 8 KiB digest of the rules from
    steps 1 and 3, including fences.
 4. Read the rest of `AGENTS.md`, then `CLAUDE.md` at each level. At the root also

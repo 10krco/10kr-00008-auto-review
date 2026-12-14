@@ -3,6 +3,7 @@
 use crate::config::{GuidelineFiles, Source};
 use alloc::collections::BTreeSet;
 use globset::GlobBuilder;
+use pulldown_cmark::{Event, HeadingLevel, Parser, TagEnd};
 use serde::Deserialize;
 
 /// Only these two fields affect review selection.
@@ -35,24 +36,38 @@ pub trait BaseTree {
 /// Keep every review section distinct, retaining the original Markdown
 /// and line endings in both the sections and the remaining file.
 pub fn split_agents(text: &str) -> (Vec<String>, String) {
-    let mut fence = None;
     let mut rules = Vec::new();
     let mut general = String::new();
     let mut target = &mut general;
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        if let Some(title) = heading(line, lines.peek().copied(), &mut fence) {
-            target = if title.eq_ignore_ascii_case("Code Review Rules")
-                || title.eq_ignore_ascii_case("Review guidelines")
-            {
+    let mut start = 0;
+    let mut depth: usize = 0;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if matches!(event, Event::End(_)) {
+            depth = depth.saturating_sub(1);
+        }
+        let Event::Start(tag) = event else {
+            continue;
+        };
+        if depth == 0 && tag.to_end() == TagEnd::Heading(HeadingLevel::H2) {
+            // The parser begins the span at the marker, after indentation.
+            let boundary = text
+                .get(..range.start)
+                .unwrap_or_default()
+                .trim_end_matches(' ')
+                .len();
+            target.push_str(text.get(start..boundary).unwrap_or_default());
+            start = boundary;
+            let title = text.get(range).unwrap_or_default().trim();
+            target = if review_heading(title) {
                 rules.push(String::new());
                 rules.last_mut().unwrap_or(&mut general)
             } else {
                 &mut general
             };
         }
-        target.push_str(line);
+        depth = depth.saturating_add(1);
     }
+    target.push_str(text.get(start..).unwrap_or_default());
     (rules, general)
 }
 
@@ -110,65 +125,19 @@ fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A level-two heading outside fenced code. Fence lengths matter:
-/// three backticks inside a four-backtick example do not close it.
-fn heading<'line>(
-    line: &'line str,
-    next: Option<&str>,
-    fence: &mut Option<(char, usize)>,
-) -> Option<&'line str> {
-    let unindented = line.trim_start_matches(' ');
-    if line.len().saturating_sub(unindented.len()) > 3 {
-        return None;
-    }
-    let content = unindented.trim_end_matches([' ', '\t', '\n', '\r']);
-    if let Some((marker, len)) = *fence {
-        if content.len() >= len && content.trim_start_matches(marker).is_empty() {
-            *fence = None;
-        }
-        return None;
-    }
-    let marker = content.chars().next()?;
-    if matches!(marker, '`' | '~') {
-        let info = content.trim_start_matches(marker);
-        let len = content.len().saturating_sub(info.len());
-        if len >= 3 && (marker == '~' || !info.contains('`')) {
-            *fence = Some((marker, len));
-        }
-        return None;
-    }
-    // A plain title with a Setext underline also closes the current
-    // section. A separator after a blank line or list item does not.
-    if !content.starts_with(['#', '>', '\t'])
-        && !is_list_item(content)
-        && next.is_some_and(|underline| {
-            let trimmed = underline.trim_end().trim_start_matches(' ');
-            !underline.starts_with("    ")
-                && !trimmed.is_empty()
-                && trimmed.trim_matches('-').is_empty()
-        })
-    {
-        return Some(content);
-    }
-    let title = content.strip_prefix("##")?;
-    if !title.is_empty() && !title.starts_with([' ', '\t']) {
-        return None;
-    }
+/// Every top-level H2 is a boundary. Only the two named ATX headings
+/// start rules. A closing hash sequence requires preceding whitespace.
+fn review_heading(heading: &str) -> bool {
+    let Some(title) = heading.strip_prefix("##") else {
+        return false;
+    };
     let without_hashes = title.trim_end_matches('#');
-    Some(if without_hashes.ends_with([' ', '\t']) {
+    let name = if without_hashes.ends_with([' ', '\t']) {
         without_hashes.trim()
     } else {
         title.trim()
-    })
-}
-
-/// A thematic break below a list does not underline its final item.
-fn is_list_item(content: &str) -> bool {
-    let marker = content.split([' ', '\t']).next().unwrap_or_default();
-    matches!(marker, "-" | "*" | "+")
-        || marker.strip_suffix(['.', ')']).is_some_and(|number| {
-            (1..=9).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    };
+    name.eq_ignore_ascii_case("Code Review Rules") || name.eq_ignore_ascii_case("Review guidelines")
 }
 
 /// Return just the instruction body, or the recorded skip reason.

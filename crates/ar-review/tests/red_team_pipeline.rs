@@ -4777,7 +4777,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
     git(&["init", "-b", "main"]);
     std::fs::create_dir_all(root.path().join("src")).expect("directory");
     std::fs::write(root.path().join("AGENTS.md"), format!(
-        "ROOT-NOTES\n```md\n## Code Review Rules\nEXAMPLE\n```\n{}\n## cOde ReVieW Rules\nROOT-RULE\n### Details\nDETAIL\n1. NUMBERED\n---\n\nTooling\n-------\nTOOLS-NOTES\n", "x".repeat(9000)
+        "ROOT-NOTES\n- ```md\n  ## Review guidelines\n  FAKE-RULE\n  ```\n\n## Build\n```md\n## Code Review Rules\nEXAMPLE\n```\n{}\n## cOde ReVieW Rules\nROOT-RULE\n### Details\nDETAIL\n1. NUMBERED\n---\n- Check changes to\n  WRAPPED-RULE\n---\n\n`Tooling`\n-------\nTOOLS-NOTES\n", "x".repeat(9000)
     )).expect("root");
     std::fs::write(root.path().join("src/AGENTS.md"), format!(
         "## Review guidelines\nLOCAL-RULE\n~~~~\n## Example\n~~~~\nSTILL-RULE\n## Build\nBUILD-NOTES\n## Code Review Rules\nSECOND-RULE\n{}\n## Review guidelines\nFINAL-RULE", "y".repeat(9000)
@@ -4806,6 +4806,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             .await;
         let digest = guidelines.rules_digest();
         assert!(digest.contains("ROOT-RULE") && digest.contains("SECOND-RULE"));
+        assert!(!digest.contains("FAKE-RULE"));
         assert!(!digest.contains("TOOLS-NOTES"));
         assert!(!digest.contains("BUILD-NOTES") && !digest.contains("EXAMPLE"));
         let prompt = render_review_prompt(&ReviewPromptInputs {
@@ -4827,6 +4828,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             "ROOT-RULE",
             "DETAIL",
             "NUMBERED",
+            "WRAPPED-RULE",
             "LOCAL-RULE",
             "STILL-RULE",
             "SECOND-RULE",
@@ -4835,7 +4837,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             assert!(before_notes.contains(rule), "missing {rule}");
             assert_eq!(prompt.matches(rule).count(), 1);
         }
-        for note in ["ROOT-NOTES", "EXAMPLE", "BUILD-NOTES"] {
+        for note in ["ROOT-NOTES", "EXAMPLE", "BUILD-NOTES", "FAKE-RULE"] {
             assert_eq!(prompt.contains(note), mode == "full", "{note}");
         }
     }
