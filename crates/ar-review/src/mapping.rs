@@ -497,7 +497,7 @@ pub(super) fn map_review_with_evidence(
     findings.counts = Counts {
         blockers: inputs.errors,
         advisory: inputs.warnings.saturating_add(inputs.notes),
-        posted: comments.len(),
+        selected_inline: comments.len(),
         non_inline: blockers
             .saturating_add(advisory)
             .saturating_sub(comments.len()),

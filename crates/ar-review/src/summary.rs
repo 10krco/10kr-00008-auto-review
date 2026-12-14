@@ -38,8 +38,8 @@ pub(crate) struct Counts {
     pub non_inline: usize,
     /// Unresolved earlier findings.
     pub open: usize,
-    /// New inline comments.
-    pub posted: usize,
+    /// Comments selected for inline review before any host retry.
+    pub selected_inline: usize,
 }
 
 /// Trusted policy and review receipt, before any model prose.
@@ -136,11 +136,14 @@ fn verdict(counts: &Counts, decision: Decision, metadata: bool) -> String {
 /// Show only nonempty groups, in the order a reader encounters the findings.
 fn strip(counts: &Counts, header: &Header<'_>) -> String {
     let mut parts = Vec::new();
-    if counts.posted > 0 {
-        parts.push(format!("{} posted", counts.posted));
+    if counts.selected_inline > 0 {
+        parts.push(format!(
+            "{} selected for inline review",
+            counts.selected_inline
+        ));
     }
     if counts.non_inline > 0 {
-        parts.push(format!("{} not posted inline", counts.non_inline));
+        parts.push(format!("{} routed to summary", counts.non_inline));
     }
     let mut suppression = String::new();
     header.suppressed.append_summary(&mut suppression);

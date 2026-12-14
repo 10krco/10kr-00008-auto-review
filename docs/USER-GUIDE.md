@@ -148,11 +148,15 @@ review thread requires changes. With no blockers, it gives the advisory
 count or says no issues were found. The merge recommendation and automatic
 approval mode follow.
 
-The counts show how many findings the bot posted inline and how many it
-routed to the summary, including suggestions and overflow blockers. They
-also show suppressions by category, earlier reports still open, reports
-marked addressed in this run, and the active review profile. Zero counts
-are omitted.
+The counts show how many findings the bot selected for inline review and
+how many it routed to the summary, including suggestions and overflow
+blockers. These counts describe the initial request. If GitHub rejects
+the inline locations, the bot retries with those findings in the review
+body and the counts stay the same.
+
+The summary also shows suppressions by category, earlier reports still
+open, reports marked addressed in this run, and the active review
+profile. Zero counts are omitted.
 
 The summary can also include a walkthrough, diagram, overflow findings,
 combined agent prompt and usage costs. The bot fits complete findings

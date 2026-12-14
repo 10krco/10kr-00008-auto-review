@@ -1149,7 +1149,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
         for text in [
             "## File-level blockers",
             "1 blocking findings",
-            "2 not posted inline",
+            "2 routed to summary",
             "Build entry point breaks",
             "src/lib.rs",
             "The file-level change breaks the build entry point.",
@@ -2502,14 +2502,16 @@ async fn persistent_summary_preserves_verdict_when_post_is_denied() {
                 .body
                 .starts_with("\u{1f534} Changes requested \u{2014} PR metadata check failed\n"));
             assert!(review.body.contains("Would not approve (shadow mode)"));
-            assert!(review.body.contains("1 posted \u{b7} 1 not posted inline"));
+            assert!(review
+                .body
+                .contains("1 selected for inline review \u{b7} 1 routed to summary"));
         } else {
             assert!(host
                 .edits
                 .lock()
                 .expect("edits")
                 .last()
-                .is_some_and(|entry| entry.1.starts_with("<!-- auto-review:summary v1 -->\n\n\u{1f534} Changes requested \u{2014} PR metadata check failed\n\nMerge recommendation: ") && entry.1.contains("1 posted \u{b7} 1 not posted inline")));
+                .is_some_and(|entry| entry.1.starts_with("<!-- auto-review:summary v1 -->\n\n\u{1f534} Changes requested \u{2014} PR metadata check failed\n\nMerge recommendation: ") && entry.1.contains("1 selected for inline review \u{b7} 1 routed to summary")));
         }
         assert_eq!(review.body.contains("Summary advice"), denied);
         assert!(!review.body.contains("Pending until"));
