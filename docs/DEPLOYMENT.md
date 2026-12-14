@@ -423,6 +423,12 @@ which overrides the lookup for hosts the gateway builds.
 | Forgejo ≥18 | yes | yes | yes | yes |
 | GitHub | yes | yes | yes | yes |
 
+For GitHub, see the [App permissions](GITHUB.md) for the separate
+resolution token. Addressed findings use the same grant as blocking
+threads. The bot skips resolution if GitHub reports that the viewer
+cannot resolve the thread. A denied reply or resolution logs a warning
+and leaves the original comment edit in place.
+
 On Forgejo v11–v17, suggested changes appear as plain code blocks, and
 addressed findings are marked by editing the original comment instead of
 replying to and resolving the thread. If the version probe fails (the server

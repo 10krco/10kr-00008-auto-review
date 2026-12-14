@@ -61,6 +61,10 @@ impl ReviewHost for PublicationHost<'_> {
         self.host.bot_login().await
     }
 
+    async fn capabilities(&self) -> ar_forge::HostCapabilities {
+        self.host.capabilities().await
+    }
+
     async fn create_review(
         &self,
         owner: &str,
@@ -270,6 +274,20 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
+    async fn reply_to_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, pr_number).await?;
+        self.host
+            .reply_to_review_comment(owner, repo, pr_number, comment_id, body)
+            .await
+    }
+
     async fn resolve_owned_review_thread(
         &self,
         owner: &str,
@@ -280,6 +298,19 @@ impl ReviewHost for PublicationHost<'_> {
         self.check(owner, repo, pr_number).await?;
         self.host
             .resolve_owned_review_thread(owner, repo, pr_number, thread)
+            .await
+    }
+
+    async fn resolve_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, pr_number).await?;
+        self.host
+            .resolve_review_thread(owner, repo, pr_number, comment_id)
             .await
     }
 

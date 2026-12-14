@@ -518,6 +518,19 @@ pub trait ReviewHost: Send + Sync {
         None
     }
 
+    /// Reply to the bot's newly addressed root comment on this pull request.
+    #[inline]
+    async fn reply_to_review_comment(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _comment_id: u64,
+        _body: &str,
+    ) -> Result<(), HostError> {
+        Err(HostError::new("review comment replies are unavailable"))
+    }
+
     /// Resolve a previously inventoried bot-owned thread. Return an error
     /// if the mutation or ownership cannot be confirmed.
     #[inline]
@@ -531,6 +544,18 @@ pub trait ReviewHost: Send + Sync {
         Err(HostError::new(
             "bot review thread resolution is unavailable",
         ))
+    }
+
+    /// Resolve by root comment id only after verifying authenticated ownership.
+    #[inline]
+    async fn resolve_review_thread(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _comment_id: u64,
+    ) -> Result<(), HostError> {
+        Err(HostError::new("review thread resolution is unavailable"))
     }
 
     /// List all unresolved bot-owned blocking threads, or report why the

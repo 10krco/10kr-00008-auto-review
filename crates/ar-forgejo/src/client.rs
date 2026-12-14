@@ -1518,6 +1518,31 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn reply_to_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        if !self.capabilities().await.thread_replies {
+            return Err(ar_forge::HostError::new(
+                "Forgejo review thread replies unavailable",
+            ));
+        }
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/pulls/{pr_number}/comments/{comment_id}/replies"
+            ))
+            .map_err(|error| host_error(&error))?;
+        let _: serde_json::Value = json_post(&self.http, url, &serde_json::json!({"body":body}))
+            .await
+            .map_err(|error| host_error(&error))?;
+        Ok(())
+    }
+
+    #[inline]
     async fn resolve_owned_review_thread(
         &self,
         owner: &str,
@@ -1526,6 +1551,17 @@ impl ar_forge::ReviewHost for Client {
         thread: &ar_forge::OwnedReviewThread,
     ) -> Result<(), ar_forge::HostError> {
         review_threads::resolve(self, owner, repo, pr_number, thread).await
+    }
+
+    #[inline]
+    async fn resolve_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+    ) -> Result<(), ar_forge::HostError> {
+        review_threads::resolve_addressed(self, owner, repo, pr_number, comment_id).await
     }
 
     #[inline]

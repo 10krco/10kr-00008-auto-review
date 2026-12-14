@@ -17,10 +17,10 @@ const THREAD_QUERIES: &str = "
                 baseRefOid headRefOid state
                 reviewThreads(first: 100, after: $after) {
                     nodes {
-                        id isResolved isOutdated path line diffSide startLine originalStartLine
+                        id isResolved viewerCanResolve isOutdated path line diffSide startLine originalStartLine
                         comments(first: 1) {
                             ...CommentPage
-                            nodes { originalCommit { oid } originalLine path }
+                            nodes { databaseId originalCommit { oid } originalLine path }
                         }
                     }
                     pageInfo { hasNextPage endCursor }
@@ -71,6 +71,8 @@ struct Comment {
     author: Option<CommentAuthor>,
     /// Comment body as published on GitHub.
     body: String,
+    /// REST id of the first comment, used for addressed finding lookup.
+    database_id: Option<u64>,
     /// Opaque GraphQL comment ID.
     id: String,
     /// Commit associated with the comment at creation.
@@ -259,6 +261,8 @@ struct ReviewThread {
     /// Thread identity and resolution state.
     #[serde(flatten)]
     state: ThreadState,
+    /// Only an explicit grant permits resolving an addressed finding.
+    viewer_can_resolve: Option<bool>,
 }
 
 impl ReviewThread {
@@ -333,6 +337,34 @@ pub(super) struct ThreadClient<'client> {
 }
 
 impl<'client> ThreadClient<'client> {
+    /// Match a REST comment to an open, resolvable thread by its authenticated root.
+    pub(super) async fn addressed_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        comment_id: u64,
+        token: &str,
+        identity_limit: Duration,
+    ) -> Result<String, HostError> {
+        let bot_id = self.authenticated_bot_id(token, identity_limit).await?;
+        let (_, threads) = self.open_threads(owner, repo, number, token).await?;
+        threads
+            .into_iter()
+            .find(|thread| {
+                thread.viewer_can_resolve == Some(true)
+                    && thread.comments.nodes.first().is_some_and(|root| {
+                        root.reply_to.is_none()
+                            && root.database_id == Some(comment_id)
+                            && root.author.as_ref().is_some_and(|author| {
+                                author.kind == "Bot" && author.database_id == Some(bot_id)
+                            })
+                    })
+            })
+            .map(|thread| thread.state.id)
+            .ok_or_else(|| incomplete("no resolvable bot root for addressed comment"))
+    }
+
     /// Bind the authenticated App's slug to the distinct numeric bot user ID.
     async fn authenticated_bot_id(&self, token: &str, limit: Duration) -> Result<u64, HostError> {
         timeout(limit, async {
@@ -432,6 +464,60 @@ impl<'client> ThreadClient<'client> {
         Self { client }
     }
 
+    /// Validate the complete PR snapshot before selecting threads for either operation.
+    async fn open_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        token: &str,
+    ) -> Result<(ReviewThreadRevision, Vec<ReviewThread>), HostError> {
+        let mut after = None::<String>;
+        let mut pagination = Pagination::default();
+        let mut ids = HashSet::new();
+        let mut revision = None;
+        let mut threads = Vec::new();
+        loop {
+            let data: RepositoryData = self
+                .graphql(
+                    THREAD_QUERIES,
+                    "ReviewThreads",
+                    json!({"owner": owner, "repo": repo, "number": number, "after": after}),
+                    token,
+                )
+                .await?;
+            let PullRequestThreadInventory {
+                base_ref_oid,
+                head_ref_oid,
+                review_threads: page,
+                state,
+            } = data.repository.pull_request;
+            let (Some(base), Some(head)) = (base_ref_oid.as_ref(), head_ref_oid.as_ref()) else {
+                return Err(incomplete("missing PR revisions"));
+            };
+            if base.is_empty() || head.is_empty() || state != "OPEN" {
+                return Err(incomplete("PR is not open with known revisions"));
+            }
+            let page_revision = ReviewThreadRevision::new(base.clone(), head.clone());
+            if revision.get_or_insert_with(|| page_revision.clone()) != &page_revision {
+                return Err(incomplete("PR revision changed while paging"));
+            }
+            after = pagination.advance(&page)?;
+            for thread in page.nodes {
+                if thread.state.id.is_empty() || !ids.insert(thread.state.id.clone()) {
+                    return Err(incomplete("missing or repeated thread ID"));
+                }
+                if thread.state.is_resolved {
+                    continue;
+                }
+                threads.push(thread);
+            }
+            if after.is_none() {
+                return Ok((page_revision, threads));
+            }
+        }
+    }
+
     /// Prove root ownership and exhaust replies for any unresolved owned blocker.
     async fn owned_blocker(
         &self,
@@ -519,57 +605,36 @@ impl<'client> ThreadClient<'client> {
         identity_limit: Duration,
     ) -> Result<Vec<OwnedReviewThread>, HostError> {
         let bot_id = self.authenticated_bot_id(token, identity_limit).await?;
-        let mut after = None::<String>;
-        let mut pagination = Pagination::default();
-        let mut ids = HashSet::new();
-        let mut revision = None;
+        let (revision, threads) = self.open_threads(owner, repo, number, token).await?;
         let mut blockers = Vec::new();
-        loop {
-            let data: RepositoryData = self
-                .graphql(
-                    THREAD_QUERIES,
-                    "ReviewThreads",
-                    json!({"owner": owner, "repo": repo, "number": number, "after": after}),
-                    token,
-                )
-                .await?;
-            let PullRequestThreadInventory {
-                base_ref_oid,
-                head_ref_oid,
-                review_threads: page,
-                state,
-            } = data.repository.pull_request;
-            let (Some(base), Some(head)) = (base_ref_oid.as_ref(), head_ref_oid.as_ref()) else {
-                return Err(incomplete("missing PR revisions"));
-            };
-            if base.is_empty() || head.is_empty() || state != "OPEN" {
-                return Err(incomplete("PR is not open with known revisions"));
-            }
-            let page_revision = ReviewThreadRevision::new(base.clone(), head.clone());
-            if revision.get_or_insert_with(|| page_revision.clone()) != &page_revision {
-                return Err(incomplete("PR revision changed while paging"));
-            }
-            after = pagination.advance(&page)?;
-            for thread in page.nodes {
-                if thread.state.id.is_empty() || !ids.insert(thread.state.id.clone()) {
-                    return Err(incomplete("missing or repeated thread ID"));
-                }
-                if thread.state.is_resolved {
-                    continue;
-                }
-                let anchor = thread.anchor(head_ref_oid.as_deref(), base_ref_oid.as_deref());
-                if let Some(mut blocker) = self.owned_blocker(thread, anchor, bot_id, token).await?
-                {
-                    blocker.revision = Some(page_revision.clone());
-                    blockers.push(blocker);
-                }
-            }
-            if after.is_none() {
-                return Ok(blockers);
+        for thread in threads {
+            let anchor = thread.anchor(Some(&revision.head_sha), Some(&revision.base_sha));
+            if let Some(mut blocker) = self.owned_blocker(thread, anchor, bot_id, token).await? {
+                blocker.revision = Some(revision.clone());
+                blockers.push(blocker);
             }
         }
+        Ok(blockers)
     }
 
+    /// Confirm the mutation applied to precisely the verified thread.
+    pub(super) async fn resolve(&self, id: &str, resolution_token: &str) -> Result<(), HostError> {
+        let data: ResolveData = self
+            .graphql(
+                RESOLVE_THREAD,
+                "ResolveThread",
+                json!({"id": id}),
+                resolution_token,
+            )
+            .await?;
+        let confirmed = data.resolve_review_thread.thread;
+        if confirmed.id != id || !confirmed.is_resolved {
+            return Err(HostError::new(
+                "GitHub did not confirm resolution of the requested review thread",
+            ));
+        }
+        Ok(())
+    }
     /// Recheck the assessed thread with the review token before using the resolution token.
     #[expect(
         clippy::too_many_arguments,
@@ -595,21 +660,7 @@ impl<'client> ThreadClient<'client> {
                 "GitHub blocking thread is no longer confirmed as owned and unchanged",
             ));
         }
-        let data: ResolveData = self
-            .graphql(
-                RESOLVE_THREAD,
-                "ResolveThread",
-                json!({"id": thread.id}),
-                resolution_token,
-            )
-            .await?;
-        let confirmed = data.resolve_review_thread.thread;
-        if confirmed.id != thread.id || !confirmed.is_resolved {
-            return Err(HostError::new(
-                "GitHub did not confirm resolution of the requested review thread",
-            ));
-        }
-        Ok(())
+        self.resolve(&thread.id, resolution_token).await
     }
 }
 

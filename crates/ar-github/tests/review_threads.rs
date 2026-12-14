@@ -5,7 +5,7 @@ use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "Bearer installation-token";
@@ -678,6 +678,79 @@ async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
         let last = reactions.last().ok_or("missing reaction")?;
         assert_eq!(last.user_login, "bob");
         assert_eq!(last.content, "-1");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::indexing_slicing,
+    clippy::default_numeric_fallback,
+    reason = "mock wire values and known JSON fields"
+)]
+#[tokio::test]
+async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        let host = review_host(&server, per_repository).await?;
+        let body = "\u{2705} Addressed in deadbeef";
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/pulls/5/comments/12/replies"))
+            .and(header("authorization", TOKEN))
+            .and(body_json(json!({"body":body})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":99})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        host.reply_to_review_comment("o", "r", 5, 12, body).await?;
+        let mut rows = Vec::new();
+        for (id, kind, account, allowed, resolved, parent) in [
+            (8, "User", 77, true, false, None),
+            (9, "Bot", 78, true, false, None),
+            (10, "Bot", 77, false, false, None),
+            (11, "Bot", 77, true, true, None),
+            (13, "Bot", 77, true, false, Some("other")),
+            (12, "Bot", 77, true, false, None),
+        ] {
+            let mut root = comment("root", kind, account, "advisory", parent);
+            root["databaseId"] = json!(id);
+            let mut row = thread(
+                &format!("thread-{id}"),
+                resolved,
+                &connection(vec![root], 1, None),
+            );
+            row["viewerCanResolve"] = json!(allowed);
+            rows.push(row);
+        }
+        inventory(&server, None, threads(rows, 6, None), 6).await;
+        graphql(
+            &server,
+            "mutation ResolveThread",
+            json!({"id":"thread-12"}),
+            json!({"data":{"resolveReviewThread":{"thread":{"id":"thread-12","isResolved":true}}}}),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(|request: &Request| {
+                request.body_json::<Value>().is_ok_and(|payload| {
+                    payload["operationName"] == "ResolveThread"
+                        && payload["variables"]["id"] != "thread-12"
+                })
+            })
+            .respond_with(ResponseTemplate::new(403))
+            .expect(0)
+            .mount(&server)
+            .await;
+        for id in [8, 9, 10, 11, 13] {
+            host.resolve_review_thread("o", "r", 5, id)
+                .await
+                .err()
+                .ok_or("unexpected success")?;
+        }
+        host.resolve_review_thread("o", "r", 5, 12).await?;
+        server.verify().await;
     }
     Ok(())
 }

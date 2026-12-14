@@ -115,6 +115,13 @@ enum Rejection {
     LostResponse,
 }
 
+/// Optional failure of a native thread operation.
+enum ThreadFailure {
+    Reply,
+    Resolve,
+    Unsupported,
+}
+
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
@@ -151,6 +158,8 @@ struct RecordingHost {
     rejection: Option<Rejection>,
     scenario: DiffScenario,
     stale: Option<bool>,
+    thread_actions: Mutex<Vec<String>>,
+    thread_error: Option<ThreadFailure>,
     title: Option<String>,
     unavailable_on_head: Option<&'static str>,
 }
@@ -174,6 +183,14 @@ impl RecordingHost {
 impl ar_review::ReviewHost for RecordingHost {
     async fn bot_login(&self) -> Result<String, ar_forge::HostError> {
         Ok("bot".to_owned())
+    }
+
+    async fn capabilities(&self) -> ar_forge::HostCapabilities {
+        if matches!(self.thread_error, Some(ThreadFailure::Unsupported)) {
+            ar_forge::HostCapabilities::default()
+        } else {
+            ar_forge::HostCapabilities::all()
+        }
     }
 
     #[expect(
@@ -596,6 +613,41 @@ impl ar_review::ReviewHost for RecordingHost {
         }
         self.issue_comments.lock().unwrap().push(body.to_owned());
         Ok(1)
+    }
+
+    async fn reply_to_review_comment(
+        &self,
+        _: &str,
+        _: &str,
+        pr: u64,
+        id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.thread_actions
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push(format!("reply {pr}/{id} {body}"));
+        if matches!(self.thread_error, Some(ThreadFailure::Reply)) {
+            return Err(ar_forge::HostError::new("HTTP 403"));
+        }
+        Ok(())
+    }
+
+    async fn resolve_review_thread(
+        &self,
+        _: &str,
+        _: &str,
+        pr: u64,
+        id: u64,
+    ) -> Result<(), ar_forge::HostError> {
+        self.thread_actions
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push(format!("resolve {pr}/{id}"));
+        if matches!(self.thread_error, Some(ThreadFailure::Resolve)) {
+            return Err(ar_forge::HostError::new("HTTP 422"));
+        }
+        Ok(())
     }
 
     async fn unresolved_owned_review_threads(
@@ -3007,6 +3059,7 @@ async fn later_commit_acknowledges_only_bot_findings() {
             usize::from(source.is_some()),
             "{author} {previous:?} {delta}"
         );
+        assert_thread_actions(&host, source.is_some());
         assert_eq!(row.outcome_source.as_deref(), source);
         let judged = source == Some("llm_judge");
         assert_eq!(judge.requests().len(), usize::from(judged));
@@ -3019,6 +3072,46 @@ async fn later_commit_acknowledges_only_bot_findings() {
             assert_addressed_summary(&host.summary());
         }
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "exercise native thread failures through public review submission"
+)]
+async fn later_commit_acknowledges_despite_missing_or_denied_thread_support() {
+    let (body, _, _) = original_finding().await;
+    for (status, count) in [
+        (ThreadFailure::Unsupported, 0),
+        (ThreadFailure::Reply, 1),
+        (ThreadFailure::Resolve, 2),
+    ] {
+        let mut fixture = with_inline("bot", body.clone(), Some(1));
+        fixture.previous = Some("previous");
+        fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n");
+        fixture.thread_error = Some(status);
+        let (host, _, _, _) = submit_with_history("", vec![], fixture, None).await;
+        assert_eq!(host.thread_actions.lock().expect("actions").len(), count);
+        assert_eq!(host.inline_edits.lock().expect("edits").len(), 1);
+        assert_addressed_summary(&host.summary());
+    }
+}
+
+/// The host must only see thread operations after an acknowledged fix.
+#[expect(clippy::expect_used, reason = "inspect recorded actions")]
+fn assert_thread_actions(host: &RecordingHost, addressed: bool) {
+    let actions = host.thread_actions.lock().expect("actions");
+    let expected: &[&str] = if addressed {
+        &["reply 7/1 \u{2705} Addressed in head", "resolve 7/1"]
+    } else {
+        &[]
+    };
+    assert_eq!(
+        actions.as_slice(),
+        expected,
+        "reply and resolve only after editing"
+    );
 }
 
 /// All four groups must be present even with just one addressed finding.

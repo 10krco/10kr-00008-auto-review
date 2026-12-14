@@ -83,6 +83,32 @@ impl From<&Occurrence<'_>> for Open {
 }
 
 impl Open {
+    /// Native acknowledgments are best effort after the durable comment edit.
+    async fn acknowledge_thread(&self, args: &ReviewArgs<'_>) -> Result<(), &'static str> {
+        let host = args.host;
+        let capabilities = host.capabilities().await;
+        if !capabilities.thread_replies || !capabilities.resolve_threads {
+            tracing::warn!(
+                comment = self.id,
+                replies = capabilities.thread_replies,
+                resolve = capabilities.resolve_threads,
+                "limited native review thread support"
+            );
+        }
+        if capabilities.thread_replies {
+            let reply = format!("\u{2705} Addressed in {:.8}", args.head_sha);
+            host.reply_to_review_comment(args.owner, args.repo, args.pr_number, self.id, &reply)
+                .await
+                .map_err(|_error| "could not reply to addressed finding")?;
+        }
+        if capabilities.resolve_threads {
+            host.resolve_review_thread(args.owner, args.repo, args.pr_number, self.id)
+                .await
+                .map_err(|_error| "could not resolve addressed finding")?;
+        }
+        Ok(())
+    }
+
     /// Persist only after the snapshot-guarded edit succeeds.
     async fn edit(
         &self,
@@ -251,6 +277,13 @@ pub(crate) async fn since(
         if let Some(source) = fixes.get(&prior.id) {
             if prior.edit(args, store, *source).await {
                 section = &mut addressed;
+                if let Err(reason) = prior.acknowledge_thread(args).await {
+                    tracing::warn!(
+                        comment = prior.id,
+                        reason,
+                        "addressed finding retained its comment edit"
+                    );
+                }
             }
         }
         list(

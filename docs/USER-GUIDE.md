@@ -120,9 +120,21 @@ a finding or when the original code is gone. Deleting a file counts as a
 fix without a model call. Without a Cheap model, nothing is marked fixed.
 
 The bot adds `✅ **Addressed in <short sha>**` above the original comment.
-This leaves the thread available for discussion. Your explicit feedback
-takes precedence. The bot checks automated judgments again against the
-final commit when the pull request closes.
+Where supported, it also replies `✅ Addressed in <short sha>` and tries
+to resolve the conversation so it leaves the open-thread count.
+
+| Host | Edits original | Replies | Resolves bot threads |
+|---|---|---|---|
+| GitHub | Yes | Yes | Yes |
+| Forgejo 18 and later | Yes | Yes | Yes |
+| Forgejo 17 and earlier | Yes | No | No |
+
+The bot resolves only threads it started. It leaves a shared Forgejo
+thread open when another bot finding at the same location still needs
+review. If the host declines a reply or resolution, the edit remains and
+the review continues. Your explicit feedback takes precedence. The bot
+checks automated judgments again against the final commit when the pull
+request closes.
 
 The bot serializes updates for each PR within one process. If multiple
 instances review the same PR concurrently, they can post duplicate

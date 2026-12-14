@@ -27,7 +27,7 @@ GitHub Apps → New GitHub App**) or under your user account.
 
   | Permission | Access | Used for |
   |---|---|---|
-  | Contents | Read & write | read for clone and `.auto_review.yaml`; write for resolving addressed bot-owned blocking threads |
+  | Contents | Read & write | read for clone and `.auto_review.yaml`; write for resolving addressed bot-owned threads |
   | Pull requests | Read & write | PR metadata, diffs, reviews, inline comments |
   | Issues | Read & write | PR conversation comments (chat replies) |
   | Checks | Read | read GitHub check runs when a repository enables CI gating |

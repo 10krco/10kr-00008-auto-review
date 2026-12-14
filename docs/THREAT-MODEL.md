@@ -663,6 +663,15 @@ choose the comment id. Callers must pass only ids of comments the
 bot itself authored, such as ids returned by `post_issue_comment` or
 `create_review`, or comments filtered by the bot's login, so the bot
 token cannot be used to rewrite human comments.
+
+After editing an addressed finding, the bot can reply with a fixed message
+(`POST pulls/{number}/comments/{id}/replies`). Resolution through
+`ReviewHost::resolve_review_thread` (GitHub GraphQL `resolveReviewThread`
+or Forgejo 18+ `POST pulls/comments/{id}/resolve`) requires an open
+thread on this PR whose root author matches the authenticated bot's
+numeric account ID. A reply from the bot in a human thread does not
+qualify. GitHub must also report `viewerCanResolve` for this action.
+
 _Residual risk:_ the metadata gate may false-block a PR if prompt
 injection or model judgment causes an incorrect failed result. The
 blast radius is a review-body `REQUEST_CHANGES` event, not arbitrary
