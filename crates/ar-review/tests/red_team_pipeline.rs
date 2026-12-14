@@ -4771,14 +4771,20 @@ async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
     assert_eq!(previous.event, ar_forge::ReviewEvent::Comment);
     let class = "Merge recommendation: Needs human review";
     assert!(previous.body.contains(class), "{}", previous.body);
-    for (mode, changed) in [(declined, false), ("approval: {mode: shadow}", true)] {
+    let shadow = "approval: {mode: shadow}";
+    let reworded = previous.body.replace(
+        class,
+        "Merge recommendation: Needs human review \u{2014} old reason",
+    );
+    for (mode, prior_body, changed) in [
+        (declined, reworded.as_str(), false),
+        (shadow, reworded.as_str(), true),
+        (shadow, "Legacy comment without a recommendation", true),
+    ] {
         let fixture = RecordingHost {
             prior_event: Some("COMMENT"),
             prior_head: Some("head".to_owned()),
-            prior_body: previous.body.replace(
-                class,
-                "Merge recommendation: Needs human review \u{2014} old reason",
-            ),
+            prior_body: prior_body.to_owned(),
             ..Default::default()
         };
         let (host, outcome, _, _) = submit_to(fixture, mode, Vec::new()).await;

@@ -281,14 +281,15 @@ pub(super) fn effective_bot_review(
     head: &str,
     verdict: &str,
 ) -> Option<PullReviewSummary> {
-    let recorded = recommendation_review(&reviews, bot, head)
-        .and_then(|review| recommendation_paragraph(&review.body));
+    let prior = recommendation_review(&reviews, bot, head);
+    let recorded = prior.and_then(|review| recommendation_paragraph(&review.body));
     let ready = recorded.filter(|value| value.lines().next() == Some("Ready"));
     let next = recommendation_paragraph(verdict);
-    let changed = recorded
-        .and_then(recommendation_class)
-        .zip(next.and_then(recommendation_class))
-        .is_some_and(|(before, after)| before != after);
+    // A legacy comment on this revision has no verifiable verdict yet.
+    let changed = prior.is_some()
+        && next
+            .and_then(recommendation_class)
+            .is_some_and(|after| recorded.and_then(recommendation_class) != Some(after));
     if changed || (ready.is_some() && ready != next) {
         return None;
     }
