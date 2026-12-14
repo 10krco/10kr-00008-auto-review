@@ -4,6 +4,7 @@ use ar_prompts::LinkedIssues;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use tokio::time::{timeout_at, Duration, Instant};
 
 /// Match a single host-local reference per closing keyword.
 fn references(text: &str) -> impl Iterator<Item = (&str, &str, u64)> {
@@ -29,6 +30,9 @@ pub async fn load(args: &ReviewArgs<'_>, nonce: &str) -> LinkedIssues {
         return issues;
     }
     let mut seen = HashSet::new();
+    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(5)) else {
+        return issues;
+    };
     for (target_owner, target_repo, number) in
         references(args.pr_title).chain(references(args.pr_body))
     {
@@ -49,7 +53,12 @@ pub async fn load(args: &ReviewArgs<'_>, nonce: &str) -> LinkedIssues {
         )) {
             continue;
         }
-        match args.host.get_issue(owner, repo, number).await {
+        let Ok(result) = timeout_at(deadline, args.host.get_issue(owner, repo, number)).await
+        else {
+            tracing::warn!(number, "linked issue lookup budget exhausted");
+            break;
+        };
+        match result {
             Ok(Some(issue)) if !issue.is_pull_request => {
                 let text = format!("{owner}/{repo}#{number}: {}\n{}", issue.title, issue.body);
                 if !issues.push(&text, nonce) {

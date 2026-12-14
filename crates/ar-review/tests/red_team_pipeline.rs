@@ -40,7 +40,7 @@ use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
 use tokio::task::yield_now;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -343,7 +343,11 @@ impl ar_review::ReviewHost for RecordingHost {
             .lock()
             .map_err(|error| ar_forge::HostError::new(error.to_string()))?
             .push(format!("{owner}/{repo}#{issue_number}"));
+        if issue_number == 11 {
+            sleep(Duration::from_secs(3)).await;
+        }
         match issue_number {
+            13 => pending().await,
             3 => Ok(None),
             4 => Err(ar_forge::HostError::new("unavailable")),
             _ => Ok(Some(ar_forge::IssueSummary {
@@ -6516,4 +6520,31 @@ async fn linked_issues_disabled_or_invalid_policy_skips_lookup_and_section() {
             .content
             .contains("Linked issues"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect lookups after a stalled forge response"
+)]
+async fn linked_issues_timeout_preserves_prior_context_and_continues_review() {
+    let fixture = RecordingHost {
+        body: Some("Fixes #11, fixes #13, fixes #14"),
+        ..Default::default()
+    };
+    let (host, _, model, _) = timeout(Duration::from_secs(6), submit_to(fixture, "{}", Vec::new()))
+        .await
+        .expect("stalled optional issue lookup should not block review");
+    assert_eq!(
+        *host.issue_requests.lock().expect("requests"),
+        ["owner/repo#11", "owner/repo#13"]
+    );
+    assert!(model
+        .requests()
+        .remove(0)
+        .messages
+        .remove(0)
+        .content
+        .contains("Issue title 11"));
 }

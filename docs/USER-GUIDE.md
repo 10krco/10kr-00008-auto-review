@@ -576,7 +576,9 @@ and links made only in the GitHub sidebar are excluded.
 
 By default the reviewer tries up to three distinct references, title first.
 Missing issues, failed lookups and references to PRs count toward this limit
-and are skipped. Each issue title and body shares a 4 KiB fence in an 8 KiB
+and are skipped. All lookups share a five-second deadline. When time runs
+out, the review continues with the issues already fetched.
+Each issue title and body shares a 4 KiB fence in an 8 KiB
 section. The reviewer treats this text as untrusted.
 
 Set these top-level options in the base branch's `.auto_review.yaml`.
