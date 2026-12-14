@@ -42,6 +42,7 @@ use std::env;
 use std::fs;
 use std::io::{stdout, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::time;
@@ -508,6 +509,21 @@ struct LlmProbeResult {
     detail: String,
     /// Ids from the `/v1/models` response.
     model_ids: Vec<String>,
+}
+
+/// Remember a withheld review so the CLI does not promise a publication.
+#[derive(Default)]
+struct ReviewOnceBudget(OnceLock<()>);
+
+impl ar_orchestrator::ReviewObserver for ReviewOnceBudget {
+    fn record(&self, observation: ar_orchestrator::ReviewObservation) {
+        if matches!(
+            observation,
+            ar_orchestrator::ReviewObservation::BudgetExhausted { duration: _elapsed }
+        ) {
+            self.0.get_or_init(|| ());
+        }
+    }
 }
 
 /// Runtime-isolation posture as `/info` reports it, or as `doctor`
@@ -1235,6 +1251,7 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
     // shot debug command, so the no-incremental fall-through is what
     // we want.
     let history = InMemoryReviewHistory::new();
+    let budget = ReviewOnceBudget::default();
     run_review_job(
         forgejo.as_ref(),
         &llm,
@@ -1249,13 +1266,15 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
         // fresh in-memory store via build_review_context's back-compat
         // path, then drops it.
         None,
-        // No observer either: review-once prints to stdout, doesn't
-        // export Prometheus metrics.
-        None,
+        Some(&budget),
         job,
     )
     .await;
-    println!("Done. Check the PR for the posted review.");
+    if budget.0.get().is_some() {
+        println!("Review budget exhausted. Check the pending commit status on the PR.");
+    } else {
+        println!("Done. Check the PR for the posted review.");
+    }
     Ok(())
 }
 

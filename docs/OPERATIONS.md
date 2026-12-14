@@ -855,7 +855,9 @@ unless `AR_PRICE_TABLE_PATH` points at a JSON override file:
 Prices are USD per million tokens. Provider-qualified keys
 (`<base-url>|<model>`) override model-only keys when the same model name is
 served by multiple providers. Restart the gateway after editing the price
-file. The budget and footer use the same table.
+file. The budget and footer use the same table. With embedded OCI, set
+`AR_PRICE_TABLE_PATH` to the host file. The launcher copies the parsed
+rates into the staged filesystem at startup.
 
 ### Limit spend per semantic review
 

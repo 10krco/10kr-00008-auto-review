@@ -287,3 +287,29 @@ async fn semantic_review_sends_posted_findings_to_the_configured_table(
     }
     Ok(())
 }
+
+/// The one-shot command should report a withheld review without implying publication.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fallible runtime setup with assertions"
+)]
+async fn exhausted_review_once_reports_pending_status() -> Result<(), Box<dyn Error>> {
+    let server = services().await;
+    let output = ChildCommand::new(env!("CARGO_BIN_EXE_auto-review"))
+        .env_clear()
+        .env("FORGEJO_BASE_URL", server.uri())
+        .env("FORGEJO_TOKEN", "fixture")
+        .env("LLM_BASE_URL", format!("{}/v1", server.uri()))
+        .env("AR_REVIEW_TOKEN_CAP", "0")
+        .args(["review", "once", "--owner", "o", "--repo", "r", "--pr", "7"])
+        .output()
+        .await?;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("Review budget exhausted.") && !stdout.contains("posted review"),
+        "{stdout}"
+    );
+    Ok(())
+}

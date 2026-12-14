@@ -17,7 +17,7 @@ use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
 };
-use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
+use ar_llm::pricing::{default_openai_price_table, load_openai_price_table, PriceTable};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::outcomes::{EvaluationResult, OutcomeJudge, OutcomeObserver};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
@@ -913,7 +913,12 @@ fn stage_embedded_oci_gateway_bundle_at_path_with_config_writer(
     })?;
     let stage_result = (|| {
         restrict_stage_directory(staged_bundle)?;
-        link_packaged_rootfs(&packaged_rootfs, &staged_bundle.join("rootfs"))?;
+        let mut inner_env = process_env.to_vec();
+        link_packaged_rootfs(
+            &packaged_rootfs,
+            &staged_bundle.join("rootfs"),
+            &mut inner_env,
+        )?;
 
         let packaged_config =
             fs::read_to_string(packaged_bundle.join("config.json")).map_err(|error| {
@@ -924,7 +929,7 @@ fn stage_embedded_oci_gateway_bundle_at_path_with_config_writer(
             })?;
         let config = serde_json::from_str::<serde_json::Value>(&packaged_config)
             .map_err(|_error| OciSetupDiagnostic::new("packaged OCI config could not be parsed"))?;
-        let config_with_env = staged_oci_config_with_process_env(config, process_env)?;
+        let config_with_env = staged_oci_config_with_process_env(config, &inner_env)?;
         let mapped_config =
             staged_oci_config_with_outer_rootless_mapping_ids(config_with_env, staged_bundle)?;
         let config_bytes = serde_json::to_vec_pretty(&mapped_config).map_err(|_error| {
@@ -981,7 +986,11 @@ fn restrict_stage_directory(_path: &Path) -> StdResult<(), OciSetupDiagnostic> {
     clippy::create_dir,
     reason = "The staged bundle already exists; materialize a new rootfs and reject an existing destination"
 )]
-fn link_packaged_rootfs(source: &Path, destination: &Path) -> StdResult<(), OciSetupDiagnostic> {
+fn link_packaged_rootfs(
+    source: &Path,
+    destination: &Path,
+    inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
     fs::create_dir(destination).map_err(|error| {
         OciSetupDiagnostic::new(format!(
             "packaged OCI rootfs could not be materialized into staged bundle: {}",
@@ -989,7 +998,30 @@ fn link_packaged_rootfs(source: &Path, destination: &Path) -> StdResult<(), OciS
         ))
     })?;
     copy_packaged_rootfs_contents(source, destination)?;
+    stage_price_table(destination, inner_env)?;
     copy_directory_permissions(source, destination)
+}
+
+/// The packaged root has no host mounts. Stage only parsed prices before
+/// applying the bundle's directory permissions, which can be read-only.
+#[cfg(unix)]
+fn stage_price_table(
+    root: &Path,
+    inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
+    let Some(entry) = inner_env
+        .iter_mut()
+        .find(|item| item.0 == "AR_PRICE_TABLE_PATH")
+    else {
+        return Ok(());
+    };
+    let prices = review_prices(Some(&entry.1));
+    let file = fs::File::create_new(root.join("auto-review-prices.json"))
+        .map_err(|_error| OciSetupDiagnostic::new("could not create staged price table"))?;
+    serde_json::to_writer(file, &prices)
+        .map_err(|_error| OciSetupDiagnostic::new("could not write staged price table"))?;
+    "/auto-review-prices.json".clone_into(&mut entry.1);
+    Ok(())
 }
 
 /// Recursively copy the contents of the packaged root filesystem.
@@ -1085,7 +1117,11 @@ fn copy_directory_permissions(
 
 /// Report that the launcher cannot stage a root filesystem on this platform.
 #[cfg(not(unix))]
-fn link_packaged_rootfs(_source: &Path, _destination: &Path) -> StdResult<(), OciSetupDiagnostic> {
+fn link_packaged_rootfs(
+    _source: &Path,
+    _destination: &Path,
+    _inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
     Err(OciSetupDiagnostic::new(
         "embedded OCI gateway launcher requires Unix rootfs staging",
     ))
@@ -2252,11 +2288,7 @@ fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
 #[must_use = "the returned router carries the configured defaults"]
 pub fn with_review_defaults(router: LlmRouter) -> LlmRouter {
     let path = read_non_empty_env("AR_PRICE_TABLE_PATH");
-    let prices = load_openai_price_table(path.as_deref().map(str::trim).map(Path::new))
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not load AR_PRICE_TABLE_PATH, using built-in prices");
-            default_openai_price_table()
-        });
+    let prices = review_prices(path.as_deref());
     let cost_cap = parse_env::<f64>("AR_REVIEW_COST_CAP_USD")
         .filter(|value| valid_budget_value("AR_REVIEW_COST_CAP_USD", *value, f64::MAX));
     let token_cap = parse_env::<u64>("AR_REVIEW_TOKEN_CAP");
@@ -2264,6 +2296,14 @@ pub fn with_review_defaults(router: LlmRouter) -> LlmRouter {
         .filter(|value| valid_budget_value("AR_REVIEW_COST_SOFT_FRACTION", *value, 1.0))
         .unwrap_or(DEFAULT_SOFT_FRACTION);
     router.with_review_defaults(prices, cost_cap, token_cap, fraction)
+}
+
+/// Read configured rates with the same fallback for bare and embedded launches.
+fn review_prices(path: Option<&str>) -> PriceTable {
+    load_openai_price_table(path.map(str::trim).map(Path::new)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not load AR_PRICE_TABLE_PATH, using built-in prices");
+        default_openai_price_table()
+    })
 }
 
 /// Warn and discard operator settings outside the supported range, including NaN.
@@ -3883,6 +3923,54 @@ mod tests {
             container_id
         );
         assert_eq!(staged["linux"]["gidMappings"][0]["hostID"], outer_group_id);
+    }
+
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Fixture setup and staged files must succeed"
+    )]
+    fn staged_oci_price_table_is_available_in_the_inner_gateway() {
+        let outer = tempfile::tempdir().unwrap();
+        let host_path = outer.path().join("prices.json");
+        fs::write(&host_path, r#"{"custom":{"input":3.0}}"#).unwrap();
+        let packaged = outer.path().join("bundle");
+        fs::create_dir_all(packaged.join("rootfs")).unwrap();
+        fs::write(packaged.join("config.json"), r#"{"process":{}}"#).unwrap();
+        let process_env = inner_gateway_process_env_from_lookup(|name| {
+            if name == "AR_PRICE_TABLE_PATH" {
+                return Ok(Some(host_path.display().to_string()));
+            }
+            Ok(required_inner_gateway_env_source()
+                .get(name)
+                .map(|value| (*value).to_owned()))
+        })
+        .unwrap();
+        let staged = stage_embedded_oci_gateway_bundle_at_path(
+            &packaged,
+            &outer.path().join("staged"),
+            &process_env,
+        )
+        .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(staged.join("config.json")).unwrap()).unwrap();
+        let inner_path = config
+            .pointer("/process/env")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|entry| entry.as_str()?.strip_prefix("AR_PRICE_TABLE_PATH=/"))
+            .unwrap();
+        let staged_path = staged.join("rootfs").join(inner_path);
+        assert!(
+            staged_path.is_file(),
+            "the inner gateway must see the configured prices"
+        );
+        assert_eq!(
+            super::load_openai_price_table(Some(&staged_path)).unwrap(),
+            super::load_openai_price_table(Some(&host_path)).unwrap()
+        );
     }
 
     #[test]

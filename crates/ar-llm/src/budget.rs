@@ -38,10 +38,25 @@ impl Default for ReviewDefaults {
 /// spend beyond the cap, since their token counts are known only on return.
 #[derive(Default)]
 struct Spend {
+    /// Low-order bits carried to the next charge by compensated summation.
+    correction: f64,
     /// Total input and output tokens, including unpriced calls.
     tokens: u64,
     /// Estimated cost from calls with known prices.
     usd: f64,
+}
+
+impl Spend {
+    /// Keep rounding error bounded across many small calls. Allow for
+    /// rounding in the decimal rates, multiplication and division, and
+    /// the cap itself without treating zero spend as a positive charge.
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "compare estimated USD to within eight machine epsilons"
+    )]
+    fn reaches(&self, cap: f64) -> bool {
+        self.usd >= cap || cap - self.usd <= self.usd * (8.0 * f64::EPSILON)
+    }
 }
 
 /// Shared across a review's agents, independent of the process-wide
@@ -68,7 +83,7 @@ impl CostBudget {
     /// Report which hard limit has been reached.
     pub(crate) fn error(&self) -> Option<Error> {
         let spend = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
-        let cap_usd = self.defaults.cost_cap_usd.filter(|cap| spend.usd >= *cap);
+        let cap_usd = self.defaults.cost_cap_usd.filter(|cap| spend.reaches(*cap));
         (self
             .defaults
             .token_cap
@@ -124,7 +139,12 @@ impl CostBudget {
             .saturating_add(u64::from(input))
             .saturating_add(u64::from(output));
         if let Some(cost) = estimate.filter(|cost| !cost.is_sign_negative()) {
-            spend.usd += cost;
+            let charge = cost - spend.correction;
+            let total = spend.usd + charge;
+            if total.is_finite() {
+                spend.correction = (total - spend.usd) - charge;
+            }
+            spend.usd = total;
         } else {
             drop(spend);
             self.unknown_price.call_once(|| {
@@ -154,6 +174,6 @@ impl CostBudget {
             || self
                 .defaults
                 .cost_cap_usd
-                .is_some_and(|cap| spend.usd >= cap * self.defaults.soft_fraction)
+                .is_some_and(|cap| spend.reaches(cap * self.defaults.soft_fraction))
     }
 }

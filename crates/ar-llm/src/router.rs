@@ -382,6 +382,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accumulated_decimal_charges_reach_the_dollar_limit() {
+        const CAP: f64 = 0.07;
+        use crate::testing::ScriptedProvider;
+        let prices = serde_json::from_str(r#"{"completion-model":{"input":5}}"#).unwrap();
+        let provider = Arc::new(ScriptedProvider::with_responses([2_000, 12_000].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let review = Router::new()
+            .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider))
+            .with_review_defaults(prices, Some(CAP), None, 0.6)
+            .for_review(None, None);
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        let result = review.complete(ModelTier::Cheap, req()).await;
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "a cent plus six cents reaches the seven-cent cap"
+        );
+        assert!(matches!(
+            result,
+            Err(Error::BudgetExceeded {
+                cap_usd: Some(_),
+                spent_usd
+            }) if spent_usd > UNPRICED_COST
+        ));
+    }
+
+    #[tokio::test]
     async fn review_defaults_price_both_sides_and_keep_the_unoverridden_cap() {
         use crate::testing::ScriptedProvider;
         let prices =
