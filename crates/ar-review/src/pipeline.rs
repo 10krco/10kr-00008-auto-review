@@ -1418,35 +1418,42 @@ async fn apply_approval(
 }
 
 /// Collect the same eligibility evidence for all posting modes.
-async fn approval_inputs<'review>(
+async fn evidence<'review>(
     args: &'review ReviewArgs<'_>,
     changed_files: &'review [ChangedFile],
     bot_login: &'review str,
     increment: Option<&'review str>,
     policy: &ApprovalPolicy,
-) -> ApprovalInputs<'review> {
-    ApprovalInputs {
-        flags: approval_flags(args, changed_files.len(), policy).await,
+) -> (ApprovalInputs<'review>, summary::Inventory) {
+    let capped = args.changed_files_override.is_none()
+        && args.host.file_list_may_be_capped(changed_files.len()).await;
+    let inventory = match increment {
+        Some(_) if args.increment_truncated => summary::Inventory::Partial,
+        None if capped => summary::Inventory::PossiblyCapped,
+        _ => summary::Inventory::Complete,
+    };
+    let inputs = ApprovalInputs {
+        flags: approval_flags(args, capped, policy),
         author_login: args.author_login,
         bot_login,
         changed_files,
         increment,
         ..ApprovalInputs::default()
-    }
+    };
+    (inputs, inventory)
 }
 
 /// Identify missing evidence that prevents a confident recommendation.
-async fn approval_flags(
+fn approval_flags(
     args: &ReviewArgs<'_>,
-    file_count: usize,
+    capped: bool,
     policy: &ApprovalPolicy,
 ) -> Vec<&'static str> {
     let mut flags = Vec::new();
     if let Err(reason) = args.approval {
         flags.push(reason);
     }
-    if args.changed_files_override.is_none() && args.host.file_list_may_be_capped(file_count).await
-    {
+    if capped {
         flags.push("incomplete file list");
     }
     if policy.max_changed_lines > 0 && args.increment_truncated {
@@ -1591,7 +1598,7 @@ async fn review_with_walkthrough(
     .await;
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
-    let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy);
+    let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
     let noise = effective_policy(&args.review, args.min_severity);
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &output,
@@ -1600,7 +1607,7 @@ async fn review_with_walkthrough(
         labels,
         &thread_status,
         withheld_paths,
-        (&config_advisory, inputs.await, policy),
+        (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
@@ -1615,7 +1622,7 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &output, labels).await;
     mapped.reconcile(open, addressed);
     let header = summary::Header {
-        partial: increment.is_some() && args.increment_truncated,
+        inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
         decision,
         metadata: blocker.is_some(),

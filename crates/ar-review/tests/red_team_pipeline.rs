@@ -144,6 +144,7 @@ struct RecordingHost {
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     files: Vec<ar_forge::ChangedFile>,
+    files_capped: bool,
     history_failure: Option<&'static str>,
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
@@ -293,6 +294,10 @@ impl ar_review::ReviewHost for RecordingHost {
             .map_err(|error| ar_forge::HostError::new(error.to_string()))?
             .push((comment_id, body.to_owned()));
         Ok(())
+    }
+
+    async fn file_list_may_be_capped(&self, _count: usize) -> bool {
+        self.files_capped
     }
 
     async fn get_compare_diff(
@@ -2669,6 +2674,7 @@ async fn changed_files_table_tracks_review_scope() {
 #[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
 async fn changed_files_table_uses_only_delta_edits() {
     let fixture = RecordingHost {
+        files_capped: true,
         scenario: DiffScenario::TwoFiles,
         previous: Some("previous"),
         delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n---old\n+++new\n+next\ndiff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"),
@@ -2722,6 +2728,45 @@ async fn changed_files_table_marks_truncated_delta() {
     assert!(body.contains("<summary>Changed files (partial)</summary>"));
     assert!(body.contains("| `first` | modified | +1/-1 | 0 |"));
     assert!(body.contains("| `last` | modified | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_handles_incomplete_headers() {
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        delta_truncated: true,
+        delta: Some("diff --git a/last b/last\ndeleted file mo"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    assert!(host.summary().contains("| `last` | unknown | +?/-? | 0 |"));
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public review pipeline")]
+async fn changed_files_table_qualifies_possibly_capped_lists() {
+    const FILES: u8 = 51;
+    let files = (0..FILES)
+        .map(|index| ar_forge::ChangedFile {
+            filename: format!("file-{index}"),
+            status: "modified".into(),
+            additions: Some(1),
+            deletions: Some(1),
+            changes: 2,
+            patch: None,
+            previous_filename: None,
+        })
+        .collect();
+    let fixture = RecordingHost {
+        files,
+        files_capped: true,
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, "", Vec::new()).await;
+    let body = host.summary();
+    assert!(body.contains("<summary>Changed files (possibly partial)</summary>"));
+    assert!(body.contains("At least 1 more"));
 }
 
 #[tokio::test]

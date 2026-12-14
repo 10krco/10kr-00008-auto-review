@@ -117,7 +117,9 @@ ties by path. It skips ignored paths and shows `?` for unavailable counts.
 On incremental reviews, the files and line counts cover only the changes
 since the previous review. If a local comparison reaches its read limit,
 the table says **partial** and omits counts for the potentially incomplete
-last file.
+last file. If the forge may have capped its file list, the table says
+**possibly partial**. In either case the number of omitted files is a
+lower bound.
 
 When the reviewed commit changes, **Since last review** groups findings
 as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap

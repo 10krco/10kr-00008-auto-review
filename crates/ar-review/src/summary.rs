@@ -49,6 +49,17 @@ pub(crate) struct Counts {
     pub selected_inline: usize,
 }
 
+/// Whether the file total can be stated exactly.
+#[expect(clippy::pub_with_shorthand, reason = "constructed by the pipeline")]
+pub(crate) enum Inventory {
+    /// No known omissions.
+    Complete,
+    /// The local comparison hit its read limit.
+    Partial,
+    /// The host may have stopped returning files at a page boundary.
+    PossiblyCapped,
+}
+
 /// Trusted policy and review receipt, before any model prose.
 #[expect(clippy::pub_with_shorthand, reason = "constructed by the pipeline")]
 pub(crate) struct Header<'review> {
@@ -56,12 +67,12 @@ pub(crate) struct Header<'review> {
     pub decision: Decision,
     /// Full inventory or just the comparison patch.
     pub files: Vec<&'review ChangedFile>,
+    /// Completeness of the displayed file list.
+    pub inventory: Inventory,
     /// A failed metadata check blocks the review.
     pub metadata: bool,
     /// Repository approval configuration.
     pub mode: Mode,
-    /// The comparison hit the local read limit.
-    pub partial: bool,
     /// Effective noise profile.
     pub profile: &'review str,
     /// Candidates hidden by category.
@@ -249,10 +260,10 @@ fn file_table(header: &Header<'_>, counts: &Counts, available: usize) -> String 
         .collect();
     rows.sort_unstable_by_key(|&(count, file)| (Reverse(count), &file.filename));
     let total = rows.len();
-    let label = if header.partial {
-        "partial".to_owned()
-    } else {
-        total.to_string()
+    let (label, prefix) = match header.inventory {
+        Inventory::Complete => (total.to_string(), "+"),
+        Inventory::Partial => ("partial".to_owned(), "At least "),
+        Inventory::PossiblyCapped => ("possibly partial".to_owned(), "At least "),
     };
     let mut table = format!(
         "\n\n<details><summary>Changed files ({label})</summary>\n\n| File | Status | +/- | Findings |\n| --- | --- | ---: | ---: |\n"
@@ -260,7 +271,7 @@ fn file_table(header: &Header<'_>, counts: &Counts, available: usize) -> String 
     let budget = available
         .min(TABLE_BYTES)
         .saturating_sub(CLOSE.len())
-        .saturating_sub(format!("\n+{total} more\n").len());
+        .saturating_sub(format!("\n{prefix}{total} more\n").len());
     if table.len() > budget {
         return String::new();
     }
@@ -284,7 +295,7 @@ fn file_table(header: &Header<'_>, counts: &Counts, available: usize) -> String 
         table.push_str(&row);
         remaining = remaining.saturating_sub(1);
     }
-    if remaining > 0 && writeln!(table, "\n+{remaining} more").is_err() {
+    if remaining > 0 && writeln!(table, "\n{prefix}{remaining} more").is_err() {
         return String::new();
     }
     table.push_str(CLOSE);
@@ -345,14 +356,14 @@ pub(crate) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{preamble, Counts, Decision, Header, Mode, Suppressed};
+    use super::{preamble, Counts, Decision, Header, Inventory, Mode, Suppressed};
     use crate::outstanding::recommendation_paragraph;
 
     #[test]
     fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
         let header = Header {
             files: Vec::new(),
-            partial: false,
+            inventory: Inventory::Complete,
             decision: Decision::ChangesRequested,
             metadata: true,
             mode: Mode::Shadow,
@@ -429,7 +440,7 @@ mod tests {
             };
             let header = Header {
                 files: Vec::new(),
-                partial: false,
+                inventory: Inventory::Complete,
                 decision,
                 metadata,
                 mode: Mode::Shadow,

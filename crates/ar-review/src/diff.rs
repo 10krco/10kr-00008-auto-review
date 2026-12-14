@@ -151,6 +151,7 @@ pub(super) fn delta_files(diff: &str, truncated: bool) -> Vec<ChangedFile> {
             patch: None,
             previous_filename: None,
         });
+        let incomplete = truncated && sections.len() == 0;
         let status = section
             .lines()
             .take_while(|line| !line.starts_with("@@ "))
@@ -167,14 +168,20 @@ pub(super) fn delta_files(diff: &str, truncated: bool) -> Vec<ChangedFile> {
                     None
                 }
             })
-            .unwrap_or("modified");
+            .unwrap_or_else(|| {
+                if incomplete && !section.lines().any(|line| line.starts_with("@@ ")) {
+                    "unknown"
+                } else {
+                    "modified"
+                }
+            });
         if file.status.is_empty() {
             status
         } else {
             "modified"
         }
         .clone_into(&mut file.status);
-        if (truncated && sections.len() == 0)
+        if incomplete
             || section
                 .lines()
                 .take_while(|line| !line.starts_with("@@ "))
