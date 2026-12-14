@@ -39,8 +39,9 @@ pub fn split_agents(text: &str) -> (Vec<String>, String) {
     let mut rules = Vec::new();
     let mut general = String::new();
     let mut target = &mut general;
-    for line in text.split_inclusive('\n') {
-        if let Some(title) = heading(line, &mut fence) {
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if let Some(title) = heading(line, lines.peek().copied(), &mut fence) {
             target = if title.eq_ignore_ascii_case("Code Review Rules")
                 || title.eq_ignore_ascii_case("Review guidelines")
             {
@@ -109,9 +110,13 @@ fn split_globs(patterns: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A level-two ATX heading outside fenced code. Fence lengths matter:
+/// A level-two heading outside fenced code. Fence lengths matter:
 /// three backticks inside a four-backtick example do not close it.
-fn heading<'line>(line: &'line str, fence: &mut Option<(char, usize)>) -> Option<&'line str> {
+fn heading<'line>(
+    line: &'line str,
+    next: Option<&str>,
+    fence: &mut Option<(char, usize)>,
+) -> Option<&'line str> {
     let unindented = line.trim_start_matches(' ');
     if line.len().saturating_sub(unindented.len()) > 3 {
         return None;
@@ -132,6 +137,19 @@ fn heading<'line>(line: &'line str, fence: &mut Option<(char, usize)>) -> Option
         }
         return None;
     }
+    // A plain title with a Setext underline also closes the current
+    // section. A separator after a blank line or list item does not.
+    if !content.starts_with(['#', '>', '\t'])
+        && !is_list_item(content)
+        && next.is_some_and(|underline| {
+            let trimmed = underline.trim_end().trim_start_matches(' ');
+            !underline.starts_with("    ")
+                && !trimmed.is_empty()
+                && trimmed.trim_matches('-').is_empty()
+        })
+    {
+        return Some(content);
+    }
     let title = content.strip_prefix("##")?;
     if !title.is_empty() && !title.starts_with([' ', '\t']) {
         return None;
@@ -142,6 +160,15 @@ fn heading<'line>(line: &'line str, fence: &mut Option<(char, usize)>) -> Option
     } else {
         title.trim()
     })
+}
+
+/// A thematic break below a list does not underline its final item.
+fn is_list_item(content: &str) -> bool {
+    let marker = content.split([' ', '\t']).next().unwrap_or_default();
+    matches!(marker, "-" | "*" | "+")
+        || marker.strip_suffix(['.', ')']).is_some_and(|number| {
+            (1..=9).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Return just the instruction body, or the recorded skip reason.

@@ -4777,11 +4777,11 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
     git(&["init", "-b", "main"]);
     std::fs::create_dir_all(root.path().join("src")).expect("directory");
     std::fs::write(root.path().join("AGENTS.md"), format!(
-        "ROOT-NOTES\n```md\n## Code Review Rules\nEXAMPLE\n```\n{}\n## cOde ReVieW Rules\nROOT-RULE\n### Details\nDETAIL\n", "x".repeat(9000)
+        "ROOT-NOTES\n```md\n## Code Review Rules\nEXAMPLE\n```\n{}\n## cOde ReVieW Rules\nROOT-RULE\n### Details\nDETAIL\n1. NUMBERED\n---\n\nTooling\n-------\nTOOLS-NOTES\n", "x".repeat(9000)
     )).expect("root");
-    std::fs::write(root.path().join("src/AGENTS.md"),
-        "## Review guidelines\nLOCAL-RULE\n~~~~\n## Example\n~~~~\nSTILL-RULE\n## Build\nBUILD-NOTES\n## Code Review Rules\nSECOND-RULE"
-    ).expect("local");
+    std::fs::write(root.path().join("src/AGENTS.md"), format!(
+        "## Review guidelines\nLOCAL-RULE\n~~~~\n## Example\n~~~~\nSTILL-RULE\n## Build\nBUILD-NOTES\n## Code Review Rules\nSECOND-RULE\n{}\n## Review guidelines\nFINAL-RULE", "y".repeat(9000)
+    )).expect("local");
     git(&["add", "."]);
     git(&["commit", "-m", "base"]);
     let files = ["src/file.rs".to_owned()];
@@ -4806,6 +4806,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             .await;
         let digest = guidelines.rules_digest();
         assert!(digest.contains("ROOT-RULE") && digest.contains("SECOND-RULE"));
+        assert!(!digest.contains("TOOLS-NOTES"));
         assert!(!digest.contains("BUILD-NOTES") && !digest.contains("EXAMPLE"));
         let prompt = render_review_prompt(&ReviewPromptInputs {
             repo_full_name: "o/r",
@@ -4821,13 +4822,15 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             fence_nonce: NONCE,
         });
         let before_notes = prompt.split("ROOT-NOTES").next().expect("prefix");
-        assert_eq!(before_notes.matches("review rules").count(), 3);
+        assert_eq!(before_notes.matches("review rules").count(), 4);
         for rule in [
             "ROOT-RULE",
             "DETAIL",
+            "NUMBERED",
             "LOCAL-RULE",
             "STILL-RULE",
             "SECOND-RULE",
+            "FINAL-RULE",
         ] {
             assert!(before_notes.contains(rule), "missing {rule}");
             assert_eq!(prompt.matches(rule).count(), 1);

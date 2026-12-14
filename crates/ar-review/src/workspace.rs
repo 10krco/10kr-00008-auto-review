@@ -720,14 +720,17 @@ async fn append_guideline(
             if rules.is_empty() {
                 return Ok(GuidelineStatus::Skipped("no review sections"));
             }
+            // Truncation can be local to one block. Later sections
+            // still get their own share of the remaining prompt budget.
+            let mut result = GuidelineStatus::Applied;
             for rule in rules {
                 let status = blocks.push_review_rules(&entry.path, &rule, nonce);
                 tracing::debug!(path = ?entry.path, ?status, "review rules");
                 if status != GuidelineStatus::Applied {
-                    return Ok(status);
+                    result = status;
                 }
             }
-            return Ok(GuidelineStatus::Applied);
+            return Ok(result);
         }
         if general.trim().is_empty() {
             return Ok(GuidelineStatus::Skipped("no general guidance"));
