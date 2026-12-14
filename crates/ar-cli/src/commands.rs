@@ -4310,7 +4310,10 @@ auto_review_reviews_completed_count 10
         );
         fs::write(&file, &valid).expect("write policy");
         validate_config(&args).expect("accept 50 rules and 4 KiB");
+        // Valid glob syntax whose nested alternates exceed the matcher limit.
+        let nested = format!("{}x{}", "{a,b".repeat(90), "}".repeat(90));
         for invalid in [
+            format!("path_instructions: [{{path: '{nested}', instructions: check}}]"),
             format!("{valid}{rule}"),
             format!("path_instructions: [{{path: '**', instructions: {limit}x}}]"),
             "path_instructions: [{path: ' ', instructions: check}]".into(),

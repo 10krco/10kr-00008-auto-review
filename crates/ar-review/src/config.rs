@@ -9,7 +9,7 @@
 use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
 use ar_prompts::{FindingCategory, ReviewSeverity};
-use globset::{Glob, GlobBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
@@ -62,8 +62,25 @@ const KNOWN_REVIEW_KEYS: &[&str] = &[
     "suppress_categories",
 ];
 
+/// One validated rule and the matcher derived from its pattern.
+#[derive(Debug, Clone)]
+struct CompiledPathInstruction {
+    /// Matcher built once during validation.
+    matcher: GlobSet,
+    /// Original scope and text for rendering.
+    rule: PathInstruction,
+}
+
+impl Eq for CompiledPathInstruction {}
+
+impl PartialEq for CompiledPathInstruction {
+    fn eq(&self, other: &Self) -> bool {
+        self.rule == other.rule
+    }
+}
+
 /// One base-branch rule before glob compilation.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct PathInstruction {
     /// Guidance for matched files.
     instructions: String,
@@ -73,7 +90,7 @@ struct PathInstruction {
 
 impl PathInstruction {
     /// Validate one entry independently so a typo cannot discard adjacent rules.
-    fn decode(value: &serde_yaml::Value) -> Result<(Glob, String), serde_yaml::Error> {
+    fn decode(value: &serde_yaml::Value) -> Result<CompiledPathInstruction, serde_yaml::Error> {
         let mapping = value
             .as_mapping()
             .ok_or_else(|| serde_yaml::Error::custom("expected a mapping"))?;
@@ -100,7 +117,11 @@ impl PathInstruction {
             .backslash_escape(true)
             .build()
             .map_err(serde_yaml::Error::custom)?;
-        Ok((pattern, rule.instructions))
+        let matcher = GlobSetBuilder::new()
+            .add(pattern)
+            .build()
+            .map_err(serde_yaml::Error::custom)?;
+        Ok(CompiledPathInstruction { matcher, rule })
     }
 }
 
@@ -136,7 +157,7 @@ pub struct ReviewSettings {
     max_inline_comments: Option<usize>,
     /// Runtime rules resolved from the top-level key, independent of the review mapping.
     #[serde(skip)]
-    path_instructions: Vec<(Glob, String)>,
+    path_instructions: Vec<CompiledPathInstruction>,
     /// Defaults for all omitted keys.
     profile: Profile,
     /// Explicit repository floor.
@@ -160,18 +181,11 @@ impl ReviewSettings {
         &'review self,
         files: &'review [String],
     ) -> impl Iterator<Item = (&'review str, &'review str)> {
-        self.path_instructions.iter().filter_map(move |rule| {
-            let matcher = globset::GlobSetBuilder::new()
-                .add(rule.0.clone())
-                .build()
-                .map_err(|_error| {
-                    tracing::warn!("ignoring path instruction that failed to compile");
-                })
-                .ok()?;
+        self.path_instructions.iter().filter_map(move |entry| {
             files
                 .iter()
-                .any(|file| matcher.is_match(file))
-                .then_some((rule.0.glob(), rule.1.as_str()))
+                .any(|file| entry.matcher.is_match(file))
+                .then_some((entry.rule.path.as_str(), entry.rule.instructions.as_str()))
         })
     }
 
@@ -446,7 +460,7 @@ impl RepoConfig {
     }
 
     /// Decode only the bounded prefix, logging entry positions without rule contents.
-    fn path_rules(&self) -> Vec<(Glob, String)> {
+    fn path_rules(&self) -> Vec<CompiledPathInstruction> {
         let Some(entries) = self.path_instructions.as_sequence() else {
             tracing::warn!("ignoring path_instructions, expected a list");
             return Vec::new();
