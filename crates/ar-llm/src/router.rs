@@ -465,6 +465,32 @@ mod tests {
         assert!(review.budget_error().is_some());
     }
 
+    #[tokio::test]
+    async fn decimal_token_soft_limit_is_inclusive() {
+        use crate::testing::ScriptedProvider;
+        let provider = Arc::new(ScriptedProvider::with_responses([54_999, 1].map(
+            |input_tokens| CompleteResponse {
+                content: "ok".into(),
+                input_tokens,
+                output_tokens: 0,
+            },
+        )));
+        let review = Router::new()
+            .with(ModelTier::Cheap, provider)
+            .with_review_defaults(
+                crate::pricing::default_openai_price_table(),
+                None,
+                Some(100_000),
+                0.55,
+            )
+            .for_review(None, None);
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(!review.soft_exhausted());
+        review.complete(ModelTier::Cheap, req()).await.unwrap();
+        assert!(review.soft_exhausted(), "55,000 tokens reaches 55%");
+        assert!(review.budget_error().is_none());
+    }
+
     struct EmbeddingProvider(AtomicU32);
 
     #[async_trait]

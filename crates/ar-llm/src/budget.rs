@@ -168,12 +168,11 @@ impl CostBudget {
     )]
     pub fn soft_exhausted(&self) -> bool {
         let spend = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
-        self.defaults
-            .token_cap
-            .is_some_and(|cap| spend.tokens as f64 >= cap as f64 * self.defaults.soft_fraction)
-            || self
-                .defaults
-                .cost_cap_usd
-                .is_some_and(|cap| spend.reaches(cap * self.defaults.soft_fraction))
+        self.defaults.token_cap.is_some_and(|cap| {
+            cap == 0 || spend.tokens as f64 / cap as f64 >= self.defaults.soft_fraction
+        }) || self
+            .defaults
+            .cost_cap_usd
+            .is_some_and(|cap| spend.reaches(cap * self.defaults.soft_fraction))
     }
 }
