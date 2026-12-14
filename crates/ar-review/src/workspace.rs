@@ -8,8 +8,10 @@
 use crate::config::{AgentsMode, GuidelineFiles, Source};
 use crate::error::ReviewError;
 use crate::guidelines::{
-    candidates, scoped_instructions, select_guidelines, split_agents, BaseTree, GuidelineSource,
+    candidates, excluded_review, scoped_instructions, select_guidelines, split_agents, BaseTree,
+    GuidelineSource,
 };
+use crate::summary::Guidance;
 use alloc::borrow::Cow;
 use ar_forge::ChangedFile;
 use ar_prompts::{GuidelineBlocks, GuidelineStatus};
@@ -238,6 +240,18 @@ impl PreparedWorkspace {
         blocks: &mut GuidelineBlocks,
         nonce: &str,
     ) {
+        self.collect_guidelines(changed, blocks, nonce, &mut Guidance::default())
+            .await;
+    }
+
+    /// Record each candidate at the same point as prompt inclusion.
+    pub(crate) async fn collect_guidelines(
+        &self,
+        changed: &[String],
+        blocks: &mut GuidelineBlocks,
+        nonce: &str,
+        report: &mut Guidance,
+    ) {
         let Some(tree) = self.guidelines.as_ref() else {
             return;
         };
@@ -247,6 +261,18 @@ impl PreparedWorkspace {
             return;
         };
         let scoped = scoped_metadata(self.path(), tree, changed).await;
+        let short_sha = tree.sha.get(..7).unwrap_or(&tree.sha);
+        for path in paths.iter().filter(|path| excluded_review(path)) {
+            if let Some(entry) = files.get(path) {
+                report.record(
+                    path,
+                    short_sha,
+                    "review rules",
+                    entry.size,
+                    GuidelineStatus::Skipped("excluded dir"),
+                );
+            }
+        }
         let selected = select_guidelines(&files, changed, &tree.config);
         // Revisit pinned AGENTS blobs in full mode instead of buffering an
         // unbounded number of general sections while collecting rules.
@@ -266,12 +292,34 @@ impl PreparedWorkspace {
             .chain(rules.map(|entry| (entry, true)))
             .chain(rest.chain(&scoped).map(|entry| (entry, false)))
         {
-            let Ok(status) =
-                append_guideline(self.path(), entry, blocks, nonce, changed, sections).await
-            else {
+            let mut patterns = None;
+            let status = append_guideline(
+                self.path(),
+                entry,
+                blocks,
+                nonce,
+                changed,
+                sections,
+                &mut patterns,
+            )
+            .await
+            .unwrap_or_else(|_error| {
                 tracing::warn!(path = ?entry.path, "guideline blob unavailable");
-                continue;
+                GuidelineStatus::Skipped("unavailable")
+            });
+            let scope = if sections
+                || entry.path.ends_with("REVIEW.md")
+                || entry.path.ends_with("BUGBOT.md")
+            {
+                "review rules"
+            } else if entry.path.ends_with(".instructions.md") {
+                patterns.as_deref().unwrap_or("applyTo")
+            } else if entry.path == ".github/copilot-instructions.md" {
+                "repository"
+            } else {
+                "general"
             };
+            report.record(&entry.path, short_sha, scope, entry.size, status);
             tracing::debug!(sha = %tree.sha, path = ?entry.path, ?status, "repository guideline");
         }
     }
@@ -697,6 +745,7 @@ async fn append_guideline(
     nonce: &str,
     changed: &[String],
     sections: bool,
+    patterns: &mut Option<String>,
 ) -> Result<GuidelineStatus, WorkspaceError> {
     if entry.size > 64 * 1024 {
         return Ok(GuidelineStatus::TooLarge);
@@ -723,12 +772,14 @@ async fn append_guideline(
             // Truncation can be local to one block. Later sections
             // still get their own share of the remaining prompt budget.
             let mut result = GuidelineStatus::Applied;
-            for rule in rules {
+            for (index, rule) in rules.into_iter().enumerate() {
                 let status = blocks.push_review_rules(&entry.path, &rule, nonce);
                 tracing::debug!(path = ?entry.path, ?status, "review rules");
-                if status != GuidelineStatus::Applied {
-                    result = status;
-                }
+                result = match (result, status) {
+                    (_, _) if index == 0 => status,
+                    (prior, current) if prior == current => current,
+                    _ => GuidelineStatus::Truncated,
+                };
             }
             return Ok(result);
         }
@@ -738,7 +789,7 @@ async fn append_guideline(
         return Ok(blocks.push_file(&entry.path, &general, nonce));
     }
     let body = if scoped {
-        match scoped_instructions(&text, changed) {
+        match scoped_instructions(&text, changed, patterns) {
             Ok(body) => body,
             Err(reason) => return Ok(GuidelineStatus::Skipped(reason)),
         }

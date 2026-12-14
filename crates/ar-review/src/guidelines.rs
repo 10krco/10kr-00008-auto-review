@@ -144,18 +144,20 @@ fn review_heading(heading: &str) -> bool {
 pub fn scoped_instructions<'file>(
     text: &'file str,
     changed: &[String],
+    scope: &mut Option<String>,
 ) -> Result<&'file str, &'static str> {
     let (header, body) = split_header(text).ok_or("missing or unterminated front matter")?;
     let mapping: serde_yaml::Mapping =
         serde_yaml::from_str(header).map_err(|_error| "malformed front matter")?;
     let fields: FrontMatter = serde_yaml::from_value(serde_yaml::Value::Mapping(mapping))
         .map_err(|_error| "malformed front matter")?;
+    *scope = fields.apply_to;
     if fields.exclude_agent.as_deref() == Some("code-review") {
         return Err("excludeAgent");
     }
-    let patterns = fields.apply_to.ok_or("missing applyTo")?;
+    let patterns = scope.as_deref().ok_or("missing applyTo")?;
     let mut matched = false;
-    for pattern in split_globs(&patterns).map(str::trim) {
+    for pattern in split_globs(patterns).map(str::trim) {
         if pattern.is_empty() {
             return Err("invalid applyTo");
         }
@@ -175,7 +177,11 @@ pub fn scoped_instructions<'file>(
 }
 
 /// REVIEW.md alone omits test, example and vendored subtrees.
-fn excluded_review(path: &str) -> bool {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared by selection and reporting"
+)]
+pub(crate) fn excluded_review(path: &str) -> bool {
     const EXCLUDED: &[&str] = &[
         "test",
         "tests",
@@ -303,13 +309,19 @@ mod tests {
     fn copilot_guidelines_match_each_glob_at_path_boundaries() {
         let text = "---\r\napplyTo: '**/*.ts, **/*.tsx, src/*.py'\r\nother: ok\r\nexcludeAgent: cloud-agent\r\n---\r\nrule";
         for path in ["app.ts", "web/app.tsx", "src/a.py"] {
-            assert_eq!(scoped_instructions(text, &[path.into()]), Ok("rule"));
+            assert_eq!(
+                scoped_instructions(text, &[path.into()], &mut None),
+                Ok("rule")
+            );
         }
         assert_eq!(
-            scoped_instructions(text, &["src/sub/a.py".into()]),
+            scoped_instructions(text, &["src/sub/a.py".into()], &mut None),
             Err("no matching path")
         );
-        assert_eq!(scoped_instructions(text, &[]), Err("no matching path"));
+        assert_eq!(
+            scoped_instructions(text, &[], &mut None),
+            Err("no matching path")
+        );
     }
 
     #[test]
@@ -325,10 +337,13 @@ mod tests {
             "e,f",
             "gxh",
         ] {
-            assert_eq!(scoped_instructions(text, &[path.into()]), Ok("rule"));
+            assert_eq!(
+                scoped_instructions(text, &[path.into()], &mut None),
+                Ok("rule")
+            );
         }
         assert_eq!(
-            scoped_instructions(text, &["src/web/app.js".into()]),
+            scoped_instructions(text, &["src/web/app.js".into()], &mut None),
             Err("no matching path")
         );
     }
@@ -346,7 +361,10 @@ mod tests {
             ("---\napplyTo: '['\n---", "invalid applyTo"),
             ("---\nexcludeAgent: code-review\n---", "excludeAgent"),
         ] {
-            assert_eq!(scoped_instructions(text, &["file.ts".into()]), Err(reason));
+            assert_eq!(
+                scoped_instructions(text, &["file.ts".into()], &mut None),
+                Err(reason)
+            );
         }
     }
 

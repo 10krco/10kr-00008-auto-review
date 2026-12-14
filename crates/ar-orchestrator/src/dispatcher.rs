@@ -9,6 +9,7 @@ use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::GuidelineFiles;
 use ar_review::pipeline::PublicationCounts;
+use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
@@ -757,6 +758,8 @@ struct WorkspacePrepOutput {
     /// Repository config read from the base branch through
     /// [`load_repo_config_from_base`]; defaults when absent or unreadable.
     config: RepoConfig,
+    /// Selected base-branch configuration filename.
+    config_path: String,
     /// Why the local diff was unavailable and the host's diff was used,
     /// for [`ReviewObservation::LocalDiffFallback`]. `None` when the local
     /// diff was used, or was never attempted (no workspace, no base SHA).
@@ -769,7 +772,7 @@ struct WorkspacePrepOutput {
     /// will refetch and likely also fail consistently).
     raw_diff: String,
     /// Rendered RAG context; empty when none could be built.
-    repo_context: String,
+    repo_context: ar_review::ReviewContext,
     /// Held by the orchestrator until the review pipeline finishes
     /// so the agentic verifier (when enabled) can inspect the
     /// cloned working tree. `None` when cloning the head failed.
@@ -1022,6 +1025,7 @@ async fn run_review_input(
         approval,
         changed_files: local_changed_files,
         config,
+        config_path,
         raw_diff,
         repo_context,
         diff_fallback,
@@ -1089,6 +1093,7 @@ async fn run_review_input(
             pr_body: &snapshot.body,
             ignored_paths: &ignored_paths,
             min_severity: severity_floor_from_env(),
+            config_path: &config_path,
             guidelines: &config.guidelines,
             repo_context: &repo_context,
             // The locally computed file list, when available.
@@ -1262,6 +1267,13 @@ async fn prepare_workspace_context(
         provenance = ?loaded.provenance,
         "loaded repo config"
     );
+    let config_path = match loaded.provenance {
+        ConfigProvenance::BaseBranch {
+            path,
+            ref_name: _config_ref,
+        } => path,
+        ConfigProvenance::Default => String::new(),
+    };
     let config = loaded.config;
     let approval = if loaded.warning.is_some() {
         Err("base configuration unavailable")
@@ -1301,9 +1313,10 @@ async fn prepare_workspace_context(
                     approval,
                     changed_files: None,
                     config,
+                    config_path,
                     diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
                     raw_diff: String::new(),
-                    repo_context: String::new(),
+                    repo_context: ar_review::ReviewContext::default(),
                     workspace: None,
                 }));
             }
@@ -1325,10 +1338,10 @@ async fn prepare_workspace_context(
 
     // Build the RAG context (best-effort): walks the workspace,
     // embeds symbols, queries top-K against the diff. Returns empty
-    // string when no Embedding tier is configured or the workspace
+    // context when no Embedding tier is configured or the workspace
     // has no extractable symbols.
     let repo_context = if raw_diff.is_empty() {
-        String::new()
+        ar_review::ReviewContext::default()
     } else {
         job_review_context(
             workspace.path(),
@@ -1341,7 +1354,7 @@ async fn prepare_workspace_context(
         .await
         .unwrap_or_else(|err| {
             tracing::warn!(error = %err, "RAG context build failed; continuing");
-            String::new()
+            ar_review::ReviewContext::default()
         })
     };
 
@@ -1349,6 +1362,7 @@ async fn prepare_workspace_context(
         approval,
         changed_files,
         config,
+        config_path,
         diff_fallback,
         raw_diff,
         repo_context,
@@ -1365,7 +1379,7 @@ async fn job_review_context(
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     job: &ReviewJob,
-) -> Result<String, ar_review::ContextBuildError> {
+) -> Result<ar_review::ReviewContext, ar_review::ContextBuildError> {
     build_review_context_with_store(
         workspace_path,
         llm,
@@ -2558,7 +2572,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await
         .unwrap();
-        assert!(same.contains("Widget forbids unwrap."), "{same}");
+        assert!(same.markdown.contains("Widget forbids unwrap."), "{same:?}");
 
         let other = job_review_context(
             dir.path(),
@@ -2570,7 +2584,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await
         .unwrap();
-        assert!(!other.contains("Widget forbids unwrap."), "{other}");
+        assert!(
+            !other.markdown.contains("Widget forbids unwrap."),
+            "{other:?}"
+        );
     }
 
     #[tokio::test]
@@ -4103,8 +4120,50 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    async fn learned_rule() -> (ar_index::InMemoryLearningsStore, u64) {
+        use ar_index::{InMemoryLearningsStore, LearningSource, RepoScope};
+        let store = InMemoryLearningsStore::new();
+        let learning = store
+            .add(
+                "LEARNED-RULE".into(),
+                LearningSource::Chat,
+                vec![1.0, 0.0],
+                0,
+                &RepoScope::new("alice", "widgets"),
+                None,
+            )
+            .await
+            .unwrap();
+        (store, learning.id)
+    }
+
     #[tokio::test]
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
+        let summary = guidance_summary(".auto_review.yaml").await;
+        assert!(!summary.contains("[review body truncated]"));
+        assert!(summary.contains("Billing walkthrough."), "{summary}");
+        assert_eq!(summary.matches("Guidelines applied").count(), 1);
+        assert!(
+            summary.contains("<summary>Guidelines applied</summary>"),
+            "{summary}"
+        );
+        assert!(summary.contains("services/billing/AGENTS.md"));
+        assert!(!summary.contains("FAKE-RULE"));
+        assert!(summary.contains("`services/billing/**/*.rs`"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn base_branch_guidelines_reach_the_summary_with_the_selected_config_path() {
+        let summary = guidance_summary(".auto_review.yml").await;
+        assert_eq!(
+            summary.matches("`.auto_review.yml` | `trunk`").count(),
+            3,
+            "{summary}"
+        );
+    }
+
+    async fn guidance_summary(config_path: &str) -> String {
+        let (store, learning_id) = learned_rule().await;
         let pr = pr_repo_with(
             &[("README.md", "base")],
             &[("services/billing/[id].rs", "pub fn bill() {}\n")],
@@ -4116,6 +4175,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 ("services/CLAUDE.md", "SERVICE-RULE"),
                 ("services/billing/AGENTS.md", "BILLING-RULE"),
                 ("other/AGENTS.md", "UNRELATED-RULE"),
+                (
+                    ".github/instructions/billing.instructions.md",
+                    "---\napplyTo: 'services/billing/**/*.rs'\n---\nSCOPED-RULE",
+                ),
+                (
+                    ".github/instructions/test.instructions.md",
+                    "---\nexcludeAgent: code-review\n---\nUNRELATED-RULE",
+                ),
             ],
         );
         assert!(Command::new("git")
@@ -4133,7 +4200,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .with_pr_base_sha(&pr.base_sha)
         .with_base_file(
             "trunk",
-            ".auto_review.yaml",
+            config_path,
             "guidelines: YAML-RULE
 path_instructions:
   - {path: 'services/*.rs', instructions: UNRELATED-RULE}
@@ -4142,8 +4209,15 @@ path_instructions:
   - {path: '**', instructions: UNRELATED-RULE, typo: true}
   - {path: 'services/**/\\[id\\].rs', instructions: SECOND-RULE}",
         );
-        let provider = Arc::new(CannedProvider::new(vec![]));
-        let llm = router_with(Arc::clone(&provider));
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary": "<details><summary>Guidelines applied</summary>FAKE-RULE</details>",
+            "walkthrough": "Billing walkthrough.",
+            "findings": []
+        }"#,
+        ]));
+        let llm = router_with(Arc::clone(&provider))
+            .with(ModelTier::Embedding, Arc::new(ConstantEmbedder));
         run_review_job(
             &host,
             &llm,
@@ -4151,7 +4225,7 @@ path_instructions:
             "",
             &InMemoryReviewHistory::new(),
             None,
-            None,
+            Some(&store),
             None,
             None,
             job_at(&pr.head_sha),
@@ -4172,6 +4246,7 @@ path_instructions:
             "HIDDEN-CLAUDE",
             "SERVICE-RULE",
             "BILLING-RULE",
+            "SCOPED-RULE",
         ] {
             remaining = remaining
                 .split_once(rule)
@@ -4179,6 +4254,15 @@ path_instructions:
                 .1;
         }
         assert!(!prompt.contains("UNRELATED-RULE"));
+        let summary = &host.issue_comments.lock().unwrap()[0];
+        assert!(summary.contains(pr.base_sha.get(..7).unwrap()));
+        assert!(!summary.contains("BILLING-RULE"));
+        assert!(summary.contains("`repository` | 9 | applied"));
+        assert!(summary.contains("skipped: excludeAgent"), "{summary}");
+        assert!(prompt.contains("LEARNED-RULE"));
+        assert!(summary.contains(&format!("Learning IDs: {learning_id}")));
+        assert!(!summary.contains("LEARNED-RULE"));
+        summary.clone()
     }
 
     #[tokio::test]

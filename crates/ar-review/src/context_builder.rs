@@ -4,7 +4,7 @@
 
 use crate::diff::cap_for_embed;
 use crate::ignored::withhold_credential_hunks;
-use crate::rag_context::format_repo_context;
+use crate::rag_context::{format_repo_context, ReviewContext};
 use ar_index::{
     embed_symbols_with_config, index_workspace, EmbedConfig, EmbedError, EmbeddedSymbol,
     InMemoryVectorStore, LearningsStore, RepoScope, ScoredLearning, ScoredSymbol, VectorStore,
@@ -32,7 +32,7 @@ pub enum ContextBuildError {
 }
 
 /// Build a markdown context block for the LLM prompt. Returns an empty
-/// string when there's nothing useful to inject (no Embedding tier
+/// context when there's nothing useful to inject (no Embedding tier
 /// configured, workspace had no extractable symbols, embedder failed
 /// gracefully). Errors only on hard failures.
 ///
@@ -56,7 +56,7 @@ pub async fn build_review_context(
     learnings: Option<&dyn LearningsStore>,
     scope: &RepoScope,
     top_k: usize,
-) -> Result<String, ContextBuildError> {
+) -> Result<ReviewContext, ContextBuildError> {
     build_review_context_with_store(workspace_path, router, diff, learnings, scope, top_k, None)
         .await
 }
@@ -83,15 +83,15 @@ pub async fn build_review_context_with_store(
     scope: &RepoScope,
     top_k: usize,
     vector_store: Option<&dyn VectorStore>,
-) -> Result<String, ContextBuildError> {
+) -> Result<ReviewContext, ContextBuildError> {
     // No Embedding tier ⇒ no RAG, return empty.
     if router.provider(ModelTier::Embedding).is_err() {
-        return Ok(String::new());
+        return Ok(ReviewContext::default());
     }
 
     let symbols = index_workspace(workspace_path)?;
     if symbols.is_empty() && learnings.is_none() {
-        return Ok(String::new());
+        return Ok(ReviewContext::default());
     }
 
     // Read each touched file's contents into a map for the embedder.
@@ -134,11 +134,11 @@ pub async fn build_review_context_with_store(
         Ok(mut vecs) => vecs.pop().unwrap_or_default(),
         Err(err) => {
             tracing::warn!(error = %err, "diff embedding failed; skipping RAG context");
-            return Ok(String::new());
+            return Ok(ReviewContext::default());
         }
     };
     if query_vec.is_empty() {
-        return Ok(String::new());
+        return Ok(ReviewContext::default());
     }
 
     let scored_symbols = embed_and_query_symbols(
@@ -469,7 +469,7 @@ mod tests {
             .await
             .expect("build review context");
 
-        assert!(context.contains("example"));
+        assert!(context.markdown.contains("example"));
         let requests = embedder.seen.lock().expect("recorded embedding requests");
         assert!(!requests
             .iter()
@@ -535,11 +535,11 @@ mod tests {
             .await
             .expect("review context");
             assert!(
-                context.contains(marker),
+                context.markdown.contains(marker),
                 "{scope} should include its own snippet"
             );
             assert!(
-                !context.contains(other),
+                !context.markdown.contains(other),
                 "{scope} should exclude other snippets"
             );
             assert_eq!(
@@ -569,7 +569,7 @@ mod tests {
         let result = build_review_context(dir.path(), &router, "diff", None, &scope(), 5)
             .await
             .expect("ok");
-        assert!(result.is_empty());
+        assert!(result.markdown.is_empty());
     }
 
     #[tokio::test]
@@ -600,7 +600,7 @@ mod tests {
         let result = build_review_context(dir.path(), &router, "diff", None, &scope(), 5)
             .await
             .expect("ok");
-        assert!(result.is_empty());
+        assert!(result.markdown.is_empty());
     }
 
     #[tokio::test]
@@ -695,12 +695,18 @@ mod tests {
         )
         .await
         .expect("ok");
-        assert!(!for_b.contains("Repo A forbids unwrap."), "{for_b}");
+        assert!(
+            !for_b.markdown.contains("Repo A forbids unwrap."),
+            "{for_b:?}"
+        );
 
         let for_a = build_review_context(dir.path(), &router, diff, Some(&store), &repo_a, 3)
             .await
             .expect("ok");
-        assert!(for_a.contains("Repo A forbids unwrap."), "{for_a}");
+        assert!(
+            for_a.markdown.contains("Repo A forbids unwrap."),
+            "{for_a:?}"
+        );
     }
 
     #[tokio::test]
@@ -916,8 +922,8 @@ mod tests {
             .await
             .expect("ok");
         // Markdown should contain the formatted-context section header.
-        assert!(result.contains("Similar code in this repo"));
-        assert!(result.contains("**foo**"));
+        assert!(result.markdown.contains("Similar code in this repo"));
+        assert!(result.markdown.contains("**foo**"));
     }
 
     #[cfg(unix)]
@@ -941,8 +947,10 @@ mod tests {
             .expect("repository context");
 
         assert!(
-            result.contains("pub fn native_fixture() { let _ = 42; }"),
-            "expected the native source snippet in repository context: {result}"
+            result
+                .markdown
+                .contains("pub fn native_fixture() { let _ = 42; }"),
+            "expected the native source snippet in repository context: {result:?}"
         );
     }
 }
