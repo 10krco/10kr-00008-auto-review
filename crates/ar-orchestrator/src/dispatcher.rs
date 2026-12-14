@@ -769,7 +769,7 @@ struct WorkspacePrepOutput {
     /// will refetch and likely also fail consistently).
     raw_diff: String,
     /// Rendered RAG context; empty when none could be built.
-    repo_context: String,
+    repo_context: ar_review::ReviewContext,
     /// Held by the orchestrator until the review pipeline finishes
     /// so the agentic verifier (when enabled) can inspect the
     /// cloned working tree. `None` when cloning the head failed.
@@ -1303,7 +1303,7 @@ async fn prepare_workspace_context(
                     config,
                     diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
                     raw_diff: String::new(),
-                    repo_context: String::new(),
+                    repo_context: ar_review::ReviewContext::default(),
                     workspace: None,
                 }));
             }
@@ -1325,10 +1325,10 @@ async fn prepare_workspace_context(
 
     // Build the RAG context (best-effort): walks the workspace,
     // embeds symbols, queries top-K against the diff. Returns empty
-    // string when no Embedding tier is configured or the workspace
+    // context when no Embedding tier is configured or the workspace
     // has no extractable symbols.
     let repo_context = if raw_diff.is_empty() {
-        String::new()
+        ar_review::ReviewContext::default()
     } else {
         job_review_context(
             workspace.path(),
@@ -1341,7 +1341,7 @@ async fn prepare_workspace_context(
         .await
         .unwrap_or_else(|err| {
             tracing::warn!(error = %err, "RAG context build failed; continuing");
-            String::new()
+            ar_review::ReviewContext::default()
         })
     };
 
@@ -1365,7 +1365,7 @@ async fn job_review_context(
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     job: &ReviewJob,
-) -> Result<String, ar_review::ContextBuildError> {
+) -> Result<ar_review::ReviewContext, ar_review::ContextBuildError> {
     build_review_context_with_store(
         workspace_path,
         llm,
@@ -2558,7 +2558,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await
         .unwrap();
-        assert!(same.contains("Widget forbids unwrap."), "{same}");
+        assert!(same.markdown.contains("Widget forbids unwrap."), "{same:?}");
 
         let other = job_review_context(
             dir.path(),
@@ -2570,7 +2570,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await
         .unwrap();
-        assert!(!other.contains("Widget forbids unwrap."), "{other}");
+        assert!(
+            !other.markdown.contains("Widget forbids unwrap."),
+            "{other:?}"
+        );
     }
 
     #[tokio::test]
@@ -4103,8 +4106,26 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    async fn learned_rule() -> (ar_index::InMemoryLearningsStore, u64) {
+        use ar_index::{InMemoryLearningsStore, LearningSource, RepoScope};
+        let store = InMemoryLearningsStore::new();
+        let learning = store
+            .add(
+                "LEARNED-RULE".into(),
+                LearningSource::Chat,
+                vec![1.0, 0.0],
+                0,
+                &RepoScope::new("alice", "widgets"),
+                None,
+            )
+            .await
+            .unwrap();
+        (store, learning.id)
+    }
+
     #[tokio::test]
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
+        let (store, learning_id) = learned_rule().await;
         let pr = pr_repo_with(
             &[("README.md", "base")],
             &[("services/billing/[id].rs", "pub fn bill() {}\n")],
@@ -4116,6 +4137,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 ("services/CLAUDE.md", "SERVICE-RULE"),
                 ("services/billing/AGENTS.md", "BILLING-RULE"),
                 ("other/AGENTS.md", "UNRELATED-RULE"),
+                (
+                    ".github/instructions/test.instructions.md",
+                    "---\nexcludeAgent: code-review\n---\nUNRELATED-RULE",
+                ),
             ],
         );
         assert!(Command::new("git")
@@ -4143,7 +4168,8 @@ path_instructions:
   - {path: 'services/**/\\[id\\].rs', instructions: SECOND-RULE}",
         );
         let provider = Arc::new(CannedProvider::new(vec![]));
-        let llm = router_with(Arc::clone(&provider));
+        let llm = router_with(Arc::clone(&provider))
+            .with(ModelTier::Embedding, Arc::new(ConstantEmbedder));
         run_review_job(
             &host,
             &llm,
@@ -4151,7 +4177,7 @@ path_instructions:
             "",
             &InMemoryReviewHistory::new(),
             None,
-            None,
+            Some(&store),
             None,
             None,
             job_at(&pr.head_sha),
@@ -4179,6 +4205,20 @@ path_instructions:
                 .1;
         }
         assert!(!prompt.contains("UNRELATED-RULE"));
+        let summary = &host.issue_comments.lock().unwrap()[0];
+        assert!(
+            summary.contains("<summary>Guidelines applied</summary>"),
+            "{summary}"
+        );
+        assert!(summary.contains("services/billing/AGENTS.md"));
+        assert!(summary.contains(pr.base_sha.get(..7).unwrap()));
+        assert!(summary.contains(".auto_review.yaml"));
+        assert!(!summary.contains("BILLING-RULE"));
+        assert!(summary.contains("`repository` | 9 | applied"));
+        assert!(summary.contains("skipped: excludeAgent"), "{summary}");
+        assert!(prompt.contains("LEARNED-RULE"));
+        assert!(summary.contains(&format!("Learning IDs: {learning_id}")));
+        assert!(!summary.contains("LEARNED-RULE"));
     }
 
     #[tokio::test]

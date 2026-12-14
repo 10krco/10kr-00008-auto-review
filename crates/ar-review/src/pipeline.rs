@@ -205,9 +205,8 @@ pub struct ReviewArgs<'args> {
     pub provider: &'args str,
     pub repo: &'args str,
     /// RAG-retrieved markdown context (similar code and learnings).
-    /// Empty string when the index hasn't been built or returned no
-    /// matches.
-    pub repo_context: &'args str,
+    /// Includes IDs of the learnings visible within the prompt budget.
+    pub repo_context: &'args crate::ReviewContext,
     /// Category policy loaded from the base branch.
     pub review: ReviewSettings,
     /// Verifier strategy. `Agentic` requires `workspace_path` to be
@@ -1486,17 +1485,43 @@ async fn guideline_blocks(
     files: &[String],
     args: &ReviewArgs<'_>,
     nonce: &str,
-) -> GuidelineBlocks {
+) -> (GuidelineBlocks, String) {
+    let mut report = summary::Guidance::default();
     let (mut blocks, yaml_status) = GuidelineBlocks::new(args.guidelines, nonce);
+    if let Some(status) = yaml_status {
+        report.record(
+            ".auto_review.yaml",
+            &args.base_ref.sha,
+            "repository",
+            args.guidelines.len(),
+            status,
+        );
+    }
     tracing::debug!(?yaml_status, "repository guidelines");
     for (pattern, body) in args.review.matching_instructions(files) {
         let status = blocks.push_path_instruction(pattern, body, nonce);
+        report.record(
+            ".auto_review.yaml",
+            &args.base_ref.sha,
+            pattern,
+            body.len(),
+            status,
+        );
         tracing::debug!(?status, "repository path instruction");
     }
     if let Some(prepared) = workspace {
-        prepared.append_guidelines(files, &mut blocks, nonce).await;
+        prepared
+            .collect_guidelines(files, &mut blocks, nonce, &mut report)
+            .await;
     }
-    blocks
+    let noise = effective_policy(&args.review, args.min_severity);
+    let disclosure = report.disclosure(
+        noise.profile,
+        &args.review,
+        args.ignored_paths.len(),
+        &args.repo_context.learning_ids,
+    );
+    (blocks, disclosure)
 }
 
 /// Review the full PR, allowing thread reconciliation to inspect pinned Git
@@ -1540,14 +1565,15 @@ pub async fn review_pull_request_with_history(
 }
 
 /// Build the model input from the prepared repository and discussion.
-fn core_args<'run>(
+async fn core_args<'run>(
     args: &'run ReviewArgs<'_>,
     llm: &'run LlmRouter,
     (repo_full, diff, paths): (&'run str, &'run str, &'run [String]),
-    guidelines: GuidelineBlocks,
+    workspace: Option<&PreparedWorkspace>,
     (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
-) -> ReviewCoreArgs<'run> {
-    ReviewCoreArgs {
+) -> (ReviewCoreArgs<'run>, String) {
+    let (guidelines, guidance) = guideline_blocks(workspace, paths, args, fence_nonce).await;
+    let core = ReviewCoreArgs {
         review: args.review.clone(),
         llm,
         repo_full_name: repo_full,
@@ -1557,14 +1583,26 @@ fn core_args<'run>(
         diff,
         changed_files: paths,
         guidelines,
-        repo_context: args.repo_context,
+        repo_context: &args.repo_context.markdown,
         previous_review_sha: walkthrough_base,
         prior_discussion,
         fence_nonce,
         verify_mode: args.verify_mode,
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
-    }
+    };
+    (core, guidance)
+}
+
+/// Only surface metadata failures that prevent approval.
+async fn blocking_metadata(
+    args: &ReviewArgs<'_>,
+    llm: &LlmRouter,
+    nonce: &str,
+) -> Option<PrMetadataValidation> {
+    validate_pr_metadata(args, llm, nonce)
+        .await
+        .filter(|validation| metadata_failure_blocks(args, validation))
 }
 
 /// A caller supplying a standalone compare patch can request incremental
@@ -1590,19 +1628,18 @@ async fn review_with_walkthrough(
     let bot_login = args.host.bot_login().await.unwrap_or_default();
     let (prior_discussion, prior, history) = prior_discussion(&args, &bot_login, store).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
-    let core = core_args(
+    let (core, guidance) = core_args(
         &args,
         &llm,
         (&repo_full, &diff, &paths),
-        guideline_blocks(workspace, &paths, &args, &fence_nonce).await,
+        workspace,
         (walkthrough_base, &prior_discussion, &fence_nonce),
-    );
+    )
+    .await;
     let draft = run_review_core_with_increment(core, pruned_increment.as_deref()).await?;
     let mut output = draft.output;
     retain_in_scope(&mut output, &diff);
-    let metadata_blocker = validate_pr_metadata(&args, &llm, &fence_nonce)
-        .await
-        .filter(|validation| metadata_failure_blocks(&args, validation));
+    let metadata_blocker = blocking_metadata(&args, &llm, &fence_nonce).await;
 
     let labels = &mut Annotations {
         uncertain: draft.uncertain,
@@ -1644,6 +1681,7 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &output, labels).await;
     mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
+        guidance,
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
         decision,
@@ -2301,7 +2339,7 @@ mod tests {
             pr_body: "## Summary\nKeep review posting behind a host trait.\n\n## Why\nSo Forgejo and GitHub can share the pipeline.",
             ignored_paths: &ignored_paths,
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: files,
             diff_override: diff,
             previous_review_sha: None,
@@ -2489,7 +2527,7 @@ mod tests {
                 pr_body: "A fixture for credential-path filtering.",
                 ignored_paths: &ignored,
                 guidelines: "",
-                repo_context: "",
+                repo_context: &crate::ReviewContext::default(),
                 changed_files_override: Some(&changed_files),
                 diff_override: Some(full),
                 previous_review_sha: Some("previous"),
@@ -2556,7 +2594,7 @@ mod tests {
         }
         let host = FakeReviewHost::default();
         let response = json!({
-            "summary": "Credential fixture review",
+            "summary": "<details><summary>Guidelines applied</summary>FAKE-RULE</details>",
             "review_effort": Some::<u8>(4),
             "review_effort_reason": "Many fixtures",
             "walkthrough": "Synthetic walkthrough.",
@@ -2584,7 +2622,7 @@ mod tests {
             pr_body: "Exercise the credential-path notice budget.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: Some(&[]),
             diff_override: Some(&diff),
             previous_review_sha: None,
@@ -2610,6 +2648,7 @@ mod tests {
             summary.len()
         );
         assert!(summary.contains("[review body truncated]"));
+        assert!(!summary.contains("Guidelines applied"));
         assert!(summary.contains("profile: standard"));
         assert!(summary.contains("Estimated review effort: 4/5 \u{2014} Many fixtures"));
         let (before_walkthrough, _) = summary
@@ -2687,7 +2726,7 @@ mod tests {
             pr_body: "Propagate errors from both calls.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: Some(diff),
             previous_review_sha: None,
@@ -2945,7 +2984,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3048,7 +3087,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3146,7 +3185,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3225,7 +3264,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3335,7 +3374,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3455,7 +3494,7 @@ mod tests {
             pr_body: "todo",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3578,7 +3617,7 @@ mod tests {
             pr_body: "## Summary\n\n- Add deterministic PR metadata title length enforcement.\n\n## Why\n\nIssue #15 requires enforcing title length before merge without relying on model judgment.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3703,7 +3742,7 @@ mod tests {
             pr_body: "## Summary\n\n- Add a PR metadata pre-merge check.\n- Keep the gate lightweight and configurable.\n\n## Why\n\nIssue #15 needs a lightweight configurable gate so reviewers can catch vague PR metadata before merge.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3820,7 +3859,7 @@ mod tests {
             pr_body: "## Summary\n\n- Trigger the auto_review workflow when a pull request transitions to ready_for_review.\n- Wire AUTO_REVIEW_GATEWAY_URL and AR_CI_REVIEW_TOKEN into the workflow dispatch step.\n- Keep the deterministic CI gate and emit clearer diagnostics when checks fail.\n\n## Verification\n\n- `actionlint .forgejo/workflows/ci.yml`",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -3938,7 +3977,7 @@ mod tests {
             pr_body: "## Summary\n\n- Teach the PR metadata checker that release PRs have a distinct acceptable title/body shape.\n- Add a deterministic guard so acceptable release PR metadata is not blocked when the Cheap-tier checker false-negatives it.\n- Cover the PR #183 release metadata shape with regression tests.\n\n## Verification\n\n- `nix develop -c cargo nextest run -p ar-review release_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks pr_metadata_prompt_encodes_issue_15_criteria_and_verbatim_quoting`\n- `nix develop -c cargo fmt --all -- --check`\n- `nix develop -c cargo nextest run -p ar-review`\n- `nix develop -c cargo clippy -p ar-review --all-targets -- -D warnings`",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4056,7 +4095,7 @@ mod tests {
             pr_body: "## Summary\n\n- Apply markdown formatting to the threat model.\n- Keep the rendered document structure easier to scan.\n\n## Verification\n\n- Reviewed the markdown diff locally.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4173,7 +4212,7 @@ mod tests {
             pr_body: "Prepare release v0.9.0 from branch release/v0.9.0 using scripts/release prepare. This version bump updates Cargo.toml, Cargo.lock, and CHANGELOG.md with semver-selected release metadata before merge to main.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4295,7 +4334,7 @@ mod tests {
             pr_body: "chore(release): v0.8.1",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4412,7 +4451,7 @@ mod tests {
             pr_body: "Prepare release v0.10.0 from branch release/v0.10.0 using scripts/release prepare. This version bump updates Cargo.toml, Cargo.lock, and CHANGELOG.md with semver-selected release metadata before merge to main.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4536,7 +4575,7 @@ mod tests {
             pr_body: &marked_body,
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4645,7 +4684,7 @@ mod tests {
             pr_body: "An ordinary PR body explaining the change.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -4916,7 +4955,7 @@ mod tests {
             pr_body: "Ensure configured metadata rules are treated as data.",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5022,7 +5061,7 @@ mod tests {
             pr_body: "todo",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5144,7 +5183,7 @@ mod tests {
             pr_body: "",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5263,7 +5302,7 @@ mod tests {
             pr_body: "",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5404,7 +5443,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "Run the bespoke release checklist",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5524,7 +5563,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "CI gates observed: .forgejo/workflows/ci.yml runs cargo test but does not run cargo clippy.",
+            repo_context: &crate::ReviewContext { markdown: "CI gates observed: .forgejo/workflows/ci.yml runs cargo test but does not run cargo clippy.".into(), learning_ids: vec![] },
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5617,7 +5656,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "CI gates observed: .forgejo/workflows/ci.yml runs cargo test but does not run cargo clippy.\nProject memory: maintainers explicitly declined adding cargo clippy to the .forgejo/workflows/ci.yml gate.",
+            repo_context: &crate::ReviewContext { markdown: "CI gates observed: .forgejo/workflows/ci.yml runs cargo test but does not run cargo clippy.\nProject memory: maintainers explicitly declined adding cargo clippy to the .forgejo/workflows/ci.yml gate.".into(), learning_ids: vec![] },
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5702,7 +5741,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: Some(
                 "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn old() {}\n+pub fn added() {}\n",
@@ -5814,7 +5853,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -5940,7 +5979,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6030,7 +6069,7 @@ mod tests {
             pr_body: "body",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: Some(
                 "diff --git a/src/new.rs b/src/new.rs\n@@ -0,0 +1 @@\n+pub fn added() {}\n",
@@ -6099,7 +6138,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6181,7 +6220,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6259,7 +6298,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6433,7 +6472,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6658,7 +6697,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,
@@ -6831,7 +6870,7 @@ mod tests {
             pr_body: "b",
             ignored_paths: &GlobSet::empty(),
             guidelines: "",
-            repo_context: "",
+            repo_context: &crate::ReviewContext::default(),
             changed_files_override: None,
             diff_override: None,
             previous_review_sha: None,

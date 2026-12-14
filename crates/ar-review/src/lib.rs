@@ -65,7 +65,7 @@ pub use crate::{
         review_pull_request, review_pull_request_with_history, review_pull_request_with_increment,
         review_pull_request_with_workspace, ReviewArgs, ReviewOutcome, VerifyMode,
     },
-    rag_context::format_repo_context,
+    rag_context::{format_repo_context, ReviewContext},
     review_core::{run_review_core, ReviewCoreArgs, ReviewDraft},
     triage::{classify, pr_is_skippable, FileClass},
     trusted_files::{load_repo_config_from_base, BaseRef, LoadedRepoConfig},

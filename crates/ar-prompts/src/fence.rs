@@ -67,7 +67,7 @@ pub fn fence_untrusted(
 ) -> String {
     let safe_label = sanitize_marker_field(label);
     let safe_nonce = sanitize_marker_field(nonce);
-    let body = neutralize_marker_prefix(&sanitize_untrusted_text(text));
+    let body = normalized_body(text);
 
     let mut out = String::with_capacity(body.len().min(cap).saturating_add(256));
     out.push_str(FENCE_MARKER_PREFIX);
@@ -195,6 +195,13 @@ fn push_capped(out: &mut String, text: &str, max_bytes: usize, marker: &str) {
     }
     out.push_str(text.get(..cut).unwrap_or_default());
     out.push_str(marker);
+}
+
+/// Text measured against the prompt budget after normalizing a fence body.
+#[inline]
+#[must_use = "the normalized body determines prompt length"]
+pub fn normalized_body(text: &str) -> String {
+    neutralize_marker_prefix(&sanitize_untrusted_text(text))
 }
 
 #[cfg(test)]

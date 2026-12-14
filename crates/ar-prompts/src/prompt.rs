@@ -31,7 +31,7 @@ const GUIDELINES_MAX_BYTES: usize = 8_192;
     reason = "byte caps in this module are written in decimal (8_192, 512); 16_384 keeps the \
               16 KiB cap comparable with them, where 0x4000 would not"
 )]
-const REPO_CONTEXT_MAX_BYTES: usize = 16_384;
+pub const REPO_CONTEXT_MAX_BYTES: usize = 16_384;
 
 /// Cap on prior PR discussion context. Existing conversation is reviewer
 /// signal for avoiding duplicate feedback, but it must not crowd out the diff.

@@ -175,7 +175,11 @@ pub fn scoped_instructions<'file>(
 }
 
 /// REVIEW.md alone omits test, example and vendored subtrees.
-fn excluded_review(path: &str) -> bool {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared by selection and reporting"
+)]
+pub(crate) fn excluded_review(path: &str) -> bool {
     const EXCLUDED: &[&str] = &[
         "test",
         "tests",

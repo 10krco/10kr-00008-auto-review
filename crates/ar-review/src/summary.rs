@@ -1,5 +1,6 @@
 //! Bound the rendered Markdown while preserving complete findings.
 use crate::approval::{Decision, Mode};
+use crate::config::ReviewSettings;
 use crate::diff::char_boundary_prefix;
 use crate::mapping::{render_body, MappedFindings, PublishedFindings};
 use crate::noise::Suppressed;
@@ -62,6 +63,106 @@ pub(crate) enum Inventory {
     PossiblyCapped,
 }
 
+/// Bound source rows before retaining paths from a large tree.
+#[derive(Default)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared by workspace and pipeline"
+)]
+pub(crate) struct Guidance {
+    /// Rows that did not fit.
+    omitted: usize,
+    /// Complete Markdown rows in prompt order.
+    rows: String,
+}
+
+impl Guidance {
+    /// Render repository choices and provenance independently of model output.
+    pub(crate) fn disclosure(
+        &self,
+        profile: &str,
+        review: &ReviewSettings,
+        ignored: usize,
+        ids: &[u64],
+    ) -> String {
+        let defaults = ReviewSettings::default();
+        let categories = ar_prompts::FindingCategory::ALL;
+        if self.rows.is_empty()
+            && self.omitted == 0
+            && ignored == 0
+            && ids.is_empty()
+            && review.profile() == defaults.profile()
+            && categories
+                .iter()
+                .all(|&category| review.suppresses(category) == defaults.suppresses(category))
+        {
+            return String::new();
+        }
+        let exclusions = categories
+            .into_iter()
+            .filter(|&category| review.suppresses(category))
+            .map(ar_prompts::FindingCategory::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suppressed = if exclusions.is_empty() {
+            "none"
+        } else {
+            &exclusions
+        };
+        let mut body = format!("\n\n<details><summary>Guidelines applied</summary>\n\nProfile: {profile} · Suppressed categories: {suppressed} · `ignored_paths` patterns: {ignored}\n");
+        if !ids.is_empty() {
+            let learning_ids = ids
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if writeln!(body, "\nLearning IDs: {learning_ids}").is_err() {
+                return String::new();
+            }
+        }
+        if !self.rows.is_empty() {
+            body.push_str(
+                "\n| Source | Base | Scope | Bytes | Status |\n| --- | --- | --- | ---: | --- |\n",
+            );
+            body.push_str(&self.rows);
+        }
+        if self.omitted > 0 && writeln!(body, "\n{} more sources omitted", self.omitted).is_err() {
+            return String::new();
+        }
+        body.push_str("\n</details>");
+        body
+    }
+
+    /// Record the actual result of adding a block, without its text.
+    pub(crate) fn record(
+        &mut self,
+        path: &str,
+        sha: &str,
+        scope: &str,
+        bytes: usize,
+        status: ar_prompts::GuidelineStatus,
+    ) {
+        use ar_prompts::GuidelineStatus;
+        let outcome = match status {
+            GuidelineStatus::Applied => "applied".to_owned(),
+            GuidelineStatus::Truncated => "truncated".to_owned(),
+            GuidelineStatus::TooLarge => "skipped: too large".to_owned(),
+            GuidelineStatus::OverBudget => "skipped: budget".to_owned(),
+            GuidelineStatus::Skipped(reason) => format!("skipped: {reason}"),
+            _ => "unknown".to_owned(),
+        };
+        let source = file_cell(path);
+        let base = file_cell(sha.get(..7).unwrap_or(sha));
+        let area = file_cell(scope);
+        let row = format!("| {source} | {base} | {area} | {bytes} | {outcome} |\n");
+        if self.rows.len().saturating_add(row.len()) <= 7 * 1024 {
+            self.rows.push_str(&row);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
+}
+
 /// Trusted policy and review receipt, before any model prose.
 #[expect(clippy::pub_with_shorthand, reason = "constructed by the pipeline")]
 pub(crate) struct Header<'review> {
@@ -69,6 +170,8 @@ pub(crate) struct Header<'review> {
     pub decision: Decision,
     /// Full inventory or just the comparison patch.
     pub files: Vec<&'review ChangedFile>,
+    /// Bounded provenance for the prompt.
+    pub guidance: String,
     /// Completeness of the displayed file list.
     pub inventory: Inventory,
     /// A failed metadata check blocks the review.
@@ -330,7 +433,14 @@ pub(crate) fn render(
         .saturating_sub(footer.len())
         .saturating_sub(NOTE.len())
         .saturating_sub(summary.len().max(fallback.len()));
-    let table = file_table(header, mapped.counts(), available);
+    let guidance = &header.guidance;
+    let mut remaining = available;
+    if guidance.len() <= remaining {
+        summary.push_str(guidance);
+        fallback.push_str(guidance);
+        remaining = remaining.saturating_sub(guidance.len());
+    }
+    let table = file_table(header, mapped.counts(), remaining);
     summary.push_str(&table);
     fallback.push_str(&table);
     let longest = if summary.len() >= fallback.len() {
@@ -362,8 +472,48 @@ mod tests {
     use crate::outstanding::recommendation_paragraph;
 
     #[test]
+    fn guidelines_applied_bounds_complete_rows_and_reports_settings() {
+        use ar_prompts::GuidelineStatus;
+        let mut report = super::Guidance::default();
+        let review = super::ReviewSettings::default();
+        assert_eq!(report.disclosure("standard", &review, 0, &[]), "");
+        for status in [
+            GuidelineStatus::OverBudget,
+            GuidelineStatus::Skipped("excluded dir"),
+            GuidelineStatus::TooLarge,
+            GuidelineStatus::Truncated,
+        ] {
+            report.record("dir|\n`</details>", "abcdef123", "review rules", 37, status);
+        }
+        report.record(
+            &"x".repeat(8192),
+            "abcdef123",
+            "general",
+            8,
+            GuidelineStatus::Applied,
+        );
+        let body = report.disclosure("standard", &review, 2, &[25, 8]);
+        for expected in [
+            "skipped: budget",
+            "skipped: excluded dir",
+            "skipped: too large",
+            "| 37 | truncated",
+            r"`dir\|\n\x60\x3c/details>` | `abcdef1`",
+            "1 more sources omitted",
+            "Learning IDs: 25, 8",
+            "`ignored_paths` patterns: 2",
+            "Suppressed categories: tests, documentation",
+        ] {
+            assert!(body.contains(expected), "{body}");
+        }
+        assert_eq!(body.matches("</details>").count(), 1);
+        assert!(body.ends_with("</details>"));
+    }
+
+    #[test]
     fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
         let header = Header {
+            guidance: String::new(),
             files: Vec::new(),
             inventory: Inventory::Complete,
             decision: Decision::ChangesRequested,
@@ -443,6 +593,7 @@ mod tests {
                 ..Counts::default()
             };
             let header = Header {
+                guidance: String::new(),
                 files: Vec::new(),
                 inventory: Inventory::Complete,
                 decision,
