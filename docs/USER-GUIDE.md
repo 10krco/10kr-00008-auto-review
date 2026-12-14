@@ -594,6 +594,12 @@ Set `enabled: false` to skip all lookups and omit the section.
 The reviewer also skips lookups when the base configuration cannot be read
 or parsed. A missing configuration file uses the defaults above.
 
+GitHub permits local lookups by default. On Forgejo, a team can have
+access to Pull Requests without access to Issues. Even for `Fixes #12`,
+the operator must approve sharing within the repository. For example,
+set `AR_ISSUE_SHARING='forgejo:alice/widgets>alice/widgets'` after
+confirming that PR readers may see the issues.
+
 For `Fixes team/source#12` in a PR against `alice/widgets`, the destination
 repository must enable `allow_cross_repo`. The operator must also approve
 that direction on the configured host. For example, on Forgejo set

@@ -82,6 +82,7 @@ guidelines: |
 # Cross-repository lookups could share private issue text with the model
 # and PR readers. Only repositories on this host can be referenced.
 # The operator must also approve this direction in AR_ISSUE_SHARING.
+# Forgejo requires local approval too, e.g. forgejo:alice/widgets>alice/widgets.
 linked_issues:
   enabled: true
   max_issues: 3

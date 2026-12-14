@@ -41,16 +41,20 @@ pub async fn load(args: &ReviewArgs<'_>, nonce: &str) -> LinkedIssues {
                 && target_repo.eq_ignore_ascii_case(args.repo));
         let (owner, repo) = if local {
             (args.owner, args.repo)
-        } else if policy.allow_cross_repo
-            && args.review.allows_issue_sharing(&format!(
-                "{}:{target_owner}/{target_repo}>{}/{}",
-                args.provider, args.owner, args.repo
-            ))
-        {
+        } else if policy.allow_cross_repo {
             (target_owner, target_repo)
         } else {
             continue;
         };
+        // Forgejo teams can have different Issues and Pull Requests permissions.
+        let approved = (local && args.provider == "github")
+            || args.review.allows_issue_sharing(&format!(
+                "{}:{owner}/{repo}>{}/{}",
+                args.provider, args.owner, args.repo
+            ));
+        if !approved {
+            continue;
+        }
         if !seen.insert((
             owner.to_ascii_lowercase(),
             repo.to_ascii_lowercase(),

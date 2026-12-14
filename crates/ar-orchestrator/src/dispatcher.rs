@@ -5177,17 +5177,12 @@ path_instructions:
         assert!(!out.config.is_override_approver("pr-author"));
     }
 
-    #[tokio::test]
-    async fn linked_issue_sharing_requires_matching_operator_pair() {
+    fn rerun_with_issue_sharing(test: &str, pairs: &str) -> bool {
         use std::process::Command;
-        // Keep this test's operator environment isolated from parallel reviews.
-        let pairs = "github:wrong/host>alice/widgets,forgejo:other/repo>other/dest,forgejo:team/source>alice/widgets";
+        // Keep each test's operator environment isolated from parallel reviews.
         if env::var("AR_ISSUE_SHARING").as_deref() != Ok(pairs) {
             let output = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "dispatcher::tests::linked_issue_sharing_requires_matching_operator_pair",
-                ])
+                .args(["--exact", test])
                 .env("AR_ISSUE_SHARING", pairs)
                 .output()
                 .unwrap();
@@ -5196,6 +5191,18 @@ path_instructions:
                 String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "{output:?}"
             );
+            return true;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn linked_issue_sharing_requires_matching_operator_pair() {
+        let pairs = "github:wrong/host>alice/widgets,forgejo:other/repo>other/dest,forgejo:team/source>alice/widgets";
+        if rerun_with_issue_sharing(
+            "dispatcher::tests::linked_issue_sharing_requires_matching_operator_pair",
+            pairs,
+        ) {
             return;
         }
         let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
@@ -5220,6 +5227,12 @@ path_instructions:
 
     #[tokio::test]
     async fn review_generation_includes_linked_issue_from_live_description() {
+        if rerun_with_issue_sharing(
+            "dispatcher::tests::review_generation_includes_linked_issue_from_live_description",
+            "forgejo:alice/widgets>alice/widgets",
+        ) {
+            return;
+        }
         let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
         let host = RecordingReviewHost::default().with_head_clone_url(&head.url);
         host.set_pr_head_sha(&head.sha);
@@ -5236,6 +5249,7 @@ path_instructions:
 
     #[tokio::test]
     async fn review_generation_skips_linked_issue_when_base_config_is_unavailable() {
+        if rerun_with_issue_sharing("dispatcher::tests::review_generation_skips_linked_issue_when_base_config_is_unavailable","forgejo:alice/widgets>alice/widgets") { return; }
         let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
         let host = RecordingReviewHost {
             file_error: Some("API error 500: upstream unavailable".to_owned()),
