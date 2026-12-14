@@ -16,8 +16,8 @@ use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
 use ar_llm::{ModelTier, Router as LlmRouter};
 use ar_prompts::{
-    render_review_prompt_with_increment, system_prompt, GuidelineBlocks, ReviewFinding,
-    ReviewOutput, ReviewPromptInputs, ReviewSeverity,
+    render_review_prompt_with_increment, system_prompt, GuidelineBlocks, LinkedIssues,
+    ReviewFinding, ReviewOutput, ReviewPromptInputs, ReviewSeverity,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -63,6 +63,8 @@ pub struct ReviewCoreArgs<'args> {
     /// the caller shares it with any other prompt it fences in the same run.
     pub fence_nonce: &'args str,
     pub guidelines: GuidelineBlocks,
+    /// Fenced context obtained from closing references.
+    pub linked_issues: LinkedIssues,
     pub llm: &'args LlmRouter,
     /// Operator floor inherited by the standard profile.
     pub min_severity: ReviewSeverity,
@@ -265,6 +267,7 @@ async fn generate_review(
             diff: args.diff,
             changed_files: args.changed_files,
             guidelines: args.guidelines.clone(),
+            linked_issues: args.linked_issues.clone(),
             repo_context: args.repo_context,
             previous_review_sha: args.previous_review_sha,
             prior_discussion: args.prior_discussion,
@@ -365,6 +368,7 @@ mod tests {
             guidelines: GuidelineBlocks::default(),
             repo_context: "",
             previous_review_sha: None,
+            linked_issues: LinkedIssues::default(),
             prior_discussion: "",
             fence_nonce: "0123456789abcdef",
             verify_mode: VerifyMode::Simple,

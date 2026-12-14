@@ -19,7 +19,8 @@ use anyhow::{Context as _, Result};
 use ar_llm::pricing::default_openai_price_table;
 use ar_llm::{LlmProvider as _, ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_prompts::{
-    fence_nonce, process_nonce_salt, GuidelineBlocks, ReviewFinding, ReviewOutput, ReviewSeverity,
+    fence_nonce, process_nonce_salt, GuidelineBlocks, LinkedIssues, ReviewFinding, ReviewOutput,
+    ReviewSeverity,
 };
 use ar_review::config::ReviewSettings;
 use ar_review::ignored::withhold_credential_hunks;
@@ -825,6 +826,7 @@ async fn run_one(
             previous_review_sha: None,
             guidelines: GuidelineBlocks::new(&fixture.guidelines, &nonce).0,
             repo_context: &fixture.repo_context,
+            linked_issues: LinkedIssues::default(),
             prior_discussion: "",
             fence_nonce: &nonce,
         },

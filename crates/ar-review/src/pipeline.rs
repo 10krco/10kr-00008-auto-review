@@ -12,6 +12,7 @@ use crate::error::ReviewError;
 use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
+use crate::linked_issues;
 use crate::mapping::{
     decision_line, finding_to_comment, map_review_with_evidence, PostedFinding, Posting,
     PublishedFindings,
@@ -1852,6 +1853,7 @@ async fn core_args<'run>(
         guidelines,
         repo_context: &args.repo_context.markdown,
         previous_review_sha: walkthrough_base,
+        linked_issues: linked_issues::load(args, fence_nonce).await,
         prior_discussion,
         fence_nonce,
         verify_mode: args.verify_mode,

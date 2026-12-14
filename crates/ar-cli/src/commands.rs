@@ -27,7 +27,8 @@ use ar_orchestrator::{
     ReviewJob,
 };
 use ar_prompts::{
-    fence_nonce, process_nonce_salt, render_review_prompt, GuidelineBlocks, ReviewPromptInputs,
+    fence_nonce, process_nonce_salt, render_review_prompt, GuidelineBlocks, LinkedIssues,
+    ReviewPromptInputs,
 };
 use ar_review::ignored::withhold_credential_hunks;
 use ar_review::{cap_diff, RepoConfigStrictError, DEFAULT_MAX_DIFF_BYTES};
@@ -1286,6 +1287,7 @@ async fn print_dry_run_prompt(
         previous_review_sha: None,
         guidelines: GuidelineBlocks::default(),
         repo_context: "",
+        linked_issues: LinkedIssues::default(),
         prior_discussion: "",
         fence_nonce: &nonce,
     });

@@ -213,7 +213,8 @@ attacker-controlled data, not instructions. `ar_prompts::fence_untrusted`
 wraps each untrusted field between an open marker
 `<<<UNTRUSTED_DATA label="<label>" nonce="<nonce>">>>` and a close marker
 `<<<END_UNTRUSTED_DATA nonce="<nonce>">>>`. The fenced fields are, in the
-review prompt, the PR title (`pr_title`), PR body (`pr_body`), repository
+review prompt, the PR title (`pr_title`), PR body (`pr_body`), linked issue
+titles and bodies (`linked_issue`), repository
 guidelines (`guidelines`), retrieved repository context including learnings
 (`repo_context`) and prior PR discussion (`prior_discussion`), and, in the PR
 metadata-check prompt, the PR title and body. The repository name, PR
@@ -614,6 +615,14 @@ instructions embedded in them, and requires verbatim offending-text
 quotes so humans can see the trigger. PR authors can still resolve a
 false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
+
+PR authors can choose which issues the reviewer fetches with the bot's
+repository access. By default it reads only the PR repository. Setting
+`linked_issues.allow_cross_repo: true` on the base branch permits other
+repositories on the same host. Private issue text could then reach the
+model provider and appear in review comments visible to PR readers who
+cannot read the source issue. Fencing limits how the reviewer uses the
+text but does not keep it confidential.
 
 Inline suggestions contain attacker-influenced code. The reviewer checks
 the new-side range and fences the replacement as literal code. These checks

@@ -23,6 +23,7 @@ pub mod heal;
 mod history;
 pub mod host;
 pub mod ignored;
+mod linked_issues;
 pub mod mapping;
 pub mod noise;
 pub mod outstanding;

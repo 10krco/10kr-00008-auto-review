@@ -78,6 +78,14 @@ guidelines: |
   Forbid `unwrap()` and `expect()` outside `#[cfg(test)]` modules.
   Reach for `thiserror` for library errors and `anyhow` for binaries.
 
+# Read issues named by closing keywords in the PR title or body.
+# Cross-repository lookups could share private issue text with the model
+# and PR readers. Only repositories on this host can be referenced.
+linked_issues:
+  enabled: true
+  max_issues: 3
+  allow_cross_repo: false
+
 # Add each matching rule once, after guidelines and before REVIEW.md.
 # Up to 50 repository-relative globs, each with up to 4 KiB of instructions.
 path_instructions:

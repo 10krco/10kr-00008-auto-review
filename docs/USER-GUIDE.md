@@ -566,6 +566,33 @@ The reviewer tells the model which categories to skip. If the model still
 returns those findings, the reviewer counts them by category in the review
 body and removes them before verification.
 
+### Linked issues
+
+Write `Fixes #12`, `Closes: #3` or `Resolves #7` in the PR title or body
+to give the reviewer issue context. Repeat the keyword for each issue.
+The reviewer recognizes close, closes, closed, fix, fixes, fixed, resolve,
+resolves and resolved, ignoring case. Bare numbers, issue comments, URLs
+and links made only in the GitHub sidebar are excluded.
+
+By default the reviewer tries up to three distinct references, title first.
+Missing issues, failed lookups and references to PRs count toward this limit
+and are skipped. Each issue title and body shares a 4 KiB fence in an 8 KiB
+section. The reviewer treats this text as untrusted.
+
+Set these top-level options in the base branch's `.auto_review.yaml`.
+
+```yaml
+linked_issues:
+  enabled: true
+  max_issues: 3
+  allow_cross_repo: false
+```
+
+Set `enabled: false` to skip all lookups and omit the section.
+Enabling `allow_cross_repo` also accepts `Fixes owner/repo#12` on the same
+host. Enable it only when issue text from every repository the bot can read
+may be shared with the model provider and readers of the PR review.
+
 ### Repository guidelines
 
 Open **Guidelines applied** in the review summary to see which rules reached
