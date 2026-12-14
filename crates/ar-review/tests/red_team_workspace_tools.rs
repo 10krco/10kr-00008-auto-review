@@ -1105,6 +1105,28 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn imported_local_names_are_definitions() {
+        for (path, source) in [
+            ("a.ts", "import { original as target } from './dep';"),
+            ("a.js", "import { original as target } from './dep';"),
+            ("a.tsx", "import * as target from './original';"),
+            ("a.jsx", "import target from './original';"),
+            ("b.js", "import { target } from './original';"),
+            ("b.ts", "import target = require('./original');"),
+            ("a.py", "from dep import original as target"),
+            ("a.rs", "use dep::original as target;"),
+            ("a.go", "import target \"original\""),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), format!("{source}\ntarget();")).expect("source");
+            let toolbox = Toolbox::new(dir.path());
+            assert_eq!(toolbox.find_references("target"), format!("{path}:2"));
+            assert_eq!(toolbox.find_references("original"), format!("{path}:1"));
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn script_function_expressions_prefer_the_innermost_name() {
         for path in ["app.js", "app.ts", "app.tsx"] {
             let dir = tempdir().expect("workspace");

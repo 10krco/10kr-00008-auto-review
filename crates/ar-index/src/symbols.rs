@@ -24,6 +24,7 @@ const GO_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const GO_VERIFIER: &str = "
+(import_spec name: (package_identifier) @binding)
 (method_elem name: (field_identifier) @binding)
 (type_alias name: (type_identifier) @binding)
 (parameter_declaration name: (identifier) @binding)
@@ -94,6 +95,7 @@ const RUST_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const RUST_VERIFIER: &str = "
+(use_as_clause alias: (identifier) @binding)
 (associated_type name: (type_identifier) @binding)
 (enum_variant name: (identifier) @binding)
 (field_declaration name: (field_identifier) @binding)
@@ -115,6 +117,8 @@ const TS_QUERY_SOURCE: &str = "
 const TS_VERIFIER: &str = "
 (class name: (type_identifier) @name) @struct
 (generator_function_declaration name: (identifier) @name) @function
+(import_require_clause (identifier) @binding)
+(import_alias . (identifier) @binding)
 (abstract_method_signature name: (property_identifier) @binding)
 (property_signature name: (property_identifier) @binding)
 (enum_body name: (property_identifier) @binding)
@@ -123,6 +127,10 @@ const TS_VERIFIER: &str = "
 (optional_parameter pattern: (identifier) @binding)
 (function_expression name: (identifier) @name) @function
 (generator_function name: (identifier) @name) @function
+(import_clause (identifier) @binding)
+(namespace_import (identifier) @binding)
+(import_specifier alias: (identifier) @binding)
+(import_specifier name: (identifier) @binding !alias)
 (arrow_function parameter: (identifier) @binding)
 (public_field_definition name: (property_identifier) @binding)
 (variable_declarator name: (identifier) @binding)
@@ -441,6 +449,10 @@ fn javascript_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractErro
 (formal_parameters (rest_pattern (identifier) @binding))
 (function_expression name: (identifier) @name) @function
 (generator_function name: (identifier) @name) @function
+(import_clause (identifier) @binding)
+(namespace_import (identifier) @binding)
+(import_specifier alias: (identifier) @binding)
+(import_specifier name: (identifier) @binding !alias)
 (arrow_function parameter: (identifier) @binding)
 (variable_declarator name: (identifier) @binding)
 (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
