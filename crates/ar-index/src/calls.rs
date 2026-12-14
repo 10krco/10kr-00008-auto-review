@@ -1,6 +1,6 @@
 //! Syntactic calls, without type inference or dynamic dispatch resolution.
 
-use crate::symbols::{grammar_for_path, parse, visit_symbols, ExtractError};
+use crate::symbols::{grammar_for_path, parse, visit_symbols, ExtractError, QueryPurpose};
 use alloc::sync::Arc;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
@@ -63,9 +63,14 @@ pub fn extract_call_sites_for_path(
     // identifier and sweep nested symbol ranges once, outermost first.
     identifiers.sort_unstable_by_key(Node::start_byte);
     let mut ranges = Vec::new();
-    visit_symbols(source, tree.root_node(), load_query()?, |symbol, span| {
-        ranges.push((span, symbol));
-    });
+    visit_symbols(
+        source,
+        tree.root_node(),
+        load_query(QueryPurpose::Verifier)?,
+        |symbol, span| {
+            ranges.push((span, symbol));
+        },
+    );
     ranges.sort_unstable_by_key(|entry| (entry.0.start, Reverse(entry.0.end)));
     let mut remaining = ranges.into_iter().peekable();
     let mut active = Vec::<Enclosing>::new();
@@ -129,6 +134,24 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbols::extract_symbols_for_path;
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture grammar must load")]
+    fn lookup_only_symbols_do_not_expand_embedding_inputs() {
+        for (path, source) in [
+            (
+                "value.ts",
+                "const f = () => load(); const g = function() {};",
+            ),
+            (
+                "value.go",
+                "package main\nvar (\nfirst = load()\nsecond = load()\n)",
+            ),
+        ] {
+            assert_eq!(extract_symbols_for_path(path, source).expect("symbols"), []);
+        }
+    }
+
     #[test]
     fn chained_calls_preserve_source_order() {
         check("a.py", "factory().run()", &[("factory", 1), ("run", 1)]);

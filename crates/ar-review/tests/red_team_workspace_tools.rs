@@ -888,6 +888,56 @@ mod identifier_lookups {
     use ar_review::agent_loop::Toolbox;
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_skip_simple_bindings() {
+        let dir = tempdir().expect("workspace");
+        for (path, source) in [
+            ("value.ts", "export const target = 1;\nconsole.log(target);"),
+            ("view.tsx", "const target = (() => 1);\ntarget();"),
+            ("value.rs", "fn f() { let target = 1;\nuse_it(target); }"),
+            (
+                "value.go",
+                "package main\nfunc f() { target := 1\nprintln(target) }",
+            ),
+            ("value.py", "target = 1\nprint(target)"),
+        ] {
+            fs::write(dir.path().join(path), source).expect("source");
+        }
+        let references = Toolbox::new(dir.path()).find_references("target");
+        let mut hits = references.lines().collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            [
+                "value.go:3",
+                "value.py:2",
+                "value.rs:2",
+                "value.ts:2",
+                "view.tsx:2"
+            ]
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn callers_distinguish_grouped_initializers() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("value.go"),
+            "package main\nvar (\nfirst = load()\nsecond = load()\n)\nconst (\nA = len(\"a\")\nB = len(\"bb\")\n)",
+        ).expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("load"),
+            "value.go:3 in first\nvalue.go:4 in second"
+        );
+        assert_eq!(
+            toolbox.find_callers("len"),
+            "value.go:7 in A\nvalue.go:8 in B"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
         let dir = tempdir().expect("workspace");
         fs::write(
