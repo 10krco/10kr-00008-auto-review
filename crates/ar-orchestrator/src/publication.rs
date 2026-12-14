@@ -152,6 +152,15 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
+    async fn get_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<ar_forge::IssueSummary>, HostError> {
+        self.host.get_issue(owner, repo, issue_number).await
+    }
+
     async fn get_metadata_snapshot(
         &self,
         owner: &str,

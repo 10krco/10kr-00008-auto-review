@@ -2347,6 +2347,22 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .cloned())
         }
 
+        async fn get_issue(
+            &self,
+            owner: &str,
+            repo: &str,
+            issue_number: u64,
+        ) -> Result<Option<ar_forge::IssueSummary>, ar_forge::HostError> {
+            Ok(Some(ar_forge::IssueSummary {
+                title: format!("Issue for {owner}/{repo}#{issue_number}"),
+                body: "Acceptance criteria from the forge".to_owned(),
+                html_url: String::new(),
+                number: issue_number,
+                state: "open".to_owned(),
+                is_pull_request: false,
+            }))
+        }
+
         async fn get_pr_diff(
             &self,
             owner: &str,
@@ -5157,6 +5173,22 @@ path_instructions:
             vec!["base-maintainer".to_owned()]
         );
         assert!(!out.config.is_override_approver("pr-author"));
+    }
+
+    #[tokio::test]
+    async fn review_generation_includes_linked_issue_from_live_description() {
+        let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
+        let host = RecordingReviewHost::default().with_head_clone_url(&head.url);
+        host.set_pr_head_sha(&head.sha);
+        let mut live = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        live.body = "Fixes #12".to_owned();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        let provider = Arc::new(CannedProvider::new(vec![]));
+
+        run_with(&host, Arc::clone(&provider), None, &head.sha).await;
+
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(prompt.contains("Issue for alice/widgets#12\nAcceptance criteria from the forge"));
     }
 
     #[tokio::test]
