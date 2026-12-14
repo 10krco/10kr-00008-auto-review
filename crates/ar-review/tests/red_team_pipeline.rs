@@ -1174,13 +1174,15 @@ fn file_level_diff(delta: &str) -> String {
 )]
 async fn t9_approval_requires_deterministic_ready() {
     use ar_forge::ReviewEvent::{Approved, Comment};
+    use ar_review::approval::{Decision, Mode};
     use ar_review::config::parse_repo_config_strict;
     parse_repo_config_strict("approval: {mode: auto}").expect_err("invalid mode");
-    for (settings, author, stale, event, text) in [
+    for (settings, author, stale, expected, event, text) in [
         (
             "{}",
             "alice",
             None,
+            (Mode::Shadow, Decision::WouldApprove),
             Comment,
             "Would have approved (shadow mode)",
         ),
@@ -1188,6 +1190,7 @@ async fn t9_approval_requires_deterministic_ready() {
             "{mode: shadow}",
             "alice",
             Some(true),
+            (Mode::Shadow, Decision::WouldApprove),
             Comment,
             "Would have approved (shadow mode)",
         ),
@@ -1195,14 +1198,23 @@ async fn t9_approval_requires_deterministic_ready() {
             "{}",
             "alice",
             Some(false),
+            (Mode::Shadow, Decision::ClearedStale),
             Approved,
             "only clears the earlier change request and is not a merge-readiness approval",
         ),
-        ("{mode: on}", "alice", None, Approved, "**Approved**"),
+        (
+            "{mode: on}",
+            "alice",
+            None,
+            (Mode::On, Decision::Approved),
+            Approved,
+            "**Approved**",
+        ),
         (
             "{mode: on, exclude_authors: [alice]}",
             "alice",
             None,
+            (Mode::On, Decision::NotEligible),
             Comment,
             "Needs human review",
         ),
@@ -1210,6 +1222,7 @@ async fn t9_approval_requires_deterministic_ready() {
             "{mode: on}",
             "BOT",
             Some(false),
+            (Mode::On, Decision::NotEligible),
             Comment,
             "authored by the review bot",
         ),
@@ -1217,6 +1230,7 @@ async fn t9_approval_requires_deterministic_ready() {
             "{}",
             "BOT",
             None,
+            (Mode::Shadow, Decision::NotEligible),
             Comment,
             "Would not approve: authored by the review bot",
         ),
@@ -1224,11 +1238,13 @@ async fn t9_approval_requires_deterministic_ready() {
             "{mode: off}",
             "alice",
             Some(false),
+            (Mode::Off, Decision::NotEligible),
             Comment,
             "Merge recommendation: Ready",
         ),
     ] {
-        let host = submit_policy_review(settings, author, stale, "main").await;
+        let (host, outcome) = submit_policy_review(settings, author, stale, "main").await;
+        assert_eq!(outcome.approval, expected, "{settings} {stale:?}");
         let reviews = host.posted_reviews.lock().expect("recording host lock");
         assert_eq!(reviews.len(), 1);
         let review = reviews.first().expect("one posted review");
@@ -1258,7 +1274,7 @@ async fn submit_policy_review(
     author: &str,
     stale: Option<bool>,
     branch: &str,
-) -> RecordingHost {
+) -> (RecordingHost, ar_review::ReviewOutcome) {
     use ar_review::config::parse_repo_config_strict;
     let llm = ar_llm::Router::new().with(
         ar_llm::ModelTier::Reasoning,
@@ -1276,7 +1292,7 @@ async fn submit_policy_review(
         stale,
         ..RecordingHost::default()
     };
-    ar_review::review_pull_request(ar_review::ReviewArgs {
+    let outcome = ar_review::review_pull_request(ar_review::ReviewArgs {
         review: ReviewSettings::default(),
         provider: "forgejo",
         finding_feedback_hint: true,
@@ -1309,7 +1325,7 @@ async fn submit_policy_review(
     .await
     .expect("review should post");
 
-    host
+    (host, outcome)
 }
 
 /// T9: only the mapper can supply a finding marker, even after truncation.
@@ -4565,7 +4581,7 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
     use ar_review::outstanding::{latest_bot_recommendation, RecordedRecommendation};
     use ar_review::ReviewHost as _;
     let branch = "release<!--candidate";
-    let host = submit_policy_review("{mode: on}", "alice", None, branch).await;
+    let (host, _) = submit_policy_review("{mode: on}", "alice", None, branch).await;
     let mut pr = host
         .get_pull_request("owner", "repo", 7)
         .await

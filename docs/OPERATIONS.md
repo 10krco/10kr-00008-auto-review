@@ -293,6 +293,17 @@ does not mean the evaluation failed.
   (`rate(...sum[5m]) / rate(...count[5m])`).
 - `auto_review_review_findings_sum` — total findings posted across
   successful reviews. Useful for charting bot output volume.
+- `auto_review_approval_decisions_total{mode,decision}` counts one decision
+  per successfully posted review. All 15 combinations start at zero. The
+  effective mode is `on`, `shadow` (default), or `off`. The Grafana panel
+  **Approval decisions by mode (24h)** shows rolling daily counts.
+  - `approved` means a ready review approved in `on` mode.
+  - `would_approve` means a ready review posted as a comment in `shadow` mode.
+  - `not_eligible` covers other comments, including when approval is off.
+  - `changes_requested` counts blocking reviews in any mode.
+  - `cleared_stale` counts only an approval posted to clear an earlier change
+    request after dismissal was refused. A successful dismissal leaves the
+    comment decision unchanged. Recommendation reasons appear in info logs.
 - `auto_review_findings_posted_total{severity}` and
   `auto_review_findings_posted_by_category_total{category}` count posted
   findings by severity (`error`, `warning`, `note`) and by the 11 fixed

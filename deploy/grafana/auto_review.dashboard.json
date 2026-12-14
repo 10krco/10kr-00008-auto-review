@@ -390,6 +390,17 @@
         {"expr": "sum by (verb) (increase(auto_review_finding_feedback_total[7d]))", "legendFormat": "{{verb}}", "refId": "A"}
       ],
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Approval decisions by mode (24h)",
+      "description": "Rolling daily decisions per mode. Shadow would_approve counts ready comments. A clearing approval only clears a stale change request.",
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 69},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum by (mode, decision) (increase(auto_review_approval_decisions_total[1d]))", "legendFormat": "{{mode}} / {{decision}}", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
     }
   ],
   "refresh": "30s",

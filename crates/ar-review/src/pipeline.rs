@@ -2,7 +2,7 @@
 //! changed files, run the host-free review core, add PR metadata checks and
 //! the usage footer, and post the review.
 
-use crate::approval::{ApprovalInputs, ApprovalPolicy, MergeRecommendation, Mode};
+use crate::approval::{ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode};
 use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
@@ -81,6 +81,8 @@ pub enum VerifyMode {
               #[non_exhaustive] would break that construction"
 )]
 pub struct ReviewOutcome {
+    /// Effective mode and final decision, including clearing approvals.
+    pub approval: (Mode, Decision),
     /// Unique inline and body findings in [`FindingCategory::ALL`] order.
     pub category_counts: [usize; FindingCategory::ALL.len()],
     /// Candidates matching open inline findings from prior reviews.
@@ -1253,9 +1255,10 @@ async fn apply_approval(
     mode: Mode,
     recommendation: MergeRecommendation,
     request: &mut CreateReviewRequest,
-) {
+) -> Decision {
+    tracing::info!(pr = args.pr_number, mode = ?mode, %recommendation, "evaluated approval policy");
     if request.event != ReviewEvent::Comment {
-        return;
+        return Decision::ChangesRequested;
     }
     if recommendation == MergeRecommendation::Ready {
         let verdict = ready_verdict(
@@ -1271,28 +1274,30 @@ async fn apply_approval(
         );
     }
     let after_verdict = request.body.find('\n').unwrap_or(request.body.len());
-    match (mode, recommendation) {
+    let comment = match (mode, recommendation) {
         (Mode::On, MergeRecommendation::Ready) => {
             request.event = ReviewEvent::Approved;
             request.body = request.body.replacen("**Comment**", "**Approved**", 1);
-            return;
+            return Decision::Approved;
         }
         (Mode::Shadow, MergeRecommendation::Ready) => {
             request
                 .body
                 .insert_str(after_verdict, "\n\nWould have approved (shadow mode)");
+            Decision::WouldApprove
         }
         (Mode::Shadow, MergeRecommendation::NeedsHumanReview(reasons)) => {
             request.body.insert_str(
                 after_verdict,
                 &format!("\n\nWould not approve: {}", reasons.join(", ")),
             );
+            Decision::NotEligible
         }
-        _ => {}
-    }
+        _ => Decision::NotEligible,
+    };
 
     let (bot, Some(review_id)) = reviewer else {
-        return;
+        return comment;
     };
     let dismissal = try_dismiss(
         args.host,
@@ -1320,7 +1325,9 @@ async fn apply_approval(
             .body
             .replacen("**Comment**", "**Clearing approval**", 1);
         request.body.insert_str(0, "**This approval only clears the earlier change request and is not a merge-readiness approval.**\n\n");
+        return Decision::ClearedStale;
     }
+    comment
 }
 
 /// Collect the same eligibility evidence for all posting modes.
@@ -1479,7 +1486,7 @@ pub async fn review_pull_request_with_history(
     );
     let guard = publication_lock(&args).lock_owned().await;
     let summary_id = summary_target(&args, &bot_login).await;
-    apply_approval(&args, (&bot_login, prior), policy.mode, rec, &mut req).await;
+    let decision = apply_approval(&args, (&bot_login, prior), policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;
     let suppressed = &draft.suppressed;
@@ -1499,10 +1506,10 @@ pub async fn review_pull_request_with_history(
 
     Ok(review_outcome(
         created.id,
+        (policy.mode, decision),
         labels.deduplicated.len(),
         findings,
-        draft.suppressed.total(),
-        draft.truncated_count,
+        (draft.suppressed.total(), draft.truncated_count),
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
@@ -1567,14 +1574,15 @@ async fn bind_comment_ids(
 /// Carry the submitted review counts and usage to the orchestrator.
 fn review_outcome(
     review_id: u64,
+    approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    suppressed_count: usize,
-    truncated_count: usize,
+    (suppressed_count, truncated_count): (usize, usize),
     verifier_dropped: usize,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     ReviewOutcome {
+        approval,
         deduplicated_count,
         truncated_count,
         suppressed_count,

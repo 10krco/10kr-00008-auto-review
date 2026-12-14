@@ -6,7 +6,7 @@ use ar_forge::{PullRequestSummary, ReviewHost};
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
 use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
-use ar_review::approval::ApprovalPolicy;
+use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::GuidelineFiles;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
@@ -90,6 +90,8 @@ pub enum ReviewObservation {
     /// severity-floor filter); high rates point at the reasoning
     /// model hallucinating.
     Succeeded {
+        /// Effective approval policy and posted decision.
+        approval: (Mode, Decision),
         /// Posted findings in [`FindingCategory::ALL`] order.
         category_counts: [usize; FindingCategory::ALL.len()],
         duration: Duration,
@@ -1118,6 +1120,7 @@ async fn run_review_input(
                 "review posted"
             );
             observe(ReviewObservation::Succeeded {
+                approval: outcome.approval,
                 category_counts: outcome.category_counts,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
@@ -5382,7 +5385,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
+                    approval: (Mode::Shadow, Decision::ChangesRequested), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
                 } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -5835,6 +5838,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            approval: (Mode::Shadow, Decision::NotEligible),
             deduplicated_count: 0,
             truncated_count: 0,
             suppressed_count: 0,

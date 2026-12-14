@@ -13,10 +13,26 @@ use alloc::sync::Arc;
 use ar_index::findings::FeedbackVerb;
 use ar_orchestrator::outcomes::{EvaluationResult, FindingOutcome, OutcomeObserver};
 use ar_orchestrator::{ReviewObservation, ReviewObserver};
+use ar_review::approval::{Decision, Mode};
 use ar_review::{FindingCategory, ReviewSeverity};
 use core::fmt::{Display, Write as _};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+
+/// Fixed approval labels in scrape order.
+const MODES: [(Mode, &str); 3] = [
+    (Mode::On, "on"),
+    (Mode::Shadow, "shadow"),
+    (Mode::Off, "off"),
+];
+/// Exactly one decision applies to each successful review.
+const DECISIONS: [(Decision, &str); 5] = [
+    (Decision::Approved, "approved"),
+    (Decision::WouldApprove, "would_approve"),
+    (Decision::NotEligible, "not_eligible"),
+    (Decision::ChangesRequested, "changes_requested"),
+    (Decision::ClearedStale, "cleared_stale"),
+];
 
 /// Inclusive cost limits in dollars.
 const COST_BUCKETS_USD: [f64; 8] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
@@ -140,6 +156,8 @@ pub struct Metrics {
     /// Sum of `findings_count` across successful reviews. Lets
     /// operators chart total bot-flagged issues over time.
     pub review_findings_sum: AtomicU64,
+    /// One row per mode, one column per decision.
+    approvals: [[AtomicU64; DECISIONS.len()]; MODES.len()],
     /// Posted counts in SEVERITIES order.
     posted_by_severity: [AtomicU64; SEVERITIES.len()],
     /// Posted counts in `FindingCategory::ALL` order.
@@ -370,6 +388,38 @@ impl Metrics {
         for (label, counter) in VERBS.iter().zip(&self.feedback) {
             if *label == verb {
                 counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Count only the final decision, even if posting required a fallback.
+    fn record_approval(&self, approval: (Mode, Decision)) {
+        for ((mode, _), counters) in MODES.into_iter().zip(&self.approvals) {
+            if mode == approval.0 {
+                for ((decision, _), counter) in DECISIONS.into_iter().zip(counters) {
+                    if decision == approval.1 {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emit idle combinations as zero so queries work before the first review.
+    fn render_approvals(&self, out: &mut String) {
+        let name = "auto_review_approval_decisions_total";
+        let _header = writeln!(
+            out,
+            "# HELP {name} Posted review decisions by approval mode.\n# TYPE {name} counter"
+        );
+        for ((_, mode), counters) in MODES.into_iter().zip(&self.approvals) {
+            for ((_, decision), counter) in DECISIONS.into_iter().zip(counters) {
+                let _sample = writeln!(
+                    out,
+                    "{name}{{mode=\"{mode}\",decision=\"{decision}\"}} {}",
+                    counter.load(Ordering::Relaxed)
+                );
             }
         }
     }
@@ -611,6 +661,7 @@ impl Metrics {
             out.push_str(&counter.load(Ordering::Relaxed).to_string());
             out.push('\n');
         }
+        self.render_approvals(&mut out);
         self.render_quality(&mut out);
         self.render_local_diff_fallbacks(&mut out);
         self.render_duration_histogram(&mut out);
@@ -815,6 +866,7 @@ impl ReviewObserver for MetricsObserver {
         match observation {
             ReviewObservation::Started => self.metrics.record_review_started(),
             ReviewObservation::Succeeded {
+                approval,
                 duration,
                 category_counts,
                 errors,
@@ -824,6 +876,7 @@ impl ReviewObserver for MetricsObserver {
                 verifier_dropped,
                 warnings,
             } => {
+                self.metrics.record_approval(approval);
                 self.metrics.record_review_succeeded(
                     duration_millis(duration),
                     findings_count as u64,
@@ -948,7 +1001,22 @@ mod tests {
     use alloc::collections::BTreeSet;
 
     fn success(millis: u64, findings_count: usize, verifier_dropped: usize) -> ReviewObservation {
+        success_with_approval(
+            millis,
+            findings_count,
+            verifier_dropped,
+            (Mode::Shadow, Decision::WouldApprove),
+        )
+    }
+
+    fn success_with_approval(
+        millis: u64,
+        findings_count: usize,
+        verifier_dropped: usize,
+        approval: (Mode, Decision),
+    ) -> ReviewObservation {
         ReviewObservation::Succeeded {
+            approval,
             duration: Duration::from_millis(millis),
             category_counts: FindingCategory::ALL.map(|category| {
                 if category == FindingCategory::Correctness {
@@ -1016,6 +1084,7 @@ mod tests {
         // Counter families with labels: a # TYPE line, then one sample per
         // label value (pinned by their own tests), so no bare `name 0` line.
         const EXPECTED_LABELLED: &[&str] = &[
+            "auto_review_approval_decisions_total",
             "auto_review_finding_feedback_total",
             "auto_review_finding_outcomes_total",
             "auto_review_finding_reactions_total",
@@ -1076,6 +1145,43 @@ mod tests {
     }
 
     #[test]
+    fn approval_decisions_count_each_success_once() {
+        let metrics = Arc::new(Metrics::new());
+        let observer = MetricsObserver::new(Arc::clone(&metrics));
+        for decision in [
+            (Mode::On, Decision::Approved),
+            (Mode::Shadow, Decision::WouldApprove),
+            (Mode::Shadow, Decision::WouldApprove),
+            (Mode::Off, Decision::NotEligible),
+            (Mode::Off, Decision::ChangesRequested),
+            (Mode::Shadow, Decision::ClearedStale),
+        ] {
+            observer.record(success_with_approval(0, 0, 0, decision));
+        }
+        observer.record(ReviewObservation::Skipped { reason: "same_sha" });
+        observer.record(ReviewObservation::Failed {
+            duration: Duration::ZERO,
+            error_class: "llm",
+        });
+        let out = metrics.render();
+        let samples: BTreeSet<_> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("auto_review_approval_decisions_total"))
+            .filter(|sample| !sample.ends_with(" 0"))
+            .collect();
+        assert_eq!(
+            samples,
+            BTreeSet::from([
+                "{mode=\"on\",decision=\"approved\"} 1",
+                "{mode=\"shadow\",decision=\"would_approve\"} 2",
+                "{mode=\"off\",decision=\"not_eligible\"} 1",
+                "{mode=\"off\",decision=\"changes_requested\"} 1",
+                "{mode=\"shadow\",decision=\"cleared_stale\"} 1",
+            ])
+        );
+    }
+
+    #[test]
     fn posted_findings_and_cost_include_only_successful_reviews() {
         let metrics = Arc::new(Metrics::new());
         let observer = MetricsObserver::new(Arc::clone(&metrics));
@@ -1086,6 +1192,7 @@ mod tests {
         ];
         for (findings_count, errors, warnings, notes, category, estimated_cost_usd) in reviews {
             observer.record(ReviewObservation::Succeeded {
+                approval: (Mode::Shadow, Decision::WouldApprove),
                 duration: Duration::ZERO,
                 category_counts: FindingCategory::ALL.map(|value| {
                     if value == category {
