@@ -15,7 +15,8 @@ use crate::mapping::{
 };
 use crate::noise::effective_policy;
 use crate::outstanding::{
-    effective_bot_review, latest_bot_review, ready_verdict, try_dismiss, DismissFailure,
+    effective_bot_review, latest_bot_review, ready_verdict, recommendation_paragraph, try_dismiss,
+    DismissFailure,
 };
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -725,16 +726,52 @@ fn owns_summary(comment: &PrReviewComment, bot: &str) -> bool {
         && comment.body.starts_with(SUMMARY_MARKER)
 }
 
-/// Refresh the target under the publication lock after model work.
-async fn summary_target(args: &ReviewArgs<'_>, bot: &str) -> SummaryTarget {
-    let Ok(comments) = args
-        .host
-        .list_pr_review_comments(args.owner, args.repo, args.pr_number)
-        .await
+/// A linked summary can veto a submitted Ready when another worker
+/// superseded its provisional write. Standalone reviews have no dependency.
+#[inline]
+pub async fn summary_confirms_ready(
+    host: &dyn ReviewHost,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    bot: &str,
+    review: &PullReviewSummary,
+) -> bool {
+    let Some(link) = review
+        .body
+        .split("\n\n")
+        .find_map(|paragraph| paragraph.strip_prefix("[Review summary](#issuecomment-"))
     else {
+        return true;
+    };
+    let SummaryTarget::Conversation(Some(current)) =
+        summary_target(host, owner, repo, pr, bot).await
+    else {
+        return false;
+    };
+    if link.strip_suffix(')') != Some(&*current.id.to_string()) {
+        return false;
+    }
+    let verdict = current
+        .body
+        .strip_prefix(SUMMARY_MARKER)
+        .and_then(|body| body.strip_prefix("\n\n"))
+        .and_then(recommendation_paragraph);
+    verdict.is_some() && verdict == recommendation_paragraph(&review.body)
+}
+
+/// Refresh the target under the publication lock after model work.
+async fn summary_target(
+    host: &dyn ReviewHost,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    bot: &str,
+) -> SummaryTarget {
+    let Ok(comments) = host.list_pr_review_comments(owner, repo, pr).await else {
         return SummaryTarget::Review;
     };
-    if bot.is_empty() || args.host.issue_comments_may_be_capped(comments.len()).await {
+    if bot.is_empty() || host.issue_comments_may_be_capped(comments.len()).await {
         return SummaryTarget::Review;
     }
     SummaryTarget::Conversation(
@@ -1539,7 +1576,7 @@ pub async fn review_pull_request_with_history(
     );
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
-    let target = summary_target(&args, &bot_login).await;
+    let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
     let decision = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let profile = noise.profile;

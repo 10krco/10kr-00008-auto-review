@@ -45,6 +45,7 @@ use ar_review::outstanding::{
     CHAT_APPROVAL_RECEIPT,
 };
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
+use ar_review::pipeline::summary_confirms_ready;
 use ar_review::trusted_files::load_repo_config_from_base;
 #[cfg(test)]
 use core::error::Error;
@@ -1220,7 +1221,23 @@ impl ChatHandler<'_> {
                     && review.body.trim() == CHAT_APPROVAL_RECEIPT
             })?;
         }
-        latest_bot_recommendation(&reviews, ctx.bot_login, pr)
+        let recommendation = latest_bot_recommendation(&reviews, ctx.bot_login, pr)?;
+        if let RecordedRecommendation::Ready(id) = recommendation {
+            let source = reviews.iter().find(|review| review.id == id)?;
+            if !summary_confirms_ready(
+                self.host,
+                ctx.owner,
+                ctx.repo,
+                ctx.issue_number,
+                ctx.bot_login,
+                source,
+            )
+            .await
+            {
+                return None;
+            }
+        }
+        Some(recommendation)
     }
 
     /// Check the source last so a withdrawal during the PR read takes effect.

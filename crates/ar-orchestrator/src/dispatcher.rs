@@ -5350,7 +5350,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .with_pr_head_sha("deadbeef");
         let llm = router_with(Arc::new(CannedProvider {
             input_tokens: 1000,
-            ..CannedProvider::new(vec![])
+            ..CannedProvider::new(vec![
+                r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"}]}"#,
+                r#"{"summary":"suggestion","findings":[{"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"SUMMARY-FINDING"}]}"#,
+            ])
         }));
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("history.db");
@@ -5371,7 +5374,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
         assert!(host.review_requests.lock().unwrap().is_empty());
-        assert_eq!(host.issue_comments.lock().unwrap().len(), 1);
+        assert!(host
+            .issue_comments
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|comment| comment.contains("SUMMARY-FINDING")));
         assert_eq!(
             host.status_requests.lock().unwrap().last().unwrap().3.state,
             CommitStatusState::Success
@@ -5381,7 +5389,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .unwrap();
         let (history_cost, run_cost): (f64, f64) = sqlx::query_as(
             "SELECT per_review_cost_usd,cost_usd FROM review_history
-             CROSS JOIN review_runs WHERE review_runs.head_sha='deadbeef'",
+             CROSS JOIN review_runs WHERE review_runs.head_sha='deadbeef'
+             AND review_runs.warnings=1 AND review_runs.findings_posted=0",
         )
         .fetch_one(&pool)
         .await
@@ -5396,10 +5405,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 category_counts: _counts,
                 errors: 0,
                 estimated_cost_usd: _cost,
-                findings_count: 0,
+                findings_count: 1,
                 notes: 0,
                 verifier_dropped: 0,
-                warnings: 0
+                warnings: 1
             }
         )));
     }

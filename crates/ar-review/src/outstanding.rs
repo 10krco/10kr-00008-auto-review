@@ -288,7 +288,11 @@ pub(super) fn effective_bot_review(
 
 /// Only the generated preamble is authoritative. Later paragraphs can
 /// contain quoted text, model output or an override explanation.
-fn recommendation_paragraph(body: &str) -> Option<&str> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn recommendation_paragraph(body: &str) -> Option<&str> {
     let mut paragraphs = body.split("\n\n");
     let mut paragraph = paragraphs.next()?;
     if paragraph.starts_with("**This approval only clears the earlier change request") {
