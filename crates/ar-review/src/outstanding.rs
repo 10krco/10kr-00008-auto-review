@@ -281,23 +281,30 @@ pub(super) fn effective_bot_review(
     head: &str,
     verdict: &str,
 ) -> Option<PullReviewSummary> {
-    let prior = recommendation_review(&reviews, bot, head);
-    let recorded = prior.and_then(|review| recommendation_paragraph(&review.body));
-    let ready = recorded.filter(|value| value.lines().next() == Some("Ready"));
+    let ready = recommendation_review(&reviews, bot, head)
+        .and_then(|review| recommendation_paragraph(&review.body))
+        .filter(|value| value.lines().next() == Some("Ready"));
     let next = recommendation_paragraph(verdict);
-    // A legacy comment on this revision has no verifiable verdict yet.
-    let changed = prior.is_some()
-        && next
-            .and_then(recommendation_class)
-            .is_some_and(|after| recorded.and_then(recommendation_class) != Some(after));
-    if changed || (ready.is_some() && ready != next) {
+    if ready.is_some() && ready != next {
         return None;
     }
     let same_ready = ready == next.filter(|value| value.lines().next() == Some("Ready"));
-    latest_bot_review(reviews, bot).filter(|review| {
-        !review.state.eq_ignore_ascii_case("APPROVED")
-            || (review.commit_id.as_deref() == Some(head) && same_ready)
-    })
+    let latest = latest_bot_review(reviews, bot)?;
+    if latest.state.eq_ignore_ascii_case("APPROVED") {
+        return (latest.commit_id.as_deref() == Some(head) && same_ready).then_some(latest);
+    }
+    // Compare verdicts across pushes. Only fall back to the forge event
+    // when a legacy entry provides neither a revision nor a recommendation.
+    let previous = recommendation_paragraph(&latest.body).and_then(recommendation_class);
+    let comparable = previous.is_some() || latest.commit_id.is_some();
+    if comparable
+        && next
+            .and_then(recommendation_class)
+            .is_some_and(|after| previous != Some(after))
+    {
+        return None;
+    }
+    Some(latest)
 }
 
 /// Only the generated preamble is authoritative. Later paragraphs can

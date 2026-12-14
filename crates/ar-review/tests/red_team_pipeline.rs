@@ -4776,14 +4776,35 @@ async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
         class,
         "Merge recommendation: Needs human review \u{2014} old reason",
     );
-    for (mode, prior_body, changed) in [
-        (declined, reworded.as_str(), false),
-        (shadow, reworded.as_str(), true),
-        (shadow, "Legacy comment without a recommendation", true),
+    let (clean, _, _, _) = submit_to(RecordingHost::default(), shadow, Vec::new()).await;
+    let ready = clean
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    for (head, mode, prior_body, changed) in [
+        ("head", declined, reworded.as_str(), false),
+        ("head", shadow, reworded.as_str(), true),
+        (
+            "head",
+            shadow,
+            "Legacy comment without a recommendation",
+            true,
+        ),
+        ("older", declined, reworded.as_str(), false),
+        ("older", shadow, ready.body.as_str(), false),
+        ("older", shadow, reworded.as_str(), true),
+        ("older", declined, ready.body.as_str(), true),
+        (
+            "older",
+            shadow,
+            "Legacy comment without a recommendation",
+            true,
+        ),
     ] {
         let fixture = RecordingHost {
             prior_event: Some("COMMENT"),
-            prior_head: Some("head".to_owned()),
+            prior_head: Some(head.to_owned()),
             prior_body: prior_body.to_owned(),
             ..Default::default()
         };
@@ -4791,12 +4812,16 @@ async fn summary_records_changed_recommendations_but_ignores_reason_wording() {
         assert_eq!(outcome.review_id.is_some(), changed, "{}", host.summary());
         let reviews = host.posted_reviews.lock().expect("reviews");
         assert_eq!(reviews.len(), usize::from(changed));
+        let expected = if mode == shadow {
+            "Merge recommendation: Ready"
+        } else {
+            class
+        };
+        assert!(host.summary().contains(expected));
         if changed {
             let submitted = reviews.first().expect("updated recommendation");
             assert_eq!(submitted.event, ar_forge::ReviewEvent::Comment);
-            assert!(submitted.body.contains("Merge recommendation: Ready"));
-        } else {
-            assert!(host.summary().contains(class));
+            assert!(submitted.body.contains(expected));
         }
     }
 }
