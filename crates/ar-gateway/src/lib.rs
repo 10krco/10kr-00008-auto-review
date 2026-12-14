@@ -32,7 +32,10 @@ pub mod webhook;
     clippy::useless_attribute,
     reason = "Clippy honors the local pub_use expectation on this re-export"
 )]
-pub use startup::{findings_path, outcome_backfill, outcome_judge, run_from_env, StartupOptions};
+pub use startup::{
+    findings_path, outcome_backfill, outcome_judge, run_from_env, with_review_defaults,
+    StartupOptions,
+};
 
 use alloc::sync::Arc;
 use ar_forgejo::Client as ForgejoClient;

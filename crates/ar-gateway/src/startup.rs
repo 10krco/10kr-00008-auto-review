@@ -17,6 +17,7 @@ use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
 };
+use ar_llm::pricing::{default_openai_price_table, load_openai_price_table, PriceTable};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::outcomes::{EvaluationResult, OutcomeJudge, OutcomeObserver};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
@@ -51,6 +52,11 @@ use tokio::{
 
 /// The default API root for GitHub App requests.
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+/// Default fraction of each cap available for exploration.
+const DEFAULT_SOFT_FRACTION: f64 = 0.6;
+
+/// A zero budget stops the review before its first model call.
+const MIN_BUDGET_VALUE: f64 = 0.0;
 /// Bound the number of pending close events across both hosts.
 const OUTCOME_QUEUE_CAPACITY: usize = 128;
 
@@ -119,6 +125,10 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_DEDUP_CAPACITY",
     "AR_POLL_INTERVAL_SECS",
     "AR_READINESS_TTL_SECS",
+    "AR_PRICE_TABLE_PATH",
+    "AR_REVIEW_COST_CAP_USD",
+    "AR_REVIEW_TOKEN_CAP",
+    "AR_REVIEW_COST_SOFT_FRACTION",
     "AR_REVIEW_CONCURRENCY",
     "AR_LLM_MAX_INFLIGHT",
     "AR_WEBHOOK_RATE_PER_SEC",
@@ -903,7 +913,12 @@ fn stage_embedded_oci_gateway_bundle_at_path_with_config_writer(
     })?;
     let stage_result = (|| {
         restrict_stage_directory(staged_bundle)?;
-        link_packaged_rootfs(&packaged_rootfs, &staged_bundle.join("rootfs"))?;
+        let mut inner_env = process_env.to_vec();
+        link_packaged_rootfs(
+            &packaged_rootfs,
+            &staged_bundle.join("rootfs"),
+            &mut inner_env,
+        )?;
 
         let packaged_config =
             fs::read_to_string(packaged_bundle.join("config.json")).map_err(|error| {
@@ -914,7 +929,7 @@ fn stage_embedded_oci_gateway_bundle_at_path_with_config_writer(
             })?;
         let config = serde_json::from_str::<serde_json::Value>(&packaged_config)
             .map_err(|_error| OciSetupDiagnostic::new("packaged OCI config could not be parsed"))?;
-        let config_with_env = staged_oci_config_with_process_env(config, process_env)?;
+        let config_with_env = staged_oci_config_with_process_env(config, &inner_env)?;
         let mapped_config =
             staged_oci_config_with_outer_rootless_mapping_ids(config_with_env, staged_bundle)?;
         let config_bytes = serde_json::to_vec_pretty(&mapped_config).map_err(|_error| {
@@ -971,7 +986,11 @@ fn restrict_stage_directory(_path: &Path) -> StdResult<(), OciSetupDiagnostic> {
     clippy::create_dir,
     reason = "The staged bundle already exists; materialize a new rootfs and reject an existing destination"
 )]
-fn link_packaged_rootfs(source: &Path, destination: &Path) -> StdResult<(), OciSetupDiagnostic> {
+fn link_packaged_rootfs(
+    source: &Path,
+    destination: &Path,
+    inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
     fs::create_dir(destination).map_err(|error| {
         OciSetupDiagnostic::new(format!(
             "packaged OCI rootfs could not be materialized into staged bundle: {}",
@@ -979,7 +998,30 @@ fn link_packaged_rootfs(source: &Path, destination: &Path) -> StdResult<(), OciS
         ))
     })?;
     copy_packaged_rootfs_contents(source, destination)?;
+    stage_price_table(destination, inner_env)?;
     copy_directory_permissions(source, destination)
+}
+
+/// The packaged root has no host mounts. Stage only parsed prices before
+/// applying the bundle's directory permissions, which can be read-only.
+#[cfg(unix)]
+fn stage_price_table(
+    root: &Path,
+    inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
+    let Some(entry) = inner_env
+        .iter_mut()
+        .find(|item| item.0 == "AR_PRICE_TABLE_PATH")
+    else {
+        return Ok(());
+    };
+    let prices = review_prices(Some(&entry.1));
+    let file = fs::File::create_new(root.join("auto-review-prices.json"))
+        .map_err(|_error| OciSetupDiagnostic::new("could not create staged price table"))?;
+    serde_json::to_writer(file, &prices)
+        .map_err(|_error| OciSetupDiagnostic::new("could not write staged price table"))?;
+    "/auto-review-prices.json".clone_into(&mut entry.1);
+    Ok(())
 }
 
 /// Recursively copy the contents of the packaged root filesystem.
@@ -1075,7 +1117,11 @@ fn copy_directory_permissions(
 
 /// Report that the launcher cannot stage a root filesystem on this platform.
 #[cfg(not(unix))]
-fn link_packaged_rootfs(_source: &Path, _destination: &Path) -> StdResult<(), OciSetupDiagnostic> {
+fn link_packaged_rootfs(
+    _source: &Path,
+    _destination: &Path,
+    _inner_env: &mut [(String, String)],
+) -> StdResult<(), OciSetupDiagnostic> {
     Err(OciSetupDiagnostic::new(
         "embedded OCI gateway launcher requires Unix rootfs staging",
     ))
@@ -1558,7 +1604,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         tracing::info!(max, "LLM in-flight request cap enabled (per process)");
     }
 
-    let llm_router = Arc::new(router);
+    let llm_router = Arc::new(with_review_defaults(router));
 
     // Single shared learnings store: writes from the chat handler
     // (remember/forget) become visible to RAG retrieval in subsequent
@@ -2236,7 +2282,44 @@ fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     Ok(Some(token))
 }
 
-/// Parse an env var as an integer, distinguishing "unset" from
+/// Load the price table and per-review defaults once for the gateway or CLI.
+/// A fresh budget is allocated only when a review starts with a cap.
+#[inline]
+#[must_use = "the returned router carries the configured defaults"]
+pub fn with_review_defaults(router: LlmRouter) -> LlmRouter {
+    let path = read_non_empty_env("AR_PRICE_TABLE_PATH");
+    let prices = review_prices(path.as_deref());
+    let cost_cap = parse_env::<f64>("AR_REVIEW_COST_CAP_USD")
+        .filter(|value| valid_budget_value("AR_REVIEW_COST_CAP_USD", *value, f64::MAX));
+    let token_cap = parse_env::<u64>("AR_REVIEW_TOKEN_CAP");
+    let fraction = parse_env::<f64>("AR_REVIEW_COST_SOFT_FRACTION")
+        .filter(|value| valid_budget_value("AR_REVIEW_COST_SOFT_FRACTION", *value, 1.0))
+        .unwrap_or(DEFAULT_SOFT_FRACTION);
+    router.with_review_defaults(prices, cost_cap, token_cap, fraction)
+}
+
+/// Read configured rates with the same fallback for bare and embedded launches.
+fn review_prices(path: Option<&str>) -> PriceTable {
+    load_openai_price_table(path.map(str::trim).map(Path::new)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not load AR_PRICE_TABLE_PATH, using built-in prices");
+        default_openai_price_table()
+    })
+}
+
+/// Warn and discard operator settings outside the supported range, including NaN.
+fn valid_budget_value(name: &str, value: f64, max: f64) -> bool {
+    if (MIN_BUDGET_VALUE..=max).contains(&value) {
+        return true;
+    }
+    tracing::warn!(
+        env = name,
+        value,
+        "out-of-range budget setting, using the built-in default"
+    );
+    false
+}
+
+/// Parse an env var, distinguishing "unset" from
 /// "set but unparseable". The previous `.parse::<X>().ok()` pattern
 /// silently swallowed garbage values like `AR_REVIEW_CONCURRENCY=ten`,
 /// leaving the operator with no signal that their config didn't take
@@ -3572,6 +3655,13 @@ mod tests {
         source.insert("LLM_OMIT_TEMPERATURE", "true");
         source.insert("AR_OUTCOME_EVALUATION", "0");
         source.insert("AR_OUTCOME_MAX_JUDGED", "3");
+        let budget_settings = [
+            ("AR_PRICE_TABLE_PATH", "/prices.json"),
+            ("AR_REVIEW_COST_CAP_USD", "5.50"),
+            ("AR_REVIEW_TOKEN_CAP", "25000"),
+            ("AR_REVIEW_COST_SOFT_FRACTION", "0.75"),
+        ];
+        source.extend(budget_settings);
 
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(source.get(name).map(|value| (*value).to_owned()))
@@ -3582,6 +3672,9 @@ mod tests {
         let env = process_env_map(&process_env);
         assert!(env.contains_key("AR_OUTCOME_EVALUATION"));
         assert!(env.contains_key("AR_OUTCOME_MAX_JUDGED"));
+        for (key, value) in budget_settings {
+            assert_eq!(env.get(key), Some(&value));
+        }
 
         for required_name in [
             "WEBHOOK_SECRET",
@@ -3630,6 +3723,20 @@ mod tests {
                 && !rendered.contains("/tmp/unpackaged-youki"),
             "staged allowlist must not contain unrelated ambient values: {rendered}"
         );
+    }
+
+    #[test]
+    fn budget_settings_reject_nonfinite_negative_and_out_of_range_values() {
+        let limits: [f64; 2] = [1.0, f64::MAX];
+        let invalid_values: [f64; 4] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1];
+        for limit in limits {
+            assert!(valid_budget_value("test", 0.0, limit));
+            assert!(valid_budget_value("test", limit, limit));
+            for invalid in invalid_values {
+                assert!(!valid_budget_value("test", invalid, limit));
+            }
+        }
+        assert!(!valid_budget_value("test", 1.01, 1.0));
     }
 
     #[test]
@@ -3816,6 +3923,54 @@ mod tests {
             container_id
         );
         assert_eq!(staged["linux"]["gidMappings"][0]["hostID"], outer_group_id);
+    }
+
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Fixture setup and staged files must succeed"
+    )]
+    fn staged_oci_price_table_is_available_in_the_inner_gateway() {
+        let outer = tempfile::tempdir().unwrap();
+        let host_path = outer.path().join("prices.json");
+        fs::write(&host_path, r#"{"custom":{"input":3.0}}"#).unwrap();
+        let packaged = outer.path().join("bundle");
+        fs::create_dir_all(packaged.join("rootfs")).unwrap();
+        fs::write(packaged.join("config.json"), r#"{"process":{}}"#).unwrap();
+        let process_env = inner_gateway_process_env_from_lookup(|name| {
+            if name == "AR_PRICE_TABLE_PATH" {
+                return Ok(Some(host_path.display().to_string()));
+            }
+            Ok(required_inner_gateway_env_source()
+                .get(name)
+                .map(|value| (*value).to_owned()))
+        })
+        .unwrap();
+        let staged = stage_embedded_oci_gateway_bundle_at_path(
+            &packaged,
+            &outer.path().join("staged"),
+            &process_env,
+        )
+        .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(staged.join("config.json")).unwrap()).unwrap();
+        let inner_path = config
+            .pointer("/process/env")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|entry| entry.as_str()?.strip_prefix("AR_PRICE_TABLE_PATH=/"))
+            .unwrap();
+        let staged_path = staged.join("rootfs").join(inner_path);
+        assert!(
+            staged_path.is_file(),
+            "the inner gateway must see the configured prices"
+        );
+        assert_eq!(
+            super::load_openai_price_table(Some(&staged_path)).unwrap(),
+            super::load_openai_price_table(Some(&host_path)).unwrap()
+        );
     }
 
     #[test]

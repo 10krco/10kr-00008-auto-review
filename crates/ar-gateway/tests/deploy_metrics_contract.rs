@@ -183,6 +183,18 @@ fn dashboard_recording_rules_are_defined_in_rules_file() {
     );
 }
 
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
+fn budget_exhaustion_is_visible_as_a_distinct_review_outcome() {
+    let metric = "auto_review_reviews_budget_exhausted_total";
+    assert!(Metrics::new().render().contains(&format!("{metric} 0\n")));
+    assert!(metric_names(RULES).contains(metric));
+    assert!(recording_rule_names(DASHBOARD).contains("auto_review:reviews_budget_exhausted:rate5m"));
+}
+
 #[cfg(test)]
 mod scanner {
     use super::*;

@@ -598,15 +598,21 @@ _Attacker:_ A1.
 _Path:_ PR with a 200,000-line diff to drive up tokens billed.
 _Mitigation:_ Diff cap, deterministic triage skip (`pr_is_skippable`
 skips PRs whose changed files are all trivial by path/extension, with
-no LLM call), per-PR token budget; oversize diffs hit the cap and the
-LLM only sees the first N bytes. The outcome judge budgets
+no LLM call) and optional per-review limits. The router counts reported
+tokens and estimated charges across completions and embeddings. At the soft
+threshold the verifier stops using tools. At either hard limit the router
+refuses new calls and the review stays pending. The trusted base branch can
+override `AR_REVIEW_TOKEN_CAP` and `AR_REVIEW_COST_CAP_USD` independently.
+The outcome judge budgets
 `AR_OUTCOME_MAX_JUDGED` findings per PR across reviewed heads
 (default 50, zero disables calls). Each Cheap-tier request contains at most
 ten findings, each with at most 4096 bytes of file hunks before fencing.
 SQLite reserves each slot before dispatch. Concurrent evaluation, retries
 and later feedback cannot reuse it while the finding is retained.
 Excess findings remain unknown.
-_Residual risk:_ operator chooses the cap; default is conservative.
+_Residual risk:_ Both review limits default to unset. Unpriced models only
+count toward the token cap. In-flight calls can exceed a cap, missing usage
+can understate spend and each new review receives a fresh allowance.
 
 ### T9. Confused-deputy via Forgejo API
 

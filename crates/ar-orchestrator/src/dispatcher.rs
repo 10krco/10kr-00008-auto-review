@@ -7,15 +7,15 @@ use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullR
 use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
-use ar_review::config::GuidelineFiles;
+use ar_review::config::{GuidelineFiles, ReviewSettings};
 use ar_review::pipeline::{recheck_metadata, PublicationCounts};
 use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
-    build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
-    pr_is_skippable, review_pull_request_with_history, BaseRef, FindingCategory, LocalDiff,
-    MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError, VerifyMode,
-    WorkspaceError,
+    build_glob_set, build_review_context_with_store, continue_review_with_history,
+    is_valid_git_sha, load_repo_config_from_base, pr_is_skippable, BaseRef, FindingCategory,
+    LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError,
+    VerifyMode, WorkspaceError,
 };
 use async_trait::async_trait;
 use core::future::{ready, Future};
@@ -51,6 +51,8 @@ const MAX_STATUS_DESCRIPTION: usize = 240;
 /// having to know about the metrics format.
 #[derive(Debug, Clone)]
 pub enum ReviewObservation {
+    /// The review stopped at its configured spend or token limit.
+    BudgetExhausted { duration: Duration },
     /// A review terminated with an error (LLM/Workspace/Forgejo
     /// failure or unhealable JSON). `error_class` is one of:
     /// `"forgejo"`, `"workspace"`, `"llm"`, `"unhealable"`. Stable
@@ -800,6 +802,10 @@ struct WorkspacePrepOutput {
     raw_diff: String,
     /// Rendered RAG context; empty when none could be built.
     repo_context: ar_review::ReviewContext,
+    /// Resolved before context retrieval to apply repository caps.
+    review: ReviewSettings,
+    /// Shared budget for context embeddings and all subsequent review calls.
+    review_router: LlmRouter,
     /// Held by the orchestrator until the review pipeline finishes
     /// so the agentic verifier (when enabled) can inspect the
     /// cloned working tree. `None` when cloning the head failed.
@@ -812,8 +818,8 @@ struct WorkspacePrepOutput {
 /// 2. Post a "pending" commit status.
 /// 3. Load `.auto_review.yaml` from the base branch (never the head
 ///    checkout), clone the repo at the head SHA and prepare review context.
-/// 4. Call [`review_pull_request_with_increment`].
-/// 5. Post the final success/error commit status.
+/// 4. Call [`continue_review_with_history`] with the same budget as context retrieval.
+/// 5. Post the final status, leaving an exhausted review pending.
 ///
 /// Errors are logged and swallowed; the gateway has already returned 202.
 #[expect(
@@ -1053,8 +1059,10 @@ async fn run_review_input(
         changed_files: local_changed_files,
         config,
         config_path,
+        review_router,
         raw_diff,
         repo_context,
+        review,
         diff_fallback,
         workspace,
     } = prep;
@@ -1093,26 +1101,22 @@ async fn run_review_input(
     // Fire Started AFTER all early-skip checks (same_sha,
     // trivial_files, disabled_by_config) have passed. Means each
     // review job emits exactly one of {Skipped_*, Started + (one
-    // of Succeeded / Failed_*)} — no double-count when an early
-    // skip also fired Started. Operator dashboards rely on
-    // `started_total ≈ succeeded + failed_*` for sanity checks.
+    // of Succeeded / BudgetExhausted / Failed_*)}.
     observe(ReviewObservation::Started);
     if let Some(reason) = diff_fallback {
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = review_pull_request_with_history(
+    let review_result = continue_review_with_history(
         ReviewArgs {
-            review: config
-                .review()
-                .with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
+            review: review.with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
             provider: forgejo.provider(),
             finding_feedback_hint,
             approval,
             increment_truncated: incremental_diff.as_ref().is_some_and(|diff| diff.truncated),
             author_login: &snapshot.author_login,
             host: &publication,
-            llm,
+            llm: &review_router,
             owner: &job.owner,
             repo: &job.repo,
             pr_number: job.pr_number,
@@ -1183,24 +1187,7 @@ async fn run_review_input(
                 context: STATUS_CONTEXT.into(),
             }
         }
-        Err(err) => {
-            tracing::error!(
-                repo = format!("{}/{}", job.owner, job.repo),
-                pr = job.pr_number,
-                error = %err,
-                "review failed"
-            );
-            observe(ReviewObservation::Failed {
-                duration: started_at.elapsed(),
-                error_class: error_class(err),
-            });
-            CommitStatus {
-                state: error_state(err),
-                target_url: String::new(),
-                description: truncate_status_description(&format!("auto_review failed: {err}")),
-                context: STATUS_CONTEXT.into(),
-            }
-        }
+        Err(err) => incomplete_review_status(&job, err, started_at.elapsed(), &observe),
     };
 
     post_review_status(forgejo, &job, final_status.state, final_status.description).await;
@@ -1314,19 +1301,9 @@ async fn prepare_workspace_context(
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
-    let guidance = loaded
-        .warning
-        .is_none()
-        .then(|| config.guideline_files().ok())
-        .flatten()
-        .unwrap_or_else(|| {
-            tracing::warn!(
-                "unavailable configuration or invalid guideline_files, skipping optional guidance"
-            );
-            let mut disabled = GuidelineFiles::default();
-            disabled.enabled = false;
-            disabled
-        });
+    let review = config.review();
+    let review_router = review.budgeted_router(llm);
+    let guidance = review_guidance(&config, loaded.warning.is_none());
     let workspace =
         match clone_head_workspace(host, job, base_ref, incremental_from, &guidance).await {
             Ok(workspace) => workspace,
@@ -1344,6 +1321,8 @@ async fn prepare_workspace_context(
                     config,
                     config_path,
                     diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
+                    review_router,
+                    review,
                     raw_diff: String::new(),
                     repo_context: ar_review::ReviewContext::default(),
                     workspace: None,
@@ -1374,7 +1353,7 @@ async fn prepare_workspace_context(
     } else {
         job_review_context(
             workspace.path(),
-            llm,
+            &review_router,
             &raw_diff,
             learnings,
             vector_store,
@@ -1393,10 +1372,27 @@ async fn prepare_workspace_context(
         config,
         config_path,
         diff_fallback,
+        review_router,
         raw_diff,
         repo_context,
+        review,
         workspace: Some(workspace),
     }))
+}
+
+/// Disable optional guidance if the base configuration is missing after a load error or invalid.
+fn review_guidance(config: &RepoConfig, config_available: bool) -> GuidelineFiles {
+    config_available
+        .then(|| config.guideline_files().ok())
+        .flatten()
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                "unavailable configuration or invalid guideline_files, skipping optional guidance"
+            );
+            let mut disabled = GuidelineFiles::default();
+            disabled.enabled = false;
+            disabled
+        })
 }
 
 /// Build the RAG context for `job`, retrieving only learnings scoped
@@ -1884,36 +1880,60 @@ fn truncate_status_description(text: &str) -> String {
     format!("{head}\u{2026}")
 }
 
-/// Commit-status state for a failed review: `Error` for infrastructure
-/// failures, `Failure` for model failures.
+/// Keep commit state and metrics in agreement for every incomplete review.
 #[expect(
     clippy::rest_pattern_accessible_field,
-    reason = "only the variant matters here; spelling each Unhealable field as `_` instead \
-              trips unneeded_field_pattern"
+    reason = "the individual Unhealable fields are already captured by the error display"
 )]
-fn error_state(err: &ReviewError) -> CommitStatusState {
-    match *err {
-        ReviewError::Forgejo(_) | ReviewError::Host(_) | ReviewError::Workspace(_) => {
-            CommitStatusState::Error
+fn incomplete_review_status(
+    job: &ReviewJob,
+    err: &ReviewError,
+    duration: Duration,
+    observe: &impl Fn(ReviewObservation),
+) -> CommitStatus {
+    let (state, error_class) = match *err {
+        ReviewError::BudgetExhausted { spent_usd, cap_usd } => {
+            tracing::info!(
+                repo = format!("{}/{}", job.owner, job.repo),
+                pr = job.pr_number,
+                spent_usd,
+                cap_usd,
+                "review budget exhausted"
+            );
+            observe(ReviewObservation::BudgetExhausted { duration });
+            let limit = match cap_usd {
+                Some(cap) => format!("${spent_usd:.4} of ${cap:.4}"),
+                None => "token cap".to_owned(),
+            };
+            return CommitStatus {
+                state: CommitStatusState::Pending,
+                target_url: String::new(),
+                description: truncate_status_description(&format!(
+                    "auto_review: budget exhausted ({limit})"
+                )),
+                context: STATUS_CONTEXT.into(),
+            };
         }
-        ReviewError::Llm(_) | ReviewError::Unhealable { .. } => CommitStatusState::Failure,
-    }
-}
-
-/// Stable label string for [`ReviewObservation::Failed`]. Used by
-/// the gateway's `/metrics` endpoint to bucket failures so operators
-/// can see `llm` vs `workspace` vs `forgejo` outage rates separately.
-#[expect(
-    clippy::rest_pattern_accessible_field,
-    reason = "only the variant matters here; spelling each Unhealable field as `_` instead \
-              trips unneeded_field_pattern"
-)]
-fn error_class(err: &ReviewError) -> &'static str {
-    match *err {
-        ReviewError::Forgejo(_) | ReviewError::Host(_) => "forgejo",
-        ReviewError::Workspace(_) => "workspace",
-        ReviewError::Llm(_) => "llm",
-        ReviewError::Unhealable { .. } => "unhealable",
+        ReviewError::Forgejo(_) | ReviewError::Host(_) => (CommitStatusState::Error, "forgejo"),
+        ReviewError::Workspace(_) => (CommitStatusState::Error, "workspace"),
+        ReviewError::Llm(_) => (CommitStatusState::Failure, "llm"),
+        ReviewError::Unhealable { .. } => (CommitStatusState::Failure, "unhealable"),
+    };
+    tracing::error!(
+        repo = format!("{}/{}", job.owner, job.repo),
+        pr = job.pr_number,
+        error = %err,
+        "review failed"
+    );
+    observe(ReviewObservation::Failed {
+        duration,
+        error_class,
+    });
+    CommitStatus {
+        state,
+        target_url: String::new(),
+        description: truncate_status_description(&format!("auto_review failed: {err}")),
+        context: STATUS_CONTEXT.into(),
     }
 }
 
@@ -1933,6 +1953,7 @@ mod tests {
 
     use super::*;
 
+    use ar_llm::pricing::default_openai_price_table;
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
@@ -2088,6 +2109,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
             Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+        async fn embed_with_usage(
+            &self,
+            texts: &[String],
+        ) -> Result<(Vec<Vec<f32>>, u32, u32), LlmError> {
+            Ok((self.embed(texts).await?, 1, 0))
         }
     }
 
@@ -6165,6 +6192,101 @@ path_instructions:
             dispatcher.concurrency_limit.is_none(),
             "new_with_host should construct the normal dispatcher with default runtime settings"
         );
+    }
+
+    #[tokio::test]
+    async fn context_embeddings_use_the_same_budget_as_review_generation() {
+        let (store, _id) = learned_rule().await;
+        let pr = pr_repo_with(
+            &[("README.md", "base")],
+            &[("src/lib.rs", "pub fn bill() {}\n")],
+            &[],
+        );
+        let host = Arc::new(
+            RecordingReviewHost::default()
+                .with_head_clone_url(&pr.url)
+                .with_pr_head_sha(&pr.head_sha)
+                .with_pr_base_sha(&pr.base_sha)
+                .with_base_file("trunk", ".auto_review.yaml", "review:\n  token_cap: 1"),
+        );
+        let provider = Arc::new(CannedProvider::new(Vec::new()));
+        let router = router_with(Arc::clone(&provider))
+            .with(ModelTier::Embedding, Arc::new(ConstantEmbedder));
+        InlineDispatcher::new_with_host(Arc::<RecordingReviewHost>::clone(&host), Arc::new(router))
+            .with_learnings(Arc::new(store))
+            .dispatch(job_at(&pr.head_sha))
+            .await;
+
+        assert!(provider.seen.lock().unwrap().is_empty());
+        let statuses = host.status_requests.lock().unwrap();
+        let status = &statuses.last().unwrap().3;
+        assert_eq!(status.state, CommitStatusState::Pending);
+        assert_eq!(
+            status.description,
+            "auto_review: budget exhausted (token cap)"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_review_stays_pending_without_publication_or_failure() {
+        for (config, limit) in [
+            ("", "$0.0050 of $0.0050"),
+            (
+                "review:\n  cost_cap_usd: 0.005000000000000001",
+                "$0.0050 of $0.0050",
+            ),
+            (
+                "review:\n  cost_cap_usd: 1.0\n  token_cap: 1000",
+                "token cap",
+            ),
+        ] {
+            let host = Arc::new(
+                RecordingReviewHost::default()
+                    .with_pr_head_sha("deadbeef")
+                    .with_base_file("trunk", ".auto_review.yaml", config),
+            );
+            let provider = Arc::new(CannedProvider {
+                input_tokens: 1000,
+                ..CannedProvider::new(Vec::new())
+            });
+            let cap: f64 = 0.005;
+            let router = router_with(Arc::clone(&provider)).with_review_defaults(
+                default_openai_price_table(),
+                Some(cap),
+                None,
+                0.6,
+            );
+            let observer = Arc::new(RecordingObserver::default());
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(router),
+            )
+            .with_observer(Arc::<RecordingObserver>::clone(&observer));
+            dispatcher.dispatch(job_at("deadbeef")).await;
+            let statuses = host.status_requests.lock().unwrap();
+            let status = &statuses.last().unwrap().3;
+            assert_eq!(status.state, CommitStatusState::Pending);
+            assert_eq!(
+                status.description,
+                format!("auto_review: budget exhausted ({limit})")
+            );
+            assert!(host.review_requests.lock().unwrap().is_empty());
+            assert_eq!(provider.seen.lock().unwrap().len(), 1);
+            let seen = observer.seen.lock().unwrap();
+            assert!(matches!(
+                seen.last(),
+                Some(ReviewObservation::BudgetExhausted {
+                    duration: _duration
+                })
+            ));
+            assert!(!seen.iter().any(|event| matches!(
+                event,
+                ReviewObservation::Failed {
+                    duration: _duration,
+                    error_class: _class
+                }
+            )));
+        }
     }
 
     #[tokio::test]

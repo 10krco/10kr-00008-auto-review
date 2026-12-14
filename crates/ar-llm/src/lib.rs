@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod budget;
 pub mod openai;
 pub mod pricing;
 pub mod router;

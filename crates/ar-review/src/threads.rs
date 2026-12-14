@@ -313,7 +313,7 @@ async fn assess_thread(
             return false;
         }
     }
-    true
+    router.budget_error().is_none()
 }
 
 /// Require a positive assessment and a quotation from the supplied evidence.

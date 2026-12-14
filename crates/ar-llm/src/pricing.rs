@@ -1,3 +1,4 @@
+use crate::ModelTier;
 use alloc::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -32,13 +33,28 @@ pub struct PriceTable {
 }
 
 impl PriceTable {
+    /// Estimate a router call from provider usage. Embedding endpoints
+    /// report embedded tokens as input. Older tables may only set input.
+    #[inline]
+    #[must_use = "the estimate is the only output"]
+    pub fn estimate_call_usd(
+        &self,
+        tier: ModelTier,
+        provider_base_url: &str,
+        model: &str,
+        input_tokens: u32,
+        output_tokens: u32,
+    ) -> Option<f64> {
+        let price = self.price(provider_base_url, model)?;
+        if tier == ModelTier::Embedding && price.embedding > 0.0 {
+            Some(price.estimate(0, output_tokens, input_tokens))
+        } else {
+            Some(price.estimate(input_tokens, output_tokens, 0))
+        }
+    }
+
     #[inline]
     #[must_use = "the estimate is the only output; dropping it records no cost"]
-    #[expect(
-        clippy::float_arithmetic,
-        reason = "a USD cost estimate from per-million-token f64 rates is inherently floating \
-                  point; the result is reported, never used for exact accounting"
-    )]
     pub fn estimate_usage_usd(
         &self,
         provider_base_url: &str,
@@ -47,21 +63,34 @@ impl PriceTable {
         output_tokens: u32,
         embedding_tokens: u32,
     ) -> Option<f64> {
-        let price = self
-            .models
-            .get(&price_key(provider_base_url, model))
-            .or_else(|| self.models.get(model))?;
-        Some(
-            (f64::from(input_tokens) * price.input
-                + f64::from(output_tokens) * price.output
-                + f64::from(embedding_tokens) * price.embedding)
-                / 1_000_000.0,
-        )
+        let price = self.price(provider_base_url, model)?;
+        Some(price.estimate(input_tokens, output_tokens, embedding_tokens))
     }
 
     /// Replace or add every entry from `overrides`.
     fn extend(&mut self, overrides: PriceTable) {
         self.models.extend(overrides.models);
+    }
+
+    /// Prefer a provider-specific rate over a bare model name.
+    fn price(&self, provider_base_url: &str, model: &str) -> Option<&ModelPrice> {
+        self.models
+            .get(&price_key(provider_base_url, model))
+            .or_else(|| self.models.get(model))
+    }
+}
+
+impl ModelPrice {
+    /// Apply each rate to its corresponding token count.
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "USD estimates use per-million floating-point rates"
+    )]
+    fn estimate(&self, input_tokens: u32, output_tokens: u32, embedding_tokens: u32) -> f64 {
+        (f64::from(input_tokens) * self.input
+            + f64::from(output_tokens) * self.output
+            + f64::from(embedding_tokens) * self.embedding)
+            / 1_000_000.0
     }
 }
 

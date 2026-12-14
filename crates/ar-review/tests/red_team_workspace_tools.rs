@@ -985,6 +985,18 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_lambda_body_does_not_bind_in_enclosing_scope() {
+        let dir = tempdir().expect("workspace");
+        let source = "f = lambda: (target := 1)\ntarget = 2\nprint(target)";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:3"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn jsx_text_is_not_a_call() {
         let dir = tempdir().expect("workspace");
         let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
