@@ -221,18 +221,60 @@ pub(crate) fn render(
         &fallback
     };
     let (body, findings) = render_body(output, "", mapped, longest, footer, since);
-    let tail = body.strip_prefix(longest).unwrap_or_default();
-    (
-        format!("{summary}{tail}"),
-        format!("{fallback}{tail}"),
-        findings,
-    )
+    if let Some(tail) = body.strip_prefix(longest) {
+        return (
+            format!("{summary}{tail}"),
+            format!("{fallback}{tail}"),
+            findings,
+        );
+    }
+    // Truncation landed inside the header. Neither path can publish any
+    // sections, but both must retain the truncation notice and cost footer.
+    let budget = REVIEW_BODY_MAX_BYTES
+        .saturating_sub(footer.len())
+        .saturating_sub(NOTE.len());
+    let truncated =
+        |prefix: &str| format!("{}{NOTE}{footer}", char_boundary_prefix(prefix, budget));
+    (truncated(&summary), truncated(&fallback), findings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{preamble, Counts, Decision, Header, Mode, Suppressed};
     use crate::outstanding::recommendation_paragraph;
+
+    #[test]
+    fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
+        let header = Header {
+            decision: Decision::ChangesRequested,
+            metadata: true,
+            mode: Mode::Shadow,
+            profile: "standard",
+            suppressed: &Suppressed::default(),
+            verdict: &format!(
+                "Changes requested\n\nMerge recommendation: {}",
+                "\u{2014}".repeat(12_000)
+            ),
+        };
+        let output = super::ReviewOutput {
+            summary: String::new(),
+            walkthrough: String::new(),
+            mermaid: String::new(),
+            findings: Vec::new(),
+        };
+        let (summary, fallback, _) = super::render(
+            &output,
+            &header,
+            "",
+            super::MappedFindings::default(),
+            "cost",
+            "",
+        );
+        for body in [summary, fallback] {
+            assert!(body.len() <= super::REVIEW_BODY_MAX_BYTES);
+            assert!(body.ends_with("\n\n[review body truncated]\ncost"));
+        }
+    }
 
     #[test]
     fn summary_header_follows_the_event() {
