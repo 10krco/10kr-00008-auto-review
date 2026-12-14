@@ -23,6 +23,13 @@ configured prerequisites pass. Once review is triggered, the bot:
    If the bot cannot confirm the summary update, it includes the full
    summary in a review instead.
 
+If the bot asks you to improve the title or description, edit it directly
+on the open, non-draft Forgejo PR. When Forgejo sends the edit webhook,
+the bot rechecks the metadata if it has already reviewed the current commit
+and the repository enables metadata checks. You don't need to comment or
+rerun CI. This check can clear a metadata-only block or flag a new problem.
+In webhook mode, the edit can also trigger the normal follow-up review.
+
 The status badge `auto_review` on the commit reflects the result:
 **success** = review completed (including summary-only updates), **failure** =
 the bot couldn't complete the review (LLM unhealable, etc.),

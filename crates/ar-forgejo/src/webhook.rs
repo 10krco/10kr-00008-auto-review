@@ -6,6 +6,25 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Original value of a field changed by a Forgejo pull request edit.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct Change {
+    pub from: String,
+}
+
+/// Forgejo reports only the fields that changed.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct ChangesPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Change>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<Change>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Comment {
@@ -107,6 +126,8 @@ pub enum PullRequestAction {
 #[non_exhaustive]
 pub struct PullRequestEvent {
     pub action: PullRequestAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<ChangesPayload>,
     pub number: u64,
     pub pull_request: PullRequest,
     pub repository: Repository,
@@ -137,6 +158,8 @@ pub struct Repository {
 pub struct User {
     #[serde(default)]
     pub id: u64,
+    #[serde(default)]
+    pub is_bot: bool,
     pub login: String,
 }
 
@@ -154,6 +177,23 @@ impl IssueCommentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "All three original values are present in the fixture"
+    )]
+    fn decodes_previous_values_on_forgejo_edits() {
+        let changes: ChangesPayload = serde_json::from_value(serde_json::json!({
+            "body": {"from": ""},
+            "ref": {"from": "main"},
+            "title": {"from": "old"}
+        }))
+        .expect("decode changes");
+        assert_eq!(changes.body.expect("body").from, "");
+        assert_eq!(changes.reference.expect("ref").from, "main");
+        assert_eq!(changes.title.expect("title").from, "old");
+    }
 
     #[test]
     #[expect(
@@ -186,6 +226,7 @@ mod tests {
             "sender": {"login": "alice", "id": 1}
         });
         let evt: PullRequestEvent = serde_json::from_value(raw).expect("decode");
+        assert!(evt.changes.is_none());
         assert_eq!(evt.action, PullRequestAction::Opened);
         assert_eq!(evt.pull_request.head.sha, "deadbeef");
     }
