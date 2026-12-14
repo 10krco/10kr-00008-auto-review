@@ -1593,7 +1593,7 @@ async fn review_with_walkthrough(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
-    let fixes = history::later::assess(&history, &args, &llm, increment, labels).await;
+    let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;

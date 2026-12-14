@@ -985,7 +985,9 @@ async fn run_review_input(
         vector_store,
         &job,
         &base_ref,
-        incremental_from,
+        last_reviewed_sha
+            .as_deref()
+            .filter(|previous| *previous != job.head_sha),
     )
     .await
     {

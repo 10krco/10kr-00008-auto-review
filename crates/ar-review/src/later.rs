@@ -1,10 +1,13 @@
 //! Assess open postings against a new reviewed revision before publication.
 use super::{message_text, Annotations, History, Occurrence};
 use crate::addressed::{
-    compare_for_judgment, judge_addressed, region_touched, Region, Verdict, DEFAULT_CONTEXT,
+    compare_for_judgment, judge_addressed, region_touched, DiffEvidence, Region, Verdict,
+    DEFAULT_CONTEXT,
 };
 use crate::ignored::judgment_diff;
+use crate::mapping::unique_findings;
 use crate::pipeline::ReviewArgs;
+use crate::workspace::PreparedWorkspace;
 use ar_index::findings::{EvaluationSource, Finding, FindingKey};
 use ar_index::sensitive::is_credential_path;
 use ar_index::FindingStore;
@@ -125,6 +128,7 @@ pub(crate) async fn assess(
     args: &ReviewArgs<'_>,
     llm: &Router,
     delta: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
     labels: &Annotations,
 ) -> Option<HashMap<u64, EvaluationSource>> {
     let previous = args.previous_review_sha?.trim();
@@ -136,65 +140,84 @@ pub(crate) async fn assess(
         return None;
     }
     let mut fixes = HashMap::new();
-    if llm.provider(ModelTier::Cheap).is_err() {
+    if llm.provider(ModelTier::Cheap).is_err() || history.open.is_empty() {
         return Some(fixes);
     }
-    if history.open.is_empty() {
-        return Some(fixes);
-    }
-    let fetched;
-    let raw = if let Some(increment) = delta {
-        increment
-    } else {
-        let Ok(diff) = args
-            .host
-            .get_compare_diff(args.owner, args.repo, previous, args.head_sha)
-            .await
-        else {
-            return Some(fixes);
-        };
-        fetched = diff;
-        &fetched
-    };
-    let safe = judgment_diff(raw, args.ignored_paths);
-    let evidence = compare_for_judgment(&safe, None, |_| true);
-    let mut contents = Contents::new();
+    let evidence = changes(history, args, previous, workspace, delta).await;
+
     let mut ids = Vec::new();
     let mut items = Vec::new();
-    for prior in &history.open {
-        let finding = &prior.finding;
-        if labels.confirmed.contains(&prior.id)
-            || args.ignored_paths.is_match(&finding.path)
-            || is_credential_path(&finding.path)
-        {
-            continue;
-        }
-        let Some(file) = evidence.files.get(&finding.path) else {
-            continue;
-        };
-        let candidate =
-            match region_touched(file, finding.line_start, finding.line_end, DEFAULT_CONTEXT) {
-                Region::FileDeleted => {
-                    fixes.insert(prior.id, EvaluationSource::Deterministic);
-                    continue;
-                }
-                Region::Touched => file.judge_item(finding.clone()),
-                Region::Untouched
-                    if missing(
-                        &mut contents,
-                        args,
-                        finding,
-                        prior.head.as_deref().unwrap_or(previous),
-                    )
-                    .await =>
-                {
-                    file.moved_item(finding.clone())
-                }
-                Region::Untouched => None,
+    // Retain at most one older comparison and one pair of file bodies.
+    let mut open = history
+        .open
+        .iter()
+        .filter(|posting| !labels.confirmed.contains(&posting.id))
+        .collect::<Vec<_>>();
+    open.sort_by_key(|prior| (&prior.head, &prior.finding.path));
+    for revision in open.chunk_by(|left, right| left.head == right.head) {
+        let mut older = None;
+        for path in revision.chunk_by(|left, right| left.finding.path == right.finding.path) {
+            let Some(first) = path.first() else {
+                continue;
             };
-        if let Some(item) = candidate {
-            ids.push(prior.id);
-            items.push(item);
+            let name = &first.finding.path;
+            if args.ignored_paths.is_match(name) || is_credential_path(name) {
+                continue;
+            }
+            let current = if evidence.files.contains_key(name) {
+                &evidence
+            } else if let Some(base) = first
+                .head
+                .as_deref()
+                .filter(|base| *base != previous && *base != args.head_sha)
+            {
+                if older.is_none() {
+                    older = Some(changes(history, args, base, workspace, None).await);
+                }
+                let Some(other) = older.as_ref() else {
+                    continue;
+                };
+                other
+            } else {
+                continue;
+            };
+            let Some(file) = current.files.get(name) else {
+                continue;
+            };
+            let mut contents = Contents::new();
+            for prior in path {
+                let finding = &prior.finding;
+                let candidate = match region_touched(
+                    file,
+                    finding.line_start,
+                    finding.line_end,
+                    DEFAULT_CONTEXT,
+                ) {
+                    Region::FileDeleted => {
+                        fixes.insert(prior.id, EvaluationSource::Deterministic);
+                        continue;
+                    }
+                    Region::Touched => file
+                        .judge_item(finding.clone())
+                        .or_else(|| file.moved_item(finding.clone())),
+                    Region::Untouched
+                        if missing(
+                            &mut contents,
+                            args,
+                            finding,
+                            prior.head.as_deref().unwrap_or(previous),
+                        )
+                        .await =>
+                    {
+                        file.moved_item(finding.clone())
+                    }
+                    Region::Untouched => None,
+                };
+                if let Some(item) = candidate {
+                    ids.push(prior.id);
+                    items.push(item);
+                }
+            }
         }
     }
     for (id, verdict) in ids.into_iter().zip(judge_addressed(llm, &items).await) {
@@ -232,7 +255,7 @@ pub(crate) async fn since(
         }
         list(section, &prior.finding.path, &prior.finding.title);
     }
-    for finding in &output.findings {
+    for finding in unique_findings(&output.findings) {
         list(
             if labels.reappeared(finding) {
                 &mut again
@@ -260,6 +283,39 @@ pub(crate) async fn since(
     }
     summary
 }
+/// Compare pinned revisions and retain only relevant validated edits.
+async fn changes(
+    history: &History,
+    args: &ReviewArgs<'_>,
+    previous: &str,
+    workspace: Option<&PreparedWorkspace>,
+    delta: Option<&str>,
+) -> DiffEvidence {
+    let local = match workspace {
+        Some(repo) => repo.later_diff(previous, args.head_sha, delta).await,
+        None => None,
+    };
+    let raw = if let Some(diff) = local {
+        diff
+    } else {
+        let Ok(direct) = args
+            .host
+            .get_outcome_diff(args.owner, args.repo, previous, args.head_sha)
+            .await
+        else {
+            return DiffEvidence::default();
+        };
+        direct.diff.into()
+    };
+    let safe = judgment_diff(&raw, args.ignored_paths);
+    compare_for_judgment(&safe, None, |path| {
+        history
+            .open
+            .iter()
+            .any(|posting| posting.finding.path == path)
+    })
+}
+
 /// Keep each entry to a single line.
 fn list(section: &mut String, path: &str, title: &str) {
     if write!(

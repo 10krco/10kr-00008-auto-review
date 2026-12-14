@@ -298,6 +298,29 @@ impl ar_review::ReviewHost for RecordingHost {
         }))
     }
 
+    async fn get_outcome_diff(
+        &self,
+        _: &str,
+        _: &str,
+        base: &str,
+        _: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        use std::collections::HashMap;
+        let diff = if base == "sibling"
+            || (base == "previous" && self.previous == Some("after-delete"))
+        {
+            "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+        } else {
+            self.delta
+                .unwrap_or("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n")
+        };
+        Ok(ar_forge::OutcomeDiff {
+            diff: diff.into(),
+            inventory: None,
+            path_evidence: HashMap::new(),
+        })
+    }
+
     async fn get_pr_diff(
         &self,
         _owner: &str,
@@ -2896,12 +2919,29 @@ async fn later_commit_acknowledges_only_bot_findings() {
     const TOUCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -4 +4 @@\n-old\n+fixed\n";
     const FAR: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-old\n+fixed\n";
     const REMOVE: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    const RENAMED: &str = "diff --git a/src/lib.rs b/src/new.rs\nsimilarity index 90%\nrename from src/lib.rs\nrename to src/new.rs\n--- a/src/lib.rs\n+++ b/src/new.rs\n@@ -9 +9 @@\n-old\n+new\n";
     const MIXED: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/ignored b/ignored\n@@ -1 +1 @@\n-a\n+b\n";
     let (body, finding, _) = original_finding().await;
     let mut run = prior_run();
     run.head_sha = "previous".into();
     for (author, previous, delta, changed, disabled, source) in [
         ("bot", Some("previous"), "", false, false, Some("llm_judge")),
+        (
+            "bot",
+            Some("sibling"),
+            "",
+            false,
+            false,
+            Some("deterministic"),
+        ),
+        (
+            "bot",
+            Some("after-delete"),
+            "diff --git a/other b/other\n@@ -1 +1 @@\n-old\n+new\n",
+            false,
+            false,
+            Some("deterministic"),
+        ),
         (
             "bot",
             Some("previous"),
@@ -2913,6 +2953,14 @@ async fn later_commit_acknowledges_only_bot_findings() {
         ("bot", Some("previous"), REMOVE, false, true, None),
         ("bot", Some("previous"), FAR, false, false, None),
         ("bot", Some("previous"), FAR, true, false, Some("llm_judge")),
+        (
+            "bot",
+            Some("previous"),
+            RENAMED,
+            false,
+            false,
+            Some("llm_judge"),
+        ),
         ("alice", Some("previous"), TOUCH, false, false, None),
         ("bot", Some("head"), TOUCH, false, false, None),
         ("bot", None, TOUCH, false, false, None),
@@ -2946,13 +2994,13 @@ async fn later_commit_acknowledges_only_bot_findings() {
         let (host, _, _, judge) =
             submit_with_history("ignored_paths: [ignored]", vec![], fixture, Some(&store)).await;
         let edits = host.inline_edits.lock().expect("edits").clone();
+        let rows = store.findings_for_pr(&run.pr).await.expect("rows");
+        let row = rows.first().expect("stored");
         assert_eq!(
             edits.len(),
             usize::from(source.is_some()),
             "{author} {previous:?} {delta}"
         );
-        let rows = store.findings_for_pr(&run.pr).await.expect("rows");
-        let row = rows.first().expect("stored");
         assert_eq!(row.outcome_source.as_deref(), source);
         if let Some(expected) = source {
             assert_eq!(row.outcome, "addressed");
@@ -2960,23 +3008,27 @@ async fn later_commit_acknowledges_only_bot_findings() {
                 edits,
                 [(1, format!("\u{2705} **Addressed in head**\n\n{body}"))]
             );
-            let summary = host.summary();
-            assert!(
-                summary.contains("### Addressed\n- `src/lib.rs` Original"),
-                "{summary}"
-            );
-            for label in [
-                "Since last review",
-                "Addressed",
-                "Still open",
-                "New",
-                "Reappeared",
-                "Original",
-            ] {
-                assert!(summary.contains(label), "{summary}");
-            }
+            assert_addressed_summary(&host.summary());
             assert_eq!(judge.requests().len(), usize::from(expected == "llm_judge"));
         }
+    }
+}
+
+/// All four groups must be present even with just one addressed finding.
+fn assert_addressed_summary(summary: &str) {
+    assert!(
+        summary.contains("### Addressed\n- `src/lib.rs` Original"),
+        "{summary}"
+    );
+    for label in [
+        "Since last review",
+        "Addressed",
+        "Still open",
+        "New",
+        "Reappeared",
+        "Original",
+    ] {
+        assert!(summary.contains(label), "{summary}");
     }
 }
 
@@ -5137,5 +5189,26 @@ async fn summary_rechecks_concurrent_ready_before_finishing() {
         review.body.contains("Needs human review"),
         "{}",
         review.body
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public rerun with repeated candidates"
+)]
+async fn later_commit_acknowledges_one_copy_of_each_new_report() {
+    let (_, _, candidate) = original_finding().await;
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) =
+        submit_with_history("", vec![candidate.clone(), candidate], fixture, None).await;
+    let summary = host.summary();
+    assert_eq!(
+        summary.matches("- `src/lib.rs` Original").count(),
+        1,
+        "{summary}"
     );
 }

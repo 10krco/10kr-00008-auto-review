@@ -392,7 +392,8 @@ pub fn map_review(
 }
 
 /// Keep the first occurrence of each finding we can publish.
-fn unique_findings(findings: &[ReviewFinding]) -> impl Iterator<Item = &ReviewFinding> {
+#[expect(clippy::pub_with_shorthand, reason = "shared with review history")]
+pub(super) fn unique_findings(findings: &[ReviewFinding]) -> impl Iterator<Item = &ReviewFinding> {
     let mut seen_findings = Vec::new();
     findings.iter().filter(move |&finding| {
         let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)

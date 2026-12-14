@@ -1,7 +1,7 @@
 //! Pin PR mutations made by the review pipeline to the admitted snapshot.
 use ar_forge::{
-    ChangedFile, CreateReviewRequest, CreatedReview, HostError, OwnedReviewThread, PrReviewComment,
-    PullRequestSummary, PullReviewSummary, ReviewHost,
+    ChangedFile, CreateReviewRequest, CreatedReview, HostError, OutcomeDiff, OwnedReviewThread,
+    PrReviewComment, PullRequestSummary, PullReviewSummary, ReviewHost,
 };
 use ar_forgejo::CommitStatus;
 use async_trait::async_trait;
@@ -138,6 +138,16 @@ impl ReviewHost for PublicationHost<'_> {
         self.host
             .get_file_content(owner, repo, file_path, ref_)
             .await
+    }
+
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<OutcomeDiff, HostError> {
+        self.host.get_outcome_diff(owner, repo, base, head).await
     }
 
     async fn get_pr_diff(
