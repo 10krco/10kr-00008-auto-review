@@ -292,11 +292,12 @@ pub(crate) async fn since(
     results: Option<HashMap<u64, EvaluationSource>>,
     output: &ReviewOutput,
     labels: &Annotations,
-) -> String {
+) -> (String, usize, usize) {
     let mut summary = String::new();
     let Some(fixes) = results else {
-        return summary;
+        return (summary, labels.deduplicated.len(), 0);
     };
+    let mut resolved_count: usize = 0;
     let mut addressed = String::new();
     let mut open = String::new();
     let mut new = String::new();
@@ -306,6 +307,7 @@ pub(crate) async fn since(
         let mut section = &mut open;
         if let Some(source) = fixes.get(&prior.id) {
             if prior.edit(args, store, *source).await {
+                resolved_count = resolved_count.saturating_add(1);
                 section = &mut addressed;
                 if let Err(reason) = prior.bounded_acknowledgment(args, &mut remaining).await {
                     tracing::warn!(
@@ -352,7 +354,15 @@ pub(crate) async fn since(
             &entries
         });
     }
-    summary
+    (
+        summary,
+        history
+            .open
+            .len()
+            .saturating_sub(resolved_count)
+            .max(labels.deduplicated.len()),
+        resolved_count,
+    )
 }
 /// Recover the same bounded excerpt used for the original report.
 fn anchor(old: &str, finding: &Finding) -> String {

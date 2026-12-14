@@ -756,7 +756,7 @@ pub async fn summary_confirms_ready(
         .body
         .strip_prefix(SUMMARY_MARKER)
         .and_then(|body| body.strip_prefix("\n\n"))
-        .and_then(recommendation_paragraph);
+        .and_then(summary::recommendation);
     verdict.is_some() && verdict == recommendation_paragraph(&review.body)
 }
 
@@ -1164,9 +1164,10 @@ async fn submit_with_summary(
     target: SummaryTarget,
     req: &mut CreateReviewRequest,
     blocker: Option<&PrMetadataValidation>,
-    pending: &str,
+    bodies: (&str, &str),
     notice: &str,
 ) -> Result<Option<u64>, ReviewError> {
+    let (pending, fallback) = bodies;
     let publication = match target {
         SummaryTarget::Conversation(previous) => {
             publish_summary(args, bot, previous.as_ref(), pending)
@@ -1176,12 +1177,7 @@ async fn submit_with_summary(
         SummaryTarget::Review => None,
     };
     let Some((id, previous)) = publication else {
-        let details = pending
-            .strip_prefix(SUMMARY_MARKER)
-            .and_then(|body| body.strip_prefix("\n\n"))
-            .and_then(|body| body.strip_prefix(notice))
-            .unwrap_or(pending);
-        details.clone_into(&mut req.body);
+        fallback.clone_into(&mut req.body);
         return Ok(Some(
             args.host
                 .create_review(args.owner, args.repo, args.pr_number, req)
@@ -1514,6 +1510,34 @@ pub async fn review_pull_request_with_history(
     review_with_walkthrough(args, increment, workspace, store, walkthrough_base).await
 }
 
+/// Build the model input from the prepared repository and discussion.
+fn core_args<'run>(
+    args: &'run ReviewArgs<'_>,
+    llm: &'run LlmRouter,
+    (repo_full, diff, paths): (&'run str, &'run str, &'run [String]),
+    guidelines: GuidelineBlocks,
+    (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
+) -> ReviewCoreArgs<'run> {
+    ReviewCoreArgs {
+        review: args.review.clone(),
+        llm,
+        repo_full_name: repo_full,
+        pr_number: args.pr_number,
+        pr_title: args.pr_title,
+        pr_body: args.pr_body,
+        diff,
+        changed_files: paths,
+        guidelines,
+        repo_context: args.repo_context,
+        previous_review_sha: walkthrough_base,
+        prior_discussion,
+        fence_nonce,
+        verify_mode: args.verify_mode,
+        workspace_path: args.workspace_path,
+        min_severity: args.min_severity,
+    }
+}
+
 /// A caller supplying a standalone compare patch can request incremental
 /// guidance. Full review callers may know the previous head for history alone.
 async fn review_with_walkthrough(
@@ -1537,28 +1561,14 @@ async fn review_with_walkthrough(
     let bot_login = args.host.bot_login().await.unwrap_or_default();
     let (prior_discussion, prior, history) = prior_discussion(&args, &bot_login, store).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
-    let draft = run_review_core_with_increment(
-        ReviewCoreArgs {
-            review: args.review.clone(),
-            llm: &llm,
-            repo_full_name: &repo_full,
-            pr_number: args.pr_number,
-            pr_title: args.pr_title,
-            pr_body: args.pr_body,
-            diff: &diff,
-            changed_files: &paths,
-            guidelines: guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
-            repo_context: args.repo_context,
-            previous_review_sha: walkthrough_base,
-            prior_discussion: &prior_discussion,
-            fence_nonce: &fence_nonce,
-            verify_mode: args.verify_mode,
-            workspace_path: args.workspace_path,
-            min_severity: args.min_severity,
-        },
-        pruned_increment.as_deref(),
-    )
-    .await?;
+    let core = core_args(
+        &args,
+        &llm,
+        (&repo_full, &diff, &paths),
+        guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
+        (walkthrough_base, &prior_discussion, &fence_nonce),
+    );
+    let draft = run_review_core_with_increment(core, pruned_increment.as_deref()).await?;
     let mut output = draft.output;
     retain_in_scope(&mut output, &diff);
     let metadata_blocker = validate_pr_metadata(&args, &llm, &fence_nonce)
@@ -1581,17 +1591,17 @@ async fn review_with_walkthrough(
     .await;
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
-    let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
+    let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy);
     let noise = effective_policy(&args.review, args.min_severity);
     let cap = noise.max_inline_comments;
-    let (mut req, rec, mapped) = map_review_with_evidence(
+    let (mut req, rec, mut mapped) = map_review_with_evidence(
         &output,
         &posting_context(&args, &repo_full, &diff, cap, workspace),
         metadata_blocker.is_some(),
         labels,
         &thread_status,
         withheld_paths,
-        (&config_advisory, inputs, policy),
+        (&config_advisory, inputs.await, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
     let guard = publication_lock(&args).lock_owned().await;
@@ -1599,18 +1609,31 @@ async fn review_with_walkthrough(
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
     let decision = apply_approval(&args, reviewer, policy.mode, rec, &mut req).await;
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
-    let profile = noise.profile;
-    let suppressed = &draft.suppressed;
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
-    let verdict = review_verdict(&req.body, None, blocker);
-    let since = history::later::since(&history, &args, store, fixes, &output, labels).await;
-    let sections = (verdict.as_str(), since.as_str());
-    let (body, mut findings) = summary::render(
-        &output, sections, profile, suppressed, mapped, &footer, &notice,
-    );
-    let review_id =
-        submit_with_summary(&args, &bot_login, target, &mut req, blocker, &body, &notice).await?;
+    let (since, open, addressed) =
+        history::later::since(&history, &args, store, fixes, &output, labels).await;
+    mapped.reconcile(open, addressed);
+    let header = summary::Header {
+        decision,
+        metadata: blocker.is_some(),
+        mode: policy.mode,
+        profile: noise.profile,
+        suppressed: &draft.suppressed,
+        verdict: &review_verdict(&req.body, None, blocker),
+    };
+    let (body, fallback, mut findings) =
+        summary::render(&output, &header, &since, mapped, &footer, &notice);
+    let review_id = submit_with_summary(
+        &args,
+        &bot_login,
+        target,
+        &mut req,
+        blocker,
+        (&body, &fallback),
+        &notice,
+    )
+    .await?;
     drop(guard);
     bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
