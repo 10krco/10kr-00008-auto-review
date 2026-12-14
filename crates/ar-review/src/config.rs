@@ -25,6 +25,7 @@ const KNOWN_KEYS: &[&str] = &[
     "guideline_files",
     "guidelines",
     "ignored_paths",
+    "linked_issues",
     "pr_metadata_check",
     "override_approvers",
     "path_instructions",
@@ -142,6 +143,32 @@ pub(crate) enum Profile {
     Thorough,
 }
 
+/// Base-branch policy for optional issue context.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) struct LinkedIssueSettings {
+    /// Permit explicitly qualified references to other repositories.
+    pub allow_cross_repo: bool,
+    /// Fetch issue context during hosted reviews.
+    pub enabled: bool,
+    /// Maximum number of distinct lookups per review.
+    pub max_issues: usize,
+}
+
+impl Default for LinkedIssueSettings {
+    fn default() -> Self {
+        Self {
+            allow_cross_repo: false,
+            enabled: true,
+            max_issues: 3,
+        }
+    }
+}
+
 /// Review policy selected by the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,6 +179,12 @@ pub struct ReviewSettings {
     agent_prompts: Option<bool>,
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
+    /// Operator approvals never come from repository YAML.
+    #[serde(skip)]
+    issue_sharing: String,
+    /// Resolved separately from the top-level mapping.
+    #[serde(skip)]
+    linked_issues: LinkedIssueSettings,
     /// Maximum number of new inline conversations per review.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     max_inline_comments: Option<usize>,
@@ -174,6 +207,25 @@ impl ReviewSettings {
     /// Enable prompts by default on both hosts.
     pub(crate) fn agent_prompts(&self) -> bool {
         self.agent_prompts.unwrap_or(true)
+    }
+
+    /// Return stable source and destination IDs only for an approved direction.
+    pub(crate) fn issue_sharing_ids(&self, source: &str, destination: &str) -> Option<(u64, u64)> {
+        self.issue_sharing.split(',').find_map(|entry| {
+            let (source_spec, destination_spec) = entry.trim().split_once('>')?;
+            let (from, source_id) = source_spec.rsplit_once('@')?;
+            let (to, destination_id) = destination_spec.rsplit_once('@')?;
+            if !from.eq_ignore_ascii_case(source) || !to.eq_ignore_ascii_case(destination) {
+                return None;
+            }
+            let ids = (source_id.parse().ok()?, destination_id.parse().ok()?);
+            (ids.0 != 0 && ids.1 != 0).then_some(ids)
+        })
+    }
+
+    /// Closing reference policy from the base branch.
+    pub(crate) fn linked_issues(&self) -> &LinkedIssueSettings {
+        &self.linked_issues
     }
 
     /// Yield each matching rule once, in declaration order.
@@ -233,6 +285,14 @@ impl ReviewSettings {
             && !self.allow_categories.contains(&category)
             && (excluded || self.suppress_categories.contains(&category))
     }
+
+    /// Supply the operator's comma-separated provider:source>destination approvals.
+    #[inline]
+    #[must_use = "the result carries the operator approvals"]
+    pub fn with_issue_sharing(mut self, approvals: String) -> Self {
+        self.issue_sharing = approvals;
+        self
+    }
 }
 
 /// Parsed `.auto_review.yaml` body.
@@ -287,6 +347,10 @@ pub struct RepoConfig {
     /// rendering.
     #[serde(default)]
     pub ignored_paths: Vec<String>,
+
+    /// Keep invalid issue settings isolated from the rest of the review.
+    #[serde(default = "empty_guideline_mapping")]
+    linked_issues: serde_yaml::Value,
 
     #[serde(default, deserialize_with = "deserialize_pr_metadata_check")]
     pub pr_metadata_check: PrMetadataCheck,
@@ -459,6 +523,14 @@ impl RepoConfig {
             .any(|approver| approver.eq_ignore_ascii_case(login))
     }
 
+    /// Reject malformed settings without changing other review policy.
+    fn linked_issues(&self) -> Result<LinkedIssueSettings, serde_yaml::Error> {
+        if !self.linked_issues.is_mapping() {
+            return Err(serde_yaml::Error::custom("linked_issues must be a mapping"));
+        }
+        serde_yaml::from_value(self.linked_issues.clone())
+    }
+
     /// Decode only the bounded prefix, logging entry positions without rule contents.
     fn path_rules(&self) -> Vec<CompiledPathInstruction> {
         let Some(entries) = self.path_instructions.as_sequence() else {
@@ -506,6 +578,13 @@ impl RepoConfig {
                 tracing::warn!("invalid review settings, using default review settings");
                 ReviewSettings::default()
             });
+        settings.linked_issues = self.linked_issues().unwrap_or_else(|_invalid| {
+            tracing::warn!("invalid linked_issues settings, skipping issue lookup");
+            LinkedIssueSettings {
+                enabled: false,
+                ..LinkedIssueSettings::default()
+            }
+        });
         settings.path_instructions = self.path_rules();
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
@@ -519,6 +598,16 @@ impl RepoConfig {
         });
         settings
     }
+
+    /// A failed base read cannot establish whether the repository opted out.
+    pub(crate) fn unavailable() -> Self {
+        let mut policy = serde_yaml::Mapping::new();
+        policy.insert("enabled".into(), false.into());
+        Self {
+            linked_issues: serde_yaml::Value::Mapping(policy),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for RepoConfig {
@@ -530,6 +619,7 @@ impl Default for RepoConfig {
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
             guideline_files: empty_guideline_mapping(),
+            linked_issues: empty_guideline_mapping(),
             guidelines: String::new(),
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
@@ -731,6 +821,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     config.approval()?;
     config.decode_review()?;
     config.guideline_files()?;
+    config.linked_issues()?;
     let entries = config
         .path_instructions
         .as_sequence()

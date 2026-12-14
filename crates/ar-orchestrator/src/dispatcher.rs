@@ -1103,7 +1103,9 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_history(
         ReviewArgs {
-            review: config.review(),
+            review: config
+                .review()
+                .with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
             provider: forgejo.provider(),
             finding_feedback_hint,
             approval,
@@ -2347,6 +2349,22 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .cloned())
         }
 
+        async fn get_issue(
+            &self,
+            owner: &str,
+            repo: &str,
+            issue_number: u64,
+        ) -> Result<Option<ar_forge::IssueSummary>, ar_forge::HostError> {
+            Ok(Some(ar_forge::IssueSummary {
+                title: format!("Issue for {owner}/{repo}#{issue_number}"),
+                body: "Acceptance criteria from the forge".to_owned(),
+                html_url: String::new(),
+                number: issue_number,
+                state: "open".to_owned(),
+                is_pull_request: false,
+            }))
+        }
+
         async fn get_pr_diff(
             &self,
             owner: &str,
@@ -2414,6 +2432,18 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                         .clone()
                         .unwrap_or_else(|| "base".to_owned()),
                 },
+            })
+        }
+
+        async fn get_repository_id(
+            &self,
+            owner: &str,
+            repo: &str,
+        ) -> Result<u64, ar_forge::HostError> {
+            Ok(if (owner, repo) == ("alice", "widgets") {
+                1
+            } else {
+                2
             })
         }
 
@@ -5157,6 +5187,97 @@ path_instructions:
             vec!["base-maintainer".to_owned()]
         );
         assert!(!out.config.is_override_approver("pr-author"));
+    }
+
+    fn rerun_with_issue_sharing(test: &str, pairs: &str) -> bool {
+        use std::process::Command;
+        // Keep each test's operator environment isolated from parallel reviews.
+        if env::var("AR_ISSUE_SHARING").as_deref() != Ok(pairs) {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env("AR_ISSUE_SHARING", pairs)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return true;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn linked_issue_sharing_requires_matching_operator_pair() {
+        let pairs = "github:wrong/host@2>alice/widgets@1,forgejo:other/repo@2>other/dest@1,forgejo:team/source@2>alice/widgets@1";
+        if rerun_with_issue_sharing(
+            "dispatcher::tests::linked_issue_sharing_requires_matching_operator_pair",
+            pairs,
+        ) {
+            return;
+        }
+        let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&head.url)
+            .with_base_file(
+                "trunk",
+                ".auto_review.yaml",
+                "linked_issues: {allow_cross_repo: true}",
+            );
+        host.set_pr_head_sha(&head.sha);
+        let mut live = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        live.body = "Fixes wrong/host#1, closes other/repo#2, resolves team/source#3".to_owned();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        let provider = Arc::new(CannedProvider::new(vec![]));
+        run_with(&host, Arc::clone(&provider), None, &head.sha).await;
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(prompt.contains("Issue for team/source#3"));
+        assert!(!prompt.contains("Issue for wrong/host"));
+        assert!(!prompt.contains("Issue for other/repo"));
+    }
+
+    #[tokio::test]
+    async fn review_generation_includes_linked_issue_from_live_description() {
+        if rerun_with_issue_sharing(
+            "dispatcher::tests::review_generation_includes_linked_issue_from_live_description",
+            "forgejo:alice/widgets@1>alice/widgets@1",
+        ) {
+            return;
+        }
+        let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
+        let host = RecordingReviewHost::default().with_head_clone_url(&head.url);
+        host.set_pr_head_sha(&head.sha);
+        let mut live = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        live.body = "Fixes #12".to_owned();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        let provider = Arc::new(CannedProvider::new(vec![]));
+
+        run_with(&host, Arc::clone(&provider), None, &head.sha).await;
+
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(prompt.contains("Issue for alice/widgets#12\nAcceptance criteria from the forge"));
+    }
+
+    #[tokio::test]
+    async fn review_generation_skips_linked_issue_when_base_config_is_unavailable() {
+        if rerun_with_issue_sharing("dispatcher::tests::review_generation_skips_linked_issue_when_base_config_is_unavailable","forgejo:alice/widgets@1>alice/widgets@1") { return; }
+        let head = head_repo_with(&[("src/lib.rs", "pub fn context() {}\n")]);
+        let host = RecordingReviewHost {
+            file_error: Some("API error 500: upstream unavailable".to_owned()),
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&head.url);
+        host.set_pr_head_sha(&head.sha);
+        let mut live = host.get_pull_request("alice", "widgets", 42).await.unwrap();
+        live.body = "Fixes #12".to_owned();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        let provider = Arc::new(CannedProvider::new(vec![]));
+
+        run_with(&host, Arc::clone(&provider), None, &head.sha).await;
+
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(!prompt.contains("Linked issues"));
     }
 
     #[tokio::test]

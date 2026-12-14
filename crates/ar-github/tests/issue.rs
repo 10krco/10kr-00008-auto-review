@@ -317,3 +317,58 @@ async fn app_review_host_get_issue_returns_none_on_404() -> TestResult {
     assert!(issue.is_none());
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "integration test assertions"
+)]
+#[expect(clippy::expect_used, reason = "a transfer must return a lookup error")]
+async fn get_issue_rejects_transferred_issue() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/other/repo/issues/13"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/other/repo/issues/13"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = Client::new(&server.uri(), "app-jwt")?;
+    let host = InstallationReviewHost::new(client, "installation-token");
+    host.get_issue("owner", "repo", 12)
+        .await
+        .expect_err("transferred issue");
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::panic_in_result_fn,
+    reason = "integration test assertions"
+)]
+async fn issue_sharing_reads_repository_id_through_both_hosts() -> TestResult {
+    let id: u64 = 357;
+    let github = MockServer::start().await;
+    mount_installation_token(&github).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo"))
+        .and(header("authorization", "Bearer ghs_minted"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id})))
+        .expect(2)
+        .mount(&github)
+        .await;
+    let app = AppReviewHost::new(app_client(&github.uri())?);
+    let installation =
+        InstallationReviewHost::new(Client::new(&github.uri(), "app-jwt")?, "ghs_minted");
+    assert_eq!(app.get_repository_id("owner", "repo").await?, 357);
+    assert_eq!(installation.get_repository_id("owner", "repo").await?, 357);
+    Ok(())
+}

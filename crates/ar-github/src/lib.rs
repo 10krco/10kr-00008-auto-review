@@ -26,6 +26,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -404,6 +405,14 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, ar_forge::HostError> {
+        self.client
+            .get_repository_id(owner, repo, &self.installation_token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
         usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }
@@ -747,6 +756,8 @@ pub struct Client {
     http: reqwest::Client,
     /// Installation tokens reused until shortly before they expire.
     installation_tokens: Mutex<HashMap<InstallationTokenCacheKey, CachedInstallationToken>>,
+    /// Issue transfers may redirect to a repository outside the approved pair.
+    issue_http: reqwest::Client,
 }
 
 /// The authenticated GitHub App, as returned by `GET /app`.
@@ -802,12 +813,17 @@ impl Client {
             USER_AGENT,
             HeaderValue::from_static(concat!("auto_review/", env!("CARGO_PKG_VERSION"))),
         );
+        let issue_http = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .redirect(RedirectPolicy::none())
+            .build()?;
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .build()?;
 
         Ok(Self {
             http,
+            issue_http,
             base,
             app_auth,
             installation_tokens: Mutex::new(HashMap::new()),
@@ -1224,7 +1240,7 @@ impl Client {
         let url = self.url(&format!("repos/{owner}/{repo}/issues/{issue_number}"))?;
         let auth_value = Self::installation_auth_header(installation_token)?;
         let response = self
-            .http
+            .issue_http
             .get(url)
             .header(AUTHORIZATION, auth_value)
             .send()
@@ -1453,6 +1469,31 @@ impl Client {
             .get_with_installation_token(url, installation_token)
             .await?;
         Ok(repository.clone_url)
+    }
+
+    /// Resolve a repository identity without following repository renames.
+    async fn get_repository_id(
+        &self,
+        owner: &str,
+        repo: &str,
+        installation_token: &str,
+    ) -> Result<u64, Error> {
+        /// Stable repository identifier.
+        #[derive(Deserialize)]
+        struct Repository {
+            /// Numeric repository ID.
+            id: u64,
+        }
+        let url = self.url(&format!("repos/{owner}/{repo}"))?;
+        let auth_value = Self::installation_auth_header(installation_token)?;
+        let response = self
+            .issue_http
+            .get(url)
+            .header(AUTHORIZATION, auth_value)
+            .send()
+            .await?;
+        let repository: Repository = Self::decode_installation_get(response).await?;
+        Ok(repository.id)
     }
 
     /// `GET /repos/{owner}/{repo}/installation`: find the app installation

@@ -566,6 +566,63 @@ The reviewer tells the model which categories to skip. If the model still
 returns those findings, the reviewer counts them by category in the review
 body and removes them before verification.
 
+### Linked issues
+
+Write `Fixes #12`, `Closes: #3` or `Resolves #7` in the PR title or body
+to give the reviewer issue context. Repeat the keyword for each issue.
+The reviewer recognizes close, closes, closed, fix, fixes, fixed, resolve,
+resolves and resolved, ignoring case. Bare numbers, issue comments, URLs
+and links made only in the GitHub sidebar are excluded.
+
+By default the reviewer tries up to three distinct references, title first.
+Missing issues, failed lookups and references to PRs count toward this limit
+and are skipped. Redirects, including transferred issues, are skipped too.
+All lookups share a five-second deadline. When time runs
+out, the review continues with the issues already fetched.
+Each issue title and body shares a 4 KiB fence in an 8 KiB
+section. The reviewer treats this text as untrusted.
+
+Set these top-level options in the base branch's `.auto_review.yaml`.
+
+```yaml
+linked_issues:
+  enabled: true
+  max_issues: 3
+  allow_cross_repo: false
+```
+
+Set `enabled: false` to skip all lookups and omit the section.
+The reviewer also skips lookups when the base configuration cannot be read
+or parsed. A missing configuration file uses the defaults above.
+
+GitHub permits local lookups by default. On Forgejo, a team can have
+access to Pull Requests without access to Issues. Even for `Fixes #12`,
+the operator must approve sharing within the repository. For example,
+set `AR_ISSUE_SHARING='forgejo:alice/widgets@456>alice/widgets@456'` after
+confirming that PR readers may see the issues.
+
+For `Fixes team/source#12` in a PR against `alice/widgets`, the destination
+repository must enable `allow_cross_repo`. The operator must also approve
+that direction on the configured host. For example, on Forgejo set
+
+```sh
+export AR_ISSUE_SHARING='forgejo:team/source@123>alice/widgets@456'
+```
+
+The list is empty by default. Separate entries with commas. Each entry
+uses `github` or `forgejo` followed by the source and destination as shown.
+Use the numeric `id` from each forge's repository API response after
+the `@` symbol. The IDs above are examples. The reviewer checks names
+and IDs before reading the issue and checks again before using it.
+If an ID is unavailable or mismatched, the reviewer skips that issue.
+Names match without regard to ASCII case. The reverse direction and
+other hosts require separate entries. Recheck approvals if the configured
+host changes or a repository moves. Approve only when the source issue
+text may be shared with the model provider and readers of the PR review.
+
+Supply `AR_ISSUE_SHARING` in the service environment. With the Helm
+chart, add the key to the existing Secret named by `secrets.secretRef`.
+
 ### Repository guidelines
 
 Open **Guidelines applied** in the review summary to see which rules reached

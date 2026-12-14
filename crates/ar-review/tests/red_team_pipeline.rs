@@ -34,13 +34,13 @@ use core::time::Duration;
 use alloc::sync::Arc;
 use ar_prompts::{
     fence_untrusted, render_review_prompt, validate_review_output, FindingSide, GuidelineBlocks,
-    ReviewPromptInputs, ReviewSeverity, FENCE_MARKER_PREFIX,
+    LinkedIssues, ReviewPromptInputs, ReviewSeverity, FENCE_MARKER_PREFIX,
 };
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
 use tokio::task::yield_now;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -135,6 +135,7 @@ enum ThreadFailure {
     reason = "independent scripted host failures and provider capabilities"
 )]
 struct RecordingHost {
+    body: Option<&'static str>,
     cap: Option<usize>,
     changed_code: bool,
     delta: Option<&'static str>,
@@ -152,6 +153,8 @@ struct RecordingHost {
     inline_edits: Mutex<Vec<(u64, String)>>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    issue_requests: Mutex<Vec<String>>,
+    issue_sharing: &'static str,
     no_cheap: bool,
     other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
@@ -164,6 +167,7 @@ struct RecordingHost {
     prior_head: Option<String>,
     refuse_edit: bool,
     rejection: Option<Rejection>,
+    review_provider: Option<&'static str>,
     scenario: DiffScenario,
     stale: Option<bool>,
     thread_actions: Mutex<Vec<String>>,
@@ -331,6 +335,34 @@ impl ar_review::ReviewHost for RecordingHost {
         }))
     }
 
+    async fn get_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<ar_forge::IssueSummary>, ar_forge::HostError> {
+        self.issue_requests
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push(format!("{owner}/{repo}#{issue_number}"));
+        if issue_number == 11 {
+            sleep(Duration::from_secs(3)).await;
+        }
+        match issue_number {
+            13 => pending().await,
+            3 => Ok(None),
+            4 => Err(ar_forge::HostError::new("unavailable")),
+            _ => Ok(Some(ar_forge::IssueSummary {
+                body: format!("Acceptance criteria {issue_number}"),
+                html_url: String::new(),
+                is_pull_request: issue_number == 7,
+                number: issue_number,
+                state: "open".to_owned(),
+                title: format!("Issue title {issue_number}"),
+            })),
+        }
+    }
+
     async fn get_outcome_diff(
         &self,
         _: &str,
@@ -417,6 +449,14 @@ impl ar_review::ReviewHost for RecordingHost {
                 sha: "base".to_owned(),
             },
         })
+    }
+
+    async fn get_repository_id(&self, owner: &str, repo: &str) -> Result<u64, ar_forge::HostError> {
+        match (owner, repo) {
+            ("owner", "repo") => Ok(1),
+            ("missing", "id") => Err(ar_forge::HostError::new("unavailable")),
+            _ => Ok(2),
+        }
     }
 
     async fn issue_comments_may_be_capped(&self, count: usize) -> bool {
@@ -1278,6 +1318,7 @@ fn render(pr_body: &str, repo_context: &str, prior_discussion: &str) -> String {
         guidelines: GuidelineBlocks::new("Prefer small functions.", NONCE).0,
         repo_context,
         previous_review_sha: None,
+        linked_issues: LinkedIssues::default(),
         prior_discussion,
         fence_nonce: NONCE,
     })
@@ -2065,8 +2106,10 @@ async fn try_submit(
     let base_ref = review_base();
     let outcome = ar_review::pipeline::review_pull_request_with_history(
         ar_review::ReviewArgs {
-            review: config.review(),
-            provider: "forgejo",
+            review: config
+                .review()
+                .with_issue_sharing(host.issue_sharing.to_owned()),
+            provider: host.review_provider.unwrap_or("forgejo"),
             finding_feedback_hint: true,
             approval: config.approval().map_err(|_invalid| "invalid config"),
             increment_truncated: host.delta_truncated,
@@ -2079,7 +2122,7 @@ async fn try_submit(
             head_sha: host.unavailable_on_head.unwrap_or("head"),
             base_ref: &base_ref,
             pr_title: host.title.as_deref().unwrap_or("fix: something"),
-            pr_body: "body",
+            pr_body: host.body.unwrap_or("body"),
             ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
             config_path: ".auto_review.yaml",
             guidelines: "",
@@ -4823,6 +4866,7 @@ async fn agents_guideline_sections_are_prioritized_and_selectable() {
             guidelines,
             repo_context: "",
             previous_review_sha: None,
+            linked_issues: LinkedIssues::default(),
             prior_discussion: "",
             fence_nonce: NONCE,
         });
@@ -4966,6 +5010,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
         guidelines,
         repo_context: "",
         previous_review_sha: None,
+        linked_issues: LinkedIssues::default(),
         prior_discussion: "",
         fence_nonce: NONCE,
     });
@@ -6360,6 +6405,7 @@ async fn guideline_digest_reaches_both_verifiers() {
             guidelines,
             repo_context: "",
             previous_review_sha: None,
+            linked_issues: LinkedIssues::default(),
             prior_discussion: "",
             fence_nonce: NONCE,
             verify_mode,
@@ -6406,5 +6452,192 @@ async fn guideline_digest_reaches_both_verifiers() {
         assert!(digest.contains("\u{e9}\u{e9}") && digest.contains("[guidelines truncated]"));
         assert!(digest.contains("ROOT-REVIEW") && digest.contains("LOCAL-BUGBOT"));
         assert!(!prompt.contains("YAML-ONLY") && !prompt.contains("GENERAL-ONLY"));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect recorded host requests and model input"
+)]
+async fn linked_issues_limit_local_lookups_and_skip_non_issues() {
+    let fixture = RecordingHost {
+        issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:other/project@2>owner/repo@1",
+        title: Some("Fixes #12".to_owned()),
+        body: Some("Close other/project#9. Closes: #3. Resolves #7. Fixes #8"),
+        ..Default::default()
+    };
+    let (host, _, model, _) = submit_to(fixture, "{}", Vec::new()).await;
+    assert_eq!(
+        *host.issue_requests.lock().expect("lookups"),
+        ["owner/repo#12", "owner/repo#3", "owner/repo#7"]
+    );
+    let prompt = &model.requests().remove(0).messages.remove(0).content;
+    assert!(prompt.contains("Linked issues"));
+    assert!(prompt.contains("Issue title 12"));
+    assert!(prompt.contains("Acceptance criteria 12"));
+    assert!(!prompt.contains("Issue title 7"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect recorded issue lookups and review input"
+)]
+async fn linked_issues_cross_repo_requires_explicit_opt_in_and_errors_are_skipped() {
+    let yaml = "linked_issues: {allow_cross_repo: true, max_issues: 2}";
+    parse_repo_config_strict(yaml).expect("valid settings");
+    let fixture = RecordingHost {
+        issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:org/repo@2>owner/repo@1",
+        body: Some("Fixes #4, closes OWNER/Repo#4, fixes https://host/a/b#3, resolves org/repo#5, fixes #6"),
+        ..Default::default()
+    };
+    let (host, _, model, _) = submit_to(fixture, yaml, Vec::new()).await;
+    assert_eq!(
+        *host.issue_requests.lock().expect("requests"),
+        ["owner/repo#4", "org/repo#5"]
+    );
+    let prompt = &model.requests().remove(0).messages.remove(0).content;
+    assert!(prompt.contains("org/repo#5: Issue title 5\nAcceptance criteria 5"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect recorded issue lookups and review input"
+)]
+async fn linked_issues_disabled_or_invalid_policy_skips_lookup_and_section() {
+    for (valid, yaml) in [
+        (true, "linked_issues: {enabled: false}"),
+        (true, "linked_issues: {max_issues: 0}"),
+        (false, "linked_issues: {allow_cross_repo: true, typo: 1}"),
+        (false, "linked_issues: {enabled: 1}"),
+        (false, "linked_issues: {max_issues: -1}"),
+        (false, "linked_issues: {allow_cross_repo: 1}"),
+        (false, "linked_issues: null"),
+    ] {
+        assert_eq!(parse_repo_config_strict(yaml).is_ok(), valid, "{yaml}");
+        let fixture = RecordingHost {
+            issue_sharing: "forgejo:owner/repo@1>owner/repo@1,forgejo:org/repo@2>owner/repo@1",
+            body: Some("Fixes #1 and closes org/repo#2"),
+            ..Default::default()
+        };
+        let (host, _, model, _) = submit_to(fixture, yaml, Vec::new()).await;
+        assert!(host.issue_requests.lock().expect("requests").is_empty());
+        assert!(!model
+            .requests()
+            .remove(0)
+            .messages
+            .remove(0)
+            .content
+            .contains("Linked issues"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect lookups after a stalled forge response"
+)]
+async fn linked_issues_timeout_preserves_prior_context_and_continues_review() {
+    let fixture = RecordingHost {
+        review_provider: Some("github"),
+        body: Some("Fixes #11, fixes #13, fixes #14"),
+        ..Default::default()
+    };
+    let (host, _, model, _) = timeout(Duration::from_secs(6), submit_to(fixture, "{}", Vec::new()))
+        .await
+        .expect("stalled optional issue lookup should not block review");
+    assert_eq!(
+        *host.issue_requests.lock().expect("requests"),
+        ["owner/repo#11", "owner/repo#13"]
+    );
+    assert!(model
+        .requests()
+        .remove(0)
+        .messages
+        .remove(0)
+        .content
+        .contains("Issue title 11"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect recorded lookups and prompt"
+)]
+async fn linked_issues_destination_opt_in_alone_cannot_read_other_repositories() {
+    let fixture = RecordingHost {
+        body: Some("Fixes private/team#5"),
+        ..Default::default()
+    };
+    let yaml = "linked_issues: {allow_cross_repo: true}";
+    let (host, _, model, _) = submit_to(fixture, yaml, Vec::new()).await;
+    assert!(host.issue_requests.lock().expect("requests").is_empty());
+    assert!(!model
+        .requests()
+        .remove(0)
+        .messages
+        .remove(0)
+        .content
+        .contains("Linked issues"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect Forgejo issues unit requests"
+)]
+async fn linked_issues_forgejo_local_requires_operator_approval() {
+    let fixture = RecordingHost {
+        body: Some("Fixes #1 and resolves owner/repo#2"),
+        ..Default::default()
+    };
+    let (host, _, model, _) =
+        submit_to(fixture, "linked_issues: {enabled: true}", Vec::new()).await;
+    assert!(host.issue_requests.lock().expect("requests").is_empty());
+    assert!(!model
+        .requests()
+        .remove(0)
+        .messages
+        .remove(0)
+        .content
+        .contains("Linked issues"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect issue requests when a repository is replaced"
+)]
+async fn linked_issues_reused_repository_names_do_not_inherit_approval() {
+    for pair in [
+        "forgejo:org/repo>owner/repo",
+        "forgejo:org/repo@2>owner/repo@99",
+        "forgejo:org/repo@99>owner/repo@1",
+        "forgejo:missing/id@2>owner/repo@1",
+    ] {
+        let fixture = RecordingHost {
+            issue_sharing: pair,
+            body: Some("Fixes org/repo#5 and fixes missing/id#6"),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(
+            fixture,
+            "linked_issues: {allow_cross_repo: true}",
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            host.issue_requests.lock().expect("requests").is_empty(),
+            "{pair}"
+        );
     }
 }
