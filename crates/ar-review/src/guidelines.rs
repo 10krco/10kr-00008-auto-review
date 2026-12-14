@@ -107,6 +107,7 @@ pub fn scoped_instructions<'file>(
         }
         let glob = GlobBuilder::new(pattern)
             .literal_separator(true)
+            .backslash_escape(true)
             .build()
             .map_err(|_error| "invalid applyTo")?
             .compile_matcher();

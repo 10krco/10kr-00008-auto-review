@@ -4791,6 +4791,10 @@ async fn head_only_guidelines_never_enter_the_prompt() {
             "---\napplyTo: 'src/**/*.{ts,tsx}, docs/*.md'\n---\nBRACE-COPILOT",
         ),
         (
+            ".github/instructions/escaped.instructions.md",
+            "---\napplyTo: 'src/web/a\\,b.tsx'\n---\nESCAPED-COPILOT",
+        ),
+        (
             ".github/instructions/direct.instructions.md",
             "---\napplyTo: 'src/*.tsx'\n---\nUNRELATED-DIRECT",
         ),
@@ -4860,6 +4864,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     .expect("workspace");
     let files = [
         "src/web/app.tsx".to_owned(),
+        "src/web/a,b.tsx".to_owned(),
         ".claude/settings.json".to_owned(),
         "testing/TeSTS/sub/file.rs".to_owned(),
     ];
@@ -4895,6 +4900,7 @@ async fn head_only_guidelines_never_enter_the_prompt() {
     assert!(prompt.contains("GLOBAL-COPILOT"));
     assert!(prompt.contains("WEB-COPILOT"));
     assert!(prompt.contains("BRACE-COPILOT"));
+    assert!(prompt.contains("ESCAPED-COPILOT"));
     assert!(!prompt.contains("EXCLUDED-REVIEW"));
     assert!(!prompt.contains("UNRELATED-"));
     assert!(prompt.contains("path=\"CLAUDE.md\""));
