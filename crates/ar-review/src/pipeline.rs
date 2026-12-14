@@ -1250,7 +1250,8 @@ fn cost_footer(usage: &UsageLog) -> (String, f64) {
 /// and override-marker failures are logged and do not fail the review.
 #[inline]
 pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, ReviewError> {
-    review_pull_request_with_increment(args, None).await
+    let walkthrough_base = args.previous_review_sha;
+    review_with_walkthrough(args, None, None, None, walkthrough_base).await
 }
 
 /// Attach comparison provenance only for a locally computed patch.
@@ -1489,6 +1490,14 @@ pub async fn review_pull_request_with_workspace(
     review_pull_request_with_history(args, increment, workspace, None).await
 }
 
+/// Names included in the review context.
+fn review_paths(files: &[ChangedFile], ignored: &GlobSet) -> Vec<String> {
+    filter_changed_files(files, ignored)
+        .into_iter()
+        .map(|file| file.filename)
+        .collect()
+}
+
 /// Review the PR using persisted finding outcomes when available.
 ///
 /// # Errors
@@ -1501,16 +1510,26 @@ pub async fn review_pull_request_with_history(
     workspace: Option<&PreparedWorkspace>,
     store: Option<&dyn ar_index::FindingStore>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    let walkthrough_base = increment.and(args.previous_review_sha);
+    review_with_walkthrough(args, increment, workspace, store, walkthrough_base).await
+}
+
+/// A caller supplying a standalone compare patch can request incremental
+/// guidance. Full review callers may know the previous head for history alone.
+async fn review_with_walkthrough(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
+    store: Option<&dyn ar_index::FindingStore>,
+    walkthrough_base: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
     log_review_target(&args);
     let (llm, usage) = router_with_usage_log(args.llm);
 
     let raw_diff = full_review_diff(&args).await?;
     let changed_files = review_files(&args).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let paths: Vec<_> = filter_changed_files(&changed_files, args.ignored_paths)
-        .into_iter()
-        .map(|file| file.filename)
-        .collect();
+    let paths = review_paths(&changed_files, args.ignored_paths);
     let (diff, withheld_paths, pruned_increment) =
         prepare_diffs(&raw_diff, increment, args.ignored_paths);
     let repo_full = format!("{}/{}", args.owner, args.repo);
@@ -1530,7 +1549,7 @@ pub async fn review_pull_request_with_history(
             changed_files: &paths,
             guidelines: guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
             repo_context: args.repo_context,
-            previous_review_sha: args.previous_review_sha,
+            previous_review_sha: walkthrough_base,
             prior_discussion: &prior_discussion,
             fence_nonce: &fence_nonce,
             verify_mode: args.verify_mode,
@@ -1574,6 +1593,7 @@ pub async fn review_pull_request_with_history(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
+    let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
@@ -1584,8 +1604,10 @@ pub async fn review_pull_request_with_history(
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let verdict = review_verdict(&req.body, None, blocker);
+    let since = history::later::since(&history, &args, store, fixes, &output, labels).await;
+    let sections = (verdict.as_str(), since.as_str());
     let (body, mut findings) = summary::render(
-        &output, &verdict, profile, suppressed, mapped, &footer, &notice,
+        &output, sections, profile, suppressed, mapped, &footer, &notice,
     );
     let review_id =
         submit_with_summary(&args, &bot_login, target, &mut req, blocker, &body, &notice).await?;

@@ -118,9 +118,14 @@ enum Rejection {
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent scripted host failures and provider capabilities"
+)]
 struct RecordingHost {
     cap: Option<usize>,
     changed_code: bool,
+    delta: Option<&'static str>,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
     during_summary: Option<ar_forge::PullReviewSummary>,
@@ -129,12 +134,15 @@ struct RecordingHost {
     history_failure: Option<&'static str>,
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
+    inline_edits: Mutex<Vec<(u64, String)>>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
+    no_cheap: bool,
     other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    previous: Option<&'static str>,
     prior: Vec<ar_forge::PrReviewComment>,
     prior_body: String,
     prior_event: Option<&'static str>,
@@ -250,6 +258,20 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(())
     }
 
+    async fn edit_review_comment(
+        &self,
+        _: &str,
+        _: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.inline_edits
+            .lock()
+            .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+            .push((comment_id, body.to_owned()));
+        Ok(())
+    }
+
     async fn get_compare_diff(
         &self,
         _owner: &str,
@@ -258,6 +280,51 @@ impl ar_review::ReviewHost for RecordingHost {
         _head: &str,
     ) -> Result<String, ar_forge::HostError> {
         Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned())
+    }
+
+    async fn get_file_content(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _file_path: &str,
+        ref_: &str,
+    ) -> Result<Option<String>, ar_forge::HostError> {
+        Ok(self.delta.map(|_| {
+            if self.previous == Some("windows") {
+                "old\r\nsecond\r\n".into()
+            } else if self.previous == Some("shifted") && ref_ != "previous" {
+                "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nold\n".into()
+            } else if self.changed_code && ref_ == "head" {
+                "fixed".into()
+            } else {
+                "old".into()
+            }
+        }))
+    }
+
+    async fn get_outcome_diff(
+        &self,
+        _: &str,
+        _: &str,
+        base: &str,
+        _: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        use std::collections::HashMap;
+        let diff = if base == "sibling"
+            || (base == "previous" && self.previous == Some("after-delete"))
+        {
+            "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+        } else if base == "previous" && self.previous == Some("nearby") {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -3 +3 @@\n-before\n+after\n"
+        } else {
+            self.delta
+                .unwrap_or("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n")
+        };
+        Ok(ar_forge::OutcomeDiff {
+            diff: diff.into(),
+            inventory: None,
+            path_evidence: HashMap::new(),
+        })
     }
 
     async fn get_pr_diff(
@@ -1822,16 +1889,23 @@ async fn try_submit(
     let config: ar_review::RepoConfig = serde_yaml::from_str(yaml).expect("runtime config");
     let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let model = Arc::new(ScriptedProvider::new(vec![&response]));
-    let verifier = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
-    let llm = ar_llm::Router::new()
-        .with(
-            ar_llm::ModelTier::Reasoning,
-            Arc::<ScriptedProvider>::clone(&model),
-        )
-        .with(
+    let verifier = Arc::new(ScriptedProvider::new(vec![if host.previous.is_some() {
+        r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#
+    } else {
+        r#"{"verdicts":[]}"#
+    }]));
+    let reasoning = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Reasoning,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    let llm = if host.no_cheap {
+        reasoning
+    } else {
+        reasoning.with(
             ar_llm::ModelTier::Cheap,
             Arc::<ScriptedProvider>::clone(&verifier),
-        );
+        )
+    };
     let base_ref = review_base();
     let outcome = ar_review::pipeline::review_pull_request_with_history(
         ar_review::ReviewArgs {
@@ -1850,12 +1924,12 @@ async fn try_submit(
             base_ref: &base_ref,
             pr_title: host.title.as_deref().unwrap_or("fix: something"),
             pr_body: "body",
-            ignored_paths: &ar_review::GlobSet::empty(),
+            ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
             guidelines: "",
             repo_context: "",
             changed_files_override: None,
             diff_override: None,
-            previous_review_sha: None,
+            previous_review_sha: host.previous,
             verify_mode: ar_review::VerifyMode::Simple,
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
@@ -1864,7 +1938,7 @@ async fn try_submit(
                 ..Default::default()
             },
         },
-        None,
+        host.delta,
         None,
         store,
     )
@@ -2836,6 +2910,204 @@ fn with_inline(author: &str, body: String, review_id: Option<u64>) -> RecordingH
             side: None,
         }],
         ..RecordingHost::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "public rerun with a copied marker and stored finding"
+)]
+async fn later_commit_acknowledges_only_bot_findings() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    const TOUCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -4 +4 @@\n-old\n+fixed\n";
+    const FAR: &str = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-old\n+fixed\n";
+    const REMOVE: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    const RENAMED: &str = "diff --git a/src/lib.rs b/src/new.rs\nsimilarity index 90%\nrename from src/lib.rs\nrename to src/new.rs\n--- a/src/lib.rs\n+++ b/src/new.rs\n@@ -9 +9 @@\n-old\n+new\n";
+    const MIXED: &str = "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/ignored b/ignored\n@@ -1 +1 @@\n-a\n+b\n";
+    let (body, finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for (author, previous, delta, changed, disabled, source) in [
+        ("bot", Some("previous"), "", false, false, Some("llm_judge")),
+        (
+            "bot",
+            Some("sibling"),
+            "",
+            false,
+            false,
+            Some("deterministic"),
+        ),
+        (
+            "bot",
+            Some("after-delete"),
+            "diff --git a/other b/other\n@@ -1 +1 @@\n-old\n+new\n",
+            false,
+            false,
+            Some("deterministic"),
+        ),
+        (
+            "bot",
+            Some("previous"),
+            MIXED,
+            false,
+            false,
+            Some("deterministic"),
+        ),
+        ("bot", Some("previous"), REMOVE, false, true, None),
+        ("bot", Some("previous"), FAR, false, false, None),
+        ("bot", Some("previous"), FAR, true, false, Some("llm_judge")),
+        (
+            "bot",
+            Some("previous"),
+            RENAMED,
+            false,
+            false,
+            Some("llm_judge"),
+        ),
+        ("alice", Some("previous"), TOUCH, false, false, None),
+        ("bot", Some("head"), TOUCH, false, false, None),
+        ("bot", None, TOUCH, false, false, None),
+        (
+            "bot",
+            Some("previous"),
+            TOUCH,
+            false,
+            false,
+            Some("llm_judge"),
+        ),
+        (
+            "bot",
+            Some("previous"),
+            REMOVE,
+            false,
+            false,
+            Some("deterministic"),
+        ),
+    ] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline(author, body.clone(), Some(1));
+        fixture.previous = previous;
+        fixture.delta = (!delta.is_empty()).then_some(delta);
+        fixture.no_cheap = disabled;
+        fixture.changed_code = changed;
+        let (host, _, _, judge) =
+            submit_with_history("ignored_paths: [ignored]", vec![], fixture, Some(&store)).await;
+        let edits = host.inline_edits.lock().expect("edits").clone();
+        let rows = store.findings_for_pr(&run.pr).await.expect("rows");
+        let row = rows.first().expect("stored");
+        assert_eq!(
+            edits.len(),
+            usize::from(source.is_some()),
+            "{author} {previous:?} {delta}"
+        );
+        assert_eq!(row.outcome_source.as_deref(), source);
+        let judged = source == Some("llm_judge");
+        assert_eq!(judge.requests().len(), usize::from(judged));
+        if source.is_some() {
+            assert_eq!(row.outcome, "addressed");
+            assert_eq!(
+                edits,
+                [(1, format!("\u{2705} **Addressed in head**\n\n{body}"))]
+            );
+            assert_addressed_summary(&host.summary());
+        }
+    }
+}
+
+/// All four groups must be present even with just one addressed finding.
+fn assert_addressed_summary(summary: &str) {
+    assert!(
+        summary.contains("### Addressed\n- `src/lib.rs` Original"),
+        "{summary}"
+    );
+    for label in [
+        "Since last review",
+        "Addressed",
+        "Still open",
+        "New",
+        "Reappeared",
+        "Original",
+    ] {
+        assert!(summary.contains(label), "{summary}");
+    }
+}
+
+/// Capture the exact marker produced by public submission.
+#[expect(clippy::expect_used, reason = "capture first inline report")]
+async fn original_finding() -> (String, Finding, serde_json::Value) {
+    const FIRST: u32 = 1;
+    let candidate = serde_json::json!({"path":"src/lib.rs","line_start":FIRST,"severity":"error","category":"correctness","title":"Original","message":"A defect"});
+    let (initial, first, _, _) = submit_candidates("", vec![candidate.clone()]).await;
+    let posted = first.posted.into_iter().next().expect("inline");
+    let body = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    let finding = Finding {
+        finding_id: posted.id,
+        fp_anchor: posted.fp_anchor,
+        fp_text: posted.fp_text,
+        title: posted.title,
+        category: "correctness".into(),
+        severity: "error".into(),
+        ..judge_finding("src/lib.rs")
+    };
+    (body, finding, candidate)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "rerun a previously posted finding"
+)]
+async fn later_commit_acknowledges_prior_edits_and_preserves_confirmed_reports() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    const LINE: u32 = 1;
+    let (body, finding, candidate) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    for edited in [false, true] {
+        let prior = if edited {
+            format!("\u{2705} **Addressed in previous**\n\n{body}")
+        } else {
+            body.clone()
+        };
+        let mut fixture = with_inline("bot", prior, Some(1));
+        fixture.previous = Some("previous");
+        fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n");
+        fixture.scenario = DiffScenario::TwoFiles;
+        let fresh = serde_json::json!({"path":"src/b.rs","line_start":LINE,"severity":"error","category":"correctness","title":"New finding","message":"A new defect"});
+        let (host, _, _, _) =
+            submit_with_history("", vec![candidate.clone(), fresh], fixture, Some(&store)).await;
+        let summary = host.summary();
+        assert!(
+            summary.contains("### New\n- `src/b.rs` New finding"),
+            "{summary}"
+        );
+        let label = if edited { "Reappeared" } else { "Still open" };
+        assert!(
+            summary.contains(&format!("### {label}\n- `src/lib.rs` Original")),
+            "{summary}"
+        );
+        assert!(host.inline_edits.lock().expect("edits").is_empty());
     }
 }
 
@@ -4925,4 +5197,245 @@ async fn summary_rechecks_concurrent_ready_before_finishing() {
         "{}",
         review.body
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public rerun with repeated candidates"
+)]
+async fn later_commit_acknowledges_one_copy_of_each_new_report() {
+    let (_, _, candidate) = original_finding().await;
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) =
+        submit_with_history("", vec![candidate.clone(), candidate], fixture, None).await;
+    let summary = host.summary();
+    assert_eq!(
+        summary.matches("- `src/lib.rs` Original").count(),
+        1,
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a later unrelated push"
+)]
+async fn later_commit_acknowledges_older_edit_only_for_a_missing_anchor() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for changed in [false, true] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline("bot", body.clone(), Some(1));
+        fixture.previous = Some("nearby");
+        fixture.delta = Some("diff --git a/other b/other\n@@ -1 +1 @@\n-old\n+new\n");
+        fixture.changed_code = changed;
+        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        assert_eq!(judge.requests().len(), usize::from(changed));
+        assert_eq!(
+            host.inline_edits.lock().expect("edits").len(),
+            usize::from(changed)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a shifted finding"
+)]
+async fn later_commit_acknowledges_guard_at_shifted_anchor() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    for (near, expected) in [(true, 1), (false, 0)] {
+        let store = InMemoryFindingStore::new().await.expect("store");
+        store
+            .record_findings(&run, from_ref(&finding))
+            .await
+            .expect("record");
+        let mut fixture = with_inline("bot", body.clone(), Some(1));
+        fixture.previous = Some("shifted");
+        fixture.delta = Some(if near {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -10 +10 @@\n-10\n+guard\n"
+        } else {
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -2 +2 @@\n-2\n+unrelated\n"
+        });
+        let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+        assert_eq!(judge.requests().len(), expected);
+        assert_eq!(host.inline_edits.lock().expect("edits").len(), expected);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review of a type change"
+)]
+async fn later_commit_acknowledges_replacement_only_after_judgment() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, mut finding, _) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    finding.title.clear();
+    finding.line_start = 8;
+    finding.message_excerpt = "Keep this value".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let mut fixture = with_inline("bot", body, Some(1));
+    fixture.previous = Some("previous");
+    fixture.delta=Some("diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1,8 +0,0 @@\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-old\ndiff --git a/src/lib.rs b/src/lib.rs\nnew file mode 120000\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+src/other.rs\n");
+    let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+    assert_eq!(judge.requests().len(), 1);
+    let prompt = &judge.requests().remove(0).messages.remove(0).content;
+    assert!(prompt.contains("+src/other.rs"), "{prompt}");
+    assert!(host
+        .summary()
+        .contains("### Addressed\n- `src/lib.rs` Keep this value"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public review of a report without a title"
+)]
+async fn later_commit_acknowledges_new_untitled_findings_with_message() {
+    let (_, _, mut candidate) = original_finding().await;
+    if let Some(value) = candidate.get_mut("title") {
+        *value = serde_json::json!("");
+    }
+    let fixture = RecordingHost {
+        previous: Some("previous"),
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_with_history("", vec![candidate], fixture, None).await;
+    assert!(host.summary().contains("### New\n- `src/lib.rs` A defect"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review after automated close evaluation"
+)]
+async fn later_commit_acknowledges_reappearance_after_reopening() {
+    use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, finding, candidate) = original_finding().await;
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        finding_id: finding.finding_id,
+        review_id: 1,
+    };
+    let close = Evaluation {
+        final_head_sha: "closed".into(),
+        outcome: Verdict::NotAddressed,
+        outcome_at: 11,
+        outcome_reason: None,
+        outcome_source: EvaluationSource::LlmJudge,
+        pr_state_at_eval: "closed".into(),
+    };
+    store.set_outcome(&key, &close).await.expect("close");
+    let mut fixture = with_inline(
+        "bot",
+        format!("\u{2705} **Addressed in fixed**\n\n{body}"),
+        Some(1),
+    );
+    fixture.previous = Some("closed");
+    let (host, _, _, _) = submit_with_history("", vec![candidate], fixture, Some(&store)).await;
+    assert!(host
+        .summary()
+        .contains("### Reappeared\n- `src/lib.rs` Original"));
+    assert!(host.inline_edits.lock().expect("edits").is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public assessment with multiline anchors"
+)]
+async fn later_commit_acknowledges_unchanged_windows_anchor_without_judgment() {
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use core::slice::from_ref;
+    let (body, mut finding, _) = original_finding().await;
+    finding.line_end = Some(2);
+    let mut run = prior_run();
+    run.head_sha = "previous".into();
+    let store = InMemoryFindingStore::new().await.expect("store");
+    store
+        .record_findings(&run, from_ref(&finding))
+        .await
+        .expect("record");
+    let mut fixture = with_inline("bot", body, Some(1));
+    fixture.previous = Some("windows");
+    fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -9 +9 @@\n-a\n+b\n");
+    let (host, _, _, judge) = submit_with_history("", vec![], fixture, Some(&store)).await;
+    assert!(judge.requests().is_empty());
+    assert!(host.inline_edits.lock().expect("edits").is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "public review after many prior findings"
+)]
+async fn later_commit_acknowledges_history_without_hiding_current_blockers() {
+    const LINE: u32 = 1;
+    let (body, original, _) = original_finding().await;
+    let mut fixture = RecordingHost {
+        previous: Some("previous"),
+        scenario: DiffScenario::TwoFiles,
+        ..RecordingHost::default()
+    };
+    for id in 1..=90 {
+        let prior = body.replace(
+            &original.finding_id,
+            &format!("{id:0width$x}", width = original.finding_id.len()),
+        );
+        let mut comment = with_inline("bot", prior, Some(1)).inline.remove(0);
+        comment.path = format!("src/{id}/{}.rs", "old/".repeat(100));
+        comment.id = id;
+        fixture.inline.push(comment);
+    }
+    let fresh = serde_json::json!({"path":"src/b.rs","line_start":LINE,"severity":"error","category":"correctness","title":"New finding","message":"A new defect needs a fix"});
+    let (host, _, _, _) = submit_with_history(
+        "review: {max_inline_comments: 0}",
+        vec![fresh],
+        fixture,
+        None,
+    )
+    .await;
+    let summary = host.summary();
+    assert!(summary.contains("### Still open"));
+    assert!(summary.contains("A new defect needs a fix"));
+    assert!(summary.len() <= 32 * 1024);
 }

@@ -5,7 +5,7 @@ extern crate alloc;
 mod dynamo;
 use alloc::sync::Arc;
 use ar_index::{
-    findings::{Finding, FindingPr, ReviewRun},
+    findings::{Evaluation, Finding, FindingKey, FindingPr, ReviewRun},
     FindingStore, SqliteFindingStore,
 };
 use core::error::Error;
@@ -41,9 +41,7 @@ async fn author_feedback_wins_after_reopen() -> Result<(), Box<dyn Error>> {
     reason = "test assertions while setup errors propagate"
 )]
 async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
-    use ar_index::findings::{
-        Evaluation, EvaluationSource, Feedback, FeedbackVerb, FindingKey, Verdict,
-    };
+    use ar_index::findings::{EvaluationSource, Feedback, FeedbackVerb, Verdict};
     use ar_index::InMemoryFindingStore;
     let dir = tempfile::tempdir()?;
     let disk = SqliteFindingStore::open(&dir.path().join("findings.db")).await?;
@@ -60,6 +58,13 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             finding_id: "id".into(),
             review_id: 2,
         };
+        store
+            .record_addressed(&key, EvaluationSource::LlmJudge, 10, None)
+            .await?;
+        let rows = store.findings_for_pr(&run.pr).await?;
+        let provisional = rows.first().ok_or("posting")?;
+        assert_eq!(provisional.outcome, "addressed");
+        assert_eq!(provisional.final_head_sha, None);
         let mut evaluation = Evaluation {
             final_head_sha: "last".into(),
             outcome: Verdict::NotAddressed,
@@ -78,6 +83,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             .map_err(|_rows| "expected one posted finding")?;
         assert_eq!(row.outcome, "not_addressed");
         assert_eq!(row.outcome_source.as_deref(), Some("llm_judge"));
+        check_reopen(store, &key, &evaluation).await?;
         fake.reads.lock().await.clear();
         store.set_comment_id(&key, 9).await?;
         let binding_reads = fake.reads.lock().await.clone();
@@ -96,6 +102,9 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             };
             store.record_feedback(&key, &reply).await?;
         }
+        store
+            .record_addressed(&key, EvaluationSource::Deterministic, 15, Some("last"))
+            .await?;
         store.set_outcome(&key, &evaluation).await?;
         store.record_findings(&run, &findings).await?;
         store.begin_evaluation(&run.pr, "last", "closed").await?;
@@ -615,5 +624,24 @@ async fn summary_runs_on_the_same_head_have_independent_cost_records() -> Result
         assert_eq!(store.purge_older_than(11).await?, 2);
         assert_eq!(store.purge_older_than(11).await?, 0);
     }
+    Ok(())
+}
+
+/// A provisional edit on a reopened PR must leave the next close eligible.
+async fn check_reopen(
+    store: &dyn FindingStore,
+    key: &FindingKey,
+    evaluation: &Evaluation,
+) -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::EvaluationSource;
+    store.begin_evaluation(&key.pr, "last", "closed").await?;
+    store
+        .record_addressed(key, EvaluationSource::Deterministic, 12, Some("last"))
+        .await?;
+    let reopened = store.findings_for_pr(&key.pr).await?;
+    let acknowledged = reopened.first().ok_or("reopened")?;
+    assert_eq!(acknowledged.outcome, "addressed");
+    assert_eq!(acknowledged.final_head_sha, None);
+    store.set_outcome(key, evaluation).await?;
     Ok(())
 }

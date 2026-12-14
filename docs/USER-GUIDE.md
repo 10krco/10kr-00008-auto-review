@@ -110,6 +110,20 @@ it keeps the details in the review to avoid posting a duplicate summary.
 If the host rejects a new summary comment, the bot submits those details
 with the review and omits the link.
 
+When the reviewed commit changes, **Since last review** groups findings
+as **Addressed**, **Still open**, **New**, or **Reappeared**. With a Cheap
+model configured, the bot checks its own open findings against the changes
+since the last review, even on a forced full review. If the comparison is
+unavailable or the current review confirms the finding, it stays open.
+The bot asks the model about edits within three lines of
+a finding or when the original code is gone. Deleting a file counts as a
+fix without a model call. Without a Cheap model, nothing is marked fixed.
+
+The bot adds `✅ **Addressed in <short sha>**` above the original comment.
+This leaves the thread available for discussion. Your explicit feedback
+takes precedence. The bot checks automated judgments again against the
+final commit when the pull request closes.
+
 The bot serializes updates for each PR within one process. If multiple
 instances review the same PR concurrently, they can post duplicate
 summaries or overwrite each other’s updates. Route each PR to one
@@ -474,8 +488,9 @@ leave inline slots available for new findings.
 
 The reviewer posts a matching finding again if the store records a dismissal
 or an earlier fix. It labels a recurrence after a fix **reappeared**.
-Without a stored outcome, the reviewer treats a marked comment as open
-unless it starts with the addressed heading. Resolving a conversation
+An addressed heading keeps the original report retired even if the
+close-time check later finds a regression. On reopening, the reviewer
+can post the problem again. Resolving a conversation
 alone does not mark a finding addressed.
 
 ### Choose finding categories
