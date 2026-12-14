@@ -2350,6 +2350,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(vec![ar_forge::PullReviewSummary {
                 body: String::new(),
                 comments_count: Some(0),
+                commit_id: None,
                 dismissed: false,
                 id: 22,
                 state: "REQUEST_CHANGES".to_owned(),

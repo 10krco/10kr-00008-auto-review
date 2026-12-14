@@ -1,5 +1,10 @@
 //! Reconstruct the latest bot review and clear a superseded change request.
-use ar_forge::{HostError, PullReviewSummary, ReviewHost};
+use ar_forge::{HostError, PullRequestSummary, PullReviewSummary, ReviewHost};
+use sha2::{Digest as _, Sha256};
+
+/// A policy approval acknowledges an existing recommendation. It does not
+/// replace that review or survive its dismissal as independent evidence.
+pub const CHAT_APPROVAL_RECEIPT: &str = "Approved on request under the base branch policy.";
 
 /// Suffix generated on the first verdict line, before any review narrative.
 #[expect(
@@ -43,6 +48,16 @@ pub(super) enum DismissFailure {
     Refused(HostError),
     /// Could not confirm a prior request or the outcome of a write.
     Unconfirmed(HostError),
+}
+
+/// Recommendation recorded by the latest bot review on one revision.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordedRecommendation {
+    /// A negative recommendation, including the recorded reasons.
+    Declined(String),
+    /// ID of the submitted review that recorded Ready.
+    Ready(u64),
 }
 
 /// Lookup and dismissal errors are separate from review submission.
@@ -157,6 +172,110 @@ pub(super) fn latest_bot_review(
         review.state = "DISMISSED".into();
     }
     latest
+}
+
+/// Bind the generated verdict to the diff and base policy it assessed.
+#[expect(
+    clippy::big_endian_bytes,
+    reason = "the persisted digest needs stable byte order across architectures"
+)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn ready_verdict(branch: &str, sha: &str, title: &str, body: &str) -> String {
+    // Prefix the title byte length to distinguish edits across the field boundary.
+    let mut hash = Sha256::new();
+    hash.update(u64::try_from(title.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hash.update(title.as_bytes());
+    hash.update(body.as_bytes());
+    let metadata = hex::encode(hash.finalize());
+    // Match review_verdict's HTML escaping. Git refs cannot contain a backslash.
+    let rendered = branch.replace("<!--", r"<\!--");
+    format!("Ready\nReviewed base: `{rendered}` at `{sha}`\nReviewed metadata: `{metadata}`")
+}
+
+/// Select by revision and recency, unlike the outstanding change request
+/// lookup where a comment cannot withdraw an earlier decision. Never fall
+/// back to an older Ready when the latest review lacks a recommendation.
+#[inline]
+#[must_use = "only a recorded Ready permits policy approval"]
+pub fn latest_bot_recommendation(
+    reviews: &[PullReviewSummary],
+    bot_login: &str,
+    pr: &PullRequestSummary,
+) -> Option<RecordedRecommendation> {
+    let head = pr.head.sha.as_str();
+    if bot_login.trim().is_empty() || head.trim().is_empty() {
+        return None;
+    }
+    let review = reviews
+        .iter()
+        .filter(|review| {
+            // A dismissed approval withdraws consent until a new review.
+            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
+                && review.commit_id.as_deref() == Some(head)
+                && !review.dismissed
+                && review.state.eq_ignore_ascii_case("APPROVED");
+            review.user.login.eq_ignore_ascii_case(bot_login)
+                && !live_receipt
+                && review
+                    .commit_id
+                    .as_deref()
+                    .is_none_or(|sha| sha.trim().is_empty() || sha == head)
+        })
+        .max_by_key(|review| review.id)?;
+    if review.dismissed || review.commit_id.as_deref() != Some(head) {
+        return None;
+    }
+    let verdict = recommendation_paragraph(&review.body)?;
+    match verdict.lines().next()? {
+        "Ready"
+            if (review.state.eq_ignore_ascii_case("APPROVED")
+                || review.state.eq_ignore_ascii_case("COMMENT"))
+                && !pr.base.ref_name.trim().is_empty()
+                && !pr.base.sha.trim().is_empty()
+                && verdict
+                    == ready_verdict(&pr.base.ref_name, &pr.base.sha, &pr.title, &pr.body) =>
+        {
+            Some(RecordedRecommendation::Ready(review.id))
+        }
+        value
+            if value.starts_with("Changes requested \u{2014} ")
+                || value.starts_with("Needs human review \u{2014} ") =>
+        {
+            Some(RecordedRecommendation::Declined(value.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Only the generated preamble is authoritative. Later paragraphs can
+/// contain quoted text, model output or an override explanation.
+fn recommendation_paragraph(body: &str) -> Option<&str> {
+    let mut paragraphs = body.split("\n\n");
+    let mut paragraph = paragraphs.next()?;
+    if paragraph.starts_with("**This approval only clears the earlier change request") {
+        paragraph = paragraphs.next()?;
+    }
+    if paragraph.contains("** \u{2014} Blocking findings: ") && paragraph.starts_with("**") {
+        paragraph = paragraphs.next()?;
+        if paragraph == "Would have approved (shadow mode)"
+            || paragraph.starts_with("Would not approve: ")
+        {
+            paragraph = paragraphs.next()?;
+        }
+        // A re-review can count still-open findings before the recommendation.
+        if paragraph
+            .strip_suffix(" previously reported findings still open")
+            .is_some_and(|count| {
+                !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            paragraph = paragraphs.next()?;
+        }
+    }
+    paragraph.strip_prefix("Merge recommendation: ")
 }
 
 /// Read the latest bot review and its outstanding errors. If comment lookup

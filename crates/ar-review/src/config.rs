@@ -205,8 +205,8 @@ pub struct RepoConfig {
     #[serde(default, deserialize_with = "deserialize_pr_metadata_check")]
     pub pr_metadata_check: PrMetadataCheck,
 
-    /// Forgejo or GitHub logins permitted to request an approval through chat.
-    /// An empty list disables chat approvals. Matching is case-insensitive.
+    /// Forgejo or GitHub logins permitted to override the chat approval policy.
+    /// An empty list disables overrides. Matching is case-insensitive.
     #[serde(default)]
     pub override_approvers: Vec<String>,
 
@@ -345,7 +345,7 @@ impl RepoConfig {
         serde_yaml::from_value(value.clone())
     }
 
-    /// Whether `login` can request a chat approval. An empty
+    /// Whether `login` can request an override. An empty
     /// `override_approvers` list authorizes nobody. Matching is case-insensitive.
     #[inline]
     #[must_use = "the check has no side effects; callers act only on its answer"]

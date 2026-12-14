@@ -717,6 +717,9 @@ pub struct PullReviewSummary {
     /// reports it. `None` means unknown, not zero.
     #[serde(default)]
     pub comments_count: Option<u64>,
+    /// Revision reviewed by the bot. Absent for some historical reviews.
+    #[serde(default)]
+    pub commit_id: Option<String>,
     /// Forgejo may preserve the original state on dismissed reviews.
     #[serde(default)]
     pub dismissed: bool,

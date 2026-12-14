@@ -448,6 +448,7 @@ impl ar_review::ReviewHost for RecordingHost {
             return Ok(vec![ar_forge::PullReviewSummary {
                 body: String::new(),
                 comments_count: Some(0),
+                commit_id: None,
                 dismissed: false,
                 id: 22,
                 state: "REQUEST_CHANGES".to_owned(),
@@ -1227,13 +1228,22 @@ async fn t9_approval_requires_deterministic_ready() {
             "Merge recommendation: Ready",
         ),
     ] {
-        let host = submit_policy_review(settings, author, stale).await;
+        let host = submit_policy_review(settings, author, stale, "main").await;
         let reviews = host.posted_reviews.lock().expect("recording host lock");
         assert_eq!(reviews.len(), 1);
         let review = reviews.first().expect("one posted review");
 
         assert_eq!(review.event, event, "{settings} {}", review.body);
         assert!(review.body.contains(text), "{}", review.body);
+        if event == Approved || review.body.contains("Merge recommendation: Ready") {
+            assert!(
+                review
+                    .body
+                    .contains("Merge recommendation: Ready\nReviewed base: `main` at `base`\nReviewed metadata: `0bc8b03271ad8be13a6962c9f2125cfd710fac3267fa904666f5dc7a71330926`"),
+                "{}",
+                review.body
+            );
+        }
         assert_eq!(*host.dismissed.lock().expect("dismissal"), stale.is_some());
     }
 }
@@ -1243,7 +1253,12 @@ async fn t9_approval_requires_deterministic_ready() {
     clippy::expect_used,
     reason = "exercise public review submission"
 )]
-async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>) -> RecordingHost {
+async fn submit_policy_review(
+    settings: &str,
+    author: &str,
+    stale: Option<bool>,
+    branch: &str,
+) -> RecordingHost {
     use ar_review::config::parse_repo_config_strict;
     let llm = ar_llm::Router::new().with(
         ar_llm::ModelTier::Reasoning,
@@ -1252,7 +1267,10 @@ async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>)
             calls: Mutex::new(0),
         }),
     );
-    let base_ref = review_base();
+    let base_ref = ar_review::trusted_files::BaseRef {
+        name: branch.to_owned(),
+        ..review_base()
+    };
     let config = parse_repo_config_strict(&format!("approval: {settings}")).expect("valid policy");
     let host = RecordingHost {
         stale,
@@ -4535,4 +4553,42 @@ async fn repeated_findings_keep_one_predecessor_for_equal_candidates() {
         assert!(body.contains("replaces v1 comment=2 -->"), "{body}");
         assert_eq!(body.contains("reappeared"), !dismissed);
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "pipeline round trip through the public recommendation reader"
+)]
+async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
+    use ar_review::outstanding::{latest_bot_recommendation, RecordedRecommendation};
+    use ar_review::ReviewHost as _;
+    let branch = "release<!--candidate";
+    let host = submit_policy_review("{mode: on}", "alice", None, branch).await;
+    let mut pr = host
+        .get_pull_request("owner", "repo", 7)
+        .await
+        .expect("pull request");
+    pr.title = "fix: something".to_owned();
+    pr.base.ref_name = branch.to_owned();
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    let published = reviews.first().expect("review");
+    assert_eq!(published.event, ar_forge::ReviewEvent::Approved);
+    let review = ar_forge::PullReviewSummary {
+        body: published.body.clone(),
+        comments_count: Some(0),
+        commit_id: Some(pr.head.sha.clone()),
+        dismissed: false,
+        id: 1,
+        state: "APPROVED".to_owned(),
+        user: ar_forge::PrReviewCommentUser {
+            is_bot: true,
+            login: "bot".to_owned(),
+        },
+    };
+    assert_eq!(
+        latest_bot_recommendation(&[review], "bot", &pr),
+        Some(RecordedRecommendation::Ready(1))
+    );
 }

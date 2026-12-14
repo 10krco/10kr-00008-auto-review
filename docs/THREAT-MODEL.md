@@ -639,10 +639,19 @@ even when human review is recommended. Branch protection can count that
 approval. Automatic approval is forbidden in `off`, for self-authored PRs
 and when the reviewer or author cannot be identified.
 
-On Forgejo and GitHub, a chat approval requires the host-reported
-commenter login to be listed in the PR base branch's
-`override_approvers`. An empty list disables approvals through chat.
-The same rule covers PR authors, ordinary approvals, and overrides.
+On Forgejo and GitHub, a host-reported commenter outside the base branch's
+`override_approvers` can obtain chat approval only in `on` mode, when the
+commenter is distinct from the PR author and the latest bot review for
+the current head records Ready for the current base branch, base commit,
+title and description.
+The bot checks the PR and the exact source review before approval. A
+forge cannot atomically bind the approval to that review. The bot checks
+again once after submission and attempts to dismiss only its new approval
+if it cannot confirm the decision or the blocking thread state. A concurrent
+merge, a failed dismissal or a later edit can still leave a stale approval.
+Missing or unverifiable
+recommendations prevent approval. Only listed users can override the policy or request
+approval of their own PR.
 The bot verifies that its blocking threads are resolved before
 approving and records the reason for a remaining block it overrides.
 

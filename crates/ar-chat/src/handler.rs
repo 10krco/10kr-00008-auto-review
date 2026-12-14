@@ -35,11 +35,15 @@ use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
 use ar_prompts::markdown::{append_suggestion, escape_fences, pick_fence};
+use ar_review::approval::Mode;
 use ar_review::config::RepoConfig;
 use ar_review::ignored::{
     extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
 };
-use ar_review::outstanding::{latest_bot_review_state, BotReviewState};
+use ar_review::outstanding::{
+    latest_bot_recommendation, latest_bot_review_state, BotReviewState, RecordedRecommendation,
+    CHAT_APPROVAL_RECEIPT,
+};
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
 #[cfg(test)]
@@ -253,7 +257,7 @@ pub struct ChatContext<'thread> {
     /// reviews when reconstructing outstanding findings.
     pub bot_login: &'thread str,
     /// Login of the user whose comment triggered this command. Used to
-    /// authorize chat approvals against the repo's `override_approvers`
+    /// authorize overrides against the repo's `override_approvers`
     /// allow-list and to attribute the override on the PR.
     pub commenter_login: &'thread str,
     /// Number of the PR (issue) the comment was posted on.
@@ -288,16 +292,59 @@ impl ChatHandler<'_> {
         ctx: &ChatContext<'_>,
         head_sha: &str,
         body: &str,
-    ) -> Result<(), ChatError> {
+    ) -> Result<u64, ChatError> {
         let request = CreateReviewRequest {
             body: body.to_owned(),
             commit_id: head_sha.to_owned(),
             event: ReviewEvent::Approved,
             comments: Vec::new(),
         };
-        self.host
+        let review = self
+            .host
             .create_review(ctx.owner, ctx.repo, ctx.issue_number, &request)
             .await?;
+        Ok(review.id)
+    }
+
+    /// Forge APIs cannot atomically condition an approval on a prior review.
+    /// Reconcile once, and only withdraw the exact receipt this call created.
+    async fn approve_under_policy(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+        source: u64,
+    ) -> Result<(), ChatError> {
+        match self.policy_recommendation_after_refresh(ctx, pr, None).await {
+            Some(RecordedRecommendation::Ready(id)) if id == source => (),
+            Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
+            _ =>
+            return self.post(ctx, "The PR or recommendation changed or could not be verified. Please request a new review.").await,
+        }
+        let receipt = self
+            .approve(&ctx, &pr.head.sha, CHAT_APPROVAL_RECEIPT)
+            .await?;
+        let clear = self
+            .host
+            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .is_ok_and(|threads| threads.is_empty());
+        if clear
+            && self
+                .policy_recommendation_after_refresh(ctx, pr, Some(receipt))
+                .await
+                == Some(RecordedRecommendation::Ready(source))
+        {
+            return Ok(());
+        }
+        let reason = "I could no longer verify the Ready recommendation after submission. Please request a new review.";
+        if let Err(error) = self
+            .host
+            .dismiss_review(ctx.owner, ctx.repo, ctx.issue_number, receipt, reason)
+            .await
+        {
+            self.post(ctx,&format!("I couldn't withdraw approval {receipt} after its authorization became uncertain. A maintainer should check it before merging.")).await?;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -556,10 +603,10 @@ impl ChatHandler<'_> {
         self.post(ctx, &reply).await
     }
 
-    /// Honor a request to approve from the base branch's `override_approvers`.
+    /// Apply the base branch's approval policy or an authorized override.
     /// An override of a blocking review also requires a substantive reason,
     /// which is recorded on the PR so it carries into the merge commit.
-    async fn handle_override_approval(
+    async fn handle_incoming_approval(
         &self,
         ctx: ChatContext<'_>,
         correction: &str,
@@ -580,13 +627,21 @@ impl ChatHandler<'_> {
         }
 
         let config = self.load_repo_config_for_chat(&ctx, &pr).await;
-        if !config.is_override_approver(ctx.commenter_login) {
+        let can_override = config.is_override_approver(ctx.commenter_login);
+        let policy_request = !can_override
+            && config
+                .approval()
+                .is_ok_and(|policy| policy.mode == Mode::On)
+            && !pr.author_login.trim().is_empty()
+            && !ctx.commenter_login.trim().is_empty()
+            && !pr.author_login.eq_ignore_ascii_case(ctx.commenter_login);
+        if !can_override && !policy_request {
             self.remember_correction(&ctx, correction).await?;
             self.post(
                 ctx,
                 &format!(
                     "I can't approve on request, @{}. Only users listed under \
-                     `override_approvers` in the PR base branch's `.auto_review.yaml` can request an approval. \
+                     `override_approvers` in the PR base branch's `.auto_review.yaml` can override the approval policy. \
                      Ask a maintainer to add your login there. I've noted your feedback for future reviews.",
                     ctx.commenter_login
                 ),
@@ -595,12 +650,23 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        let Some(threads) = self
+        let source = if policy_request {
+            match self.policy_recommendation(ctx, &pr, None).await {
+                Some(RecordedRecommendation::Ready(id)) if !pr.author_login.eq_ignore_ascii_case(ctx.bot_login) => Some(id),
+                Some(RecordedRecommendation::Ready(_)) => return self.post(ctx, "I can't approve a PR authored by the review bot.").await,
+                Some(RecordedRecommendation::Declined(reason)) => return self.post(ctx,&format!("I can't approve. Merge recommendation: {reason}")).await,
+                _ => return self.post(ctx, "I can't verify a Ready recommendation for the current PR. Please request a new review.").await,
+            }
+        } else {
+            None
+        };
+
+        let thread_inventory = self
             .host
             .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
             .await
-            .ok()
-        else {
+            .ok();
+        let Some(threads) = thread_inventory else {
             self.post(
                 ctx,
                 "I can't approve until I can verify the state of my blocking threads.",
@@ -614,6 +680,19 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
+        if let Some(id) = source {
+            return self.approve_under_policy(ctx, &pr, id).await;
+        }
+        self.handle_override(ctx, correction, &pr).await
+    }
+
+    /// Apply an authorized override after verifying the blocking threads.
+    async fn handle_override(
+        &self,
+        ctx: ChatContext<'_>,
+        correction: &str,
+        pr: &PullRequestSummary,
+    ) -> Result<(), ChatError> {
         // Nothing to override — just approve (and remember the note).
         let Some(block) = self.outstanding_block(&ctx).await else {
             self.remember_correction(&ctx, correction).await?;
@@ -807,7 +886,7 @@ impl ChatHandler<'_> {
             }
             ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
                 if approval {
-                    self.handle_override_approval(ctx, &text).await?;
+                    self.handle_incoming_approval(ctx, &text).await?;
                 } else {
                     self.handle_freeform(ctx, &text).await?;
                 }
@@ -1116,6 +1195,60 @@ impl ChatHandler<'_> {
         .ok()
         .flatten()
         .filter(|review| review.event.eq_ignore_ascii_case("REQUEST_CHANGES"))
+    }
+
+    /// Only a complete inventory establishes the current decision.
+    async fn policy_recommendation(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+        receipt: Option<u64>,
+    ) -> Option<RecordedRecommendation> {
+        let reviews = self
+            .host
+            .list_pull_reviews_for_update(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok()?;
+        // An otherwise complete response can still predate the write.
+        if let Some(id) = receipt {
+            reviews.iter().find(|review| {
+                review.id == id
+                    && review.user.login.eq_ignore_ascii_case(ctx.bot_login)
+                    && review.commit_id.as_deref() == Some(pr.head.sha.as_str())
+                    && review.state.eq_ignore_ascii_case("APPROVED")
+                    && !review.dismissed
+                    && review.body.trim() == CHAT_APPROVAL_RECEIPT
+            })?;
+        }
+        latest_bot_recommendation(&reviews, ctx.bot_login, pr)
+    }
+
+    /// Check the source last so a withdrawal during the PR read takes effect.
+    async fn policy_recommendation_after_refresh(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+        receipt: Option<u64>,
+    ) -> Option<RecordedRecommendation> {
+        let current = self
+            .host
+            .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok()?;
+        if !current.draft
+            && current.state == "open"
+            && !current.merged
+            && current.title == pr.title
+            && current.body == pr.body
+            && current.author_login == pr.author_login
+            && current.head.sha == pr.head.sha
+            && current.base.ref_name == pr.base.ref_name
+            && current.base.sha == pr.base.sha
+        {
+            self.policy_recommendation(ctx, pr, receipt).await
+        } else {
+            None
+        }
     }
 
     /// Post `body` as a comment on the PR conversation.
