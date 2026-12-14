@@ -261,7 +261,10 @@ Common optional env vars:
 | `AR_DEDUP_DB` | XDG state path | SQLite webhook delivery dedup store path; use `:memory:` for volatile dedup |
 | `AR_DEDUP_CAPACITY` | implementation default | Max delivery ids retained by the dedup store |
 | `AR_EMBED_INPUT_CAP_BYTES` / `AR_EMBED_BATCH_SIZE` / `AR_EMBED_NUM_CTX` | implementation defaults | Embedding request shaping and local-model context controls |
-| `AR_PRICE_TABLE_PATH` | — | JSON price override file for LLM cost estimates |
+| `AR_PRICE_TABLE_PATH` | — | JSON price override file loaded at startup for LLM cost estimates |
+| `AR_REVIEW_COST_CAP_USD` | unset | Dollar limit per review, overridden by `review.cost_cap_usd` |
+| `AR_REVIEW_TOKEN_CAP` | unset | Token limit per review including unpriced models, overridden by `review.token_cap` |
+| `AR_REVIEW_COST_SOFT_FRACTION` | `0.6` | Fraction of either limit at which verification stops exploring. A hard limit leaves the review pending. |
 | `AR_REVIEW_COST_FOOTER` | `true` | Set `false` to persist cost without posting usage footer |
 | `AR_POLL_INTERVAL_SECS` | `60` | Inline-thread mention poll cadence; `0` disables |
 | `AR_SEVERITY_FLOOR` | `warning` | `note`, `warning`, or `error` |

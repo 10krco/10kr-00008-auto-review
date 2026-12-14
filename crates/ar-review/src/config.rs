@@ -8,6 +8,7 @@
 
 use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
+use ar_llm::Router;
 use ar_prompts::{FindingCategory, ReviewSeverity};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::de::Error as _;
@@ -57,10 +58,12 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
 const KNOWN_REVIEW_KEYS: &[&str] = &[
     "agent_prompts",
     "allow_categories",
+    "cost_cap_usd",
     "max_inline_comments",
     "profile",
     "severity_floor",
     "suppress_categories",
+    "token_cap",
 ];
 
 /// One validated rule and the matcher derived from its pattern.
@@ -169,6 +172,25 @@ impl Default for LinkedIssueSettings {
     }
 }
 
+/// A finite nonnegative amount. Excluding NaN makes equality reflexive.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64")]
+struct DollarCap(f64);
+
+impl Eq for DollarCap {}
+
+impl TryFrom<f64> for DollarCap {
+    type Error = &'static str;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if value.is_finite() && value >= 0.0 {
+            Ok(Self(value))
+        } else {
+            Err("cost_cap_usd must be finite and nonnegative")
+        }
+    }
+}
+
 /// Review policy selected by the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -179,6 +201,9 @@ pub struct ReviewSettings {
     agent_prompts: Option<bool>,
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
+    /// Override the operator default dollar cap for this repository.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    cost_cap_usd: Option<DollarCap>,
     /// Operator approvals never come from repository YAML.
     #[serde(skip)]
     issue_sharing: String,
@@ -198,6 +223,9 @@ pub struct ReviewSettings {
     severity_floor: Option<ReviewSeverity>,
     /// Additional exclusions.
     suppress_categories: Vec<FindingCategory>,
+    /// Override the combined input and output token cap.
+    #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    token_cap: Option<u64>,
 }
 
 impl ReviewSettings {
@@ -207,6 +235,13 @@ impl ReviewSettings {
     /// Enable prompts by default on both hosts.
     pub(crate) fn agent_prompts(&self) -> bool {
         self.agent_prompts.unwrap_or(true)
+    }
+
+    /// Start a review with fresh accounting before any context embedding.
+    #[inline]
+    #[must_use = "the returned router carries this review budget"]
+    pub fn budgeted_router(&self, router: &Router) -> Router {
+        router.for_review(self.cost_cap_usd.map(|cap| cap.0), self.token_cap)
     }
 
     /// Return stable source and destination IDs only for an approved direction.
@@ -1205,6 +1240,8 @@ ignored_paths:
     fn strict_metadata_allowlists_match_struct_fields() {
         let review = serde_yaml::to_value(ReviewSettings {
             agent_prompts: Some(true),
+            cost_cap_usd: Some(DollarCap(0.25)),
+            token_cap: Some(10),
             max_inline_comments: Some(6),
             severity_floor: Some(ReviewSeverity::Warning),
             ..ReviewSettings::default()

@@ -17,6 +17,7 @@ use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
 };
+use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::outcomes::{EvaluationResult, OutcomeJudge, OutcomeObserver};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
@@ -51,6 +52,11 @@ use tokio::{
 
 /// The default API root for GitHub App requests.
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+/// Default fraction of each cap available for exploration.
+const DEFAULT_SOFT_FRACTION: f64 = 0.6;
+
+/// A zero budget stops the review before its first model call.
+const MIN_BUDGET_VALUE: f64 = 0.0;
 /// Bound the number of pending close events across both hosts.
 const OUTCOME_QUEUE_CAPACITY: usize = 128;
 
@@ -119,6 +125,10 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_DEDUP_CAPACITY",
     "AR_POLL_INTERVAL_SECS",
     "AR_READINESS_TTL_SECS",
+    "AR_PRICE_TABLE_PATH",
+    "AR_REVIEW_COST_CAP_USD",
+    "AR_REVIEW_TOKEN_CAP",
+    "AR_REVIEW_COST_SOFT_FRACTION",
     "AR_REVIEW_CONCURRENCY",
     "AR_LLM_MAX_INFLIGHT",
     "AR_WEBHOOK_RATE_PER_SEC",
@@ -1558,7 +1568,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         tracing::info!(max, "LLM in-flight request cap enabled (per process)");
     }
 
-    let llm_router = Arc::new(router);
+    let llm_router = Arc::new(with_review_defaults(router));
 
     // Single shared learnings store: writes from the chat handler
     // (remember/forget) become visible to RAG retrieval in subsequent
@@ -2236,7 +2246,40 @@ fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     Ok(Some(token))
 }
 
-/// Parse an env var as an integer, distinguishing "unset" from
+/// Load the price table and per-review defaults once for the gateway or CLI.
+/// A fresh budget is allocated only when a review starts with a cap.
+#[inline]
+#[must_use = "the returned router carries the configured defaults"]
+pub fn with_review_defaults(router: LlmRouter) -> LlmRouter {
+    let path = read_non_empty_env("AR_PRICE_TABLE_PATH");
+    let prices = load_openai_price_table(path.as_deref().map(str::trim).map(Path::new))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not load AR_PRICE_TABLE_PATH, using built-in prices");
+            default_openai_price_table()
+        });
+    let cost_cap = parse_env::<f64>("AR_REVIEW_COST_CAP_USD")
+        .filter(|value| valid_budget_value("AR_REVIEW_COST_CAP_USD", *value, f64::MAX));
+    let token_cap = parse_env::<u64>("AR_REVIEW_TOKEN_CAP");
+    let fraction = parse_env::<f64>("AR_REVIEW_COST_SOFT_FRACTION")
+        .filter(|value| valid_budget_value("AR_REVIEW_COST_SOFT_FRACTION", *value, 1.0))
+        .unwrap_or(DEFAULT_SOFT_FRACTION);
+    router.with_review_defaults(prices, cost_cap, token_cap, fraction)
+}
+
+/// Warn and discard operator settings outside the supported range, including NaN.
+fn valid_budget_value(name: &str, value: f64, max: f64) -> bool {
+    if (MIN_BUDGET_VALUE..=max).contains(&value) {
+        return true;
+    }
+    tracing::warn!(
+        env = name,
+        value,
+        "out-of-range budget setting, using the built-in default"
+    );
+    false
+}
+
+/// Parse an env var, distinguishing "unset" from
 /// "set but unparseable". The previous `.parse::<X>().ok()` pattern
 /// silently swallowed garbage values like `AR_REVIEW_CONCURRENCY=ten`,
 /// leaving the operator with no signal that their config didn't take
@@ -3572,6 +3615,13 @@ mod tests {
         source.insert("LLM_OMIT_TEMPERATURE", "true");
         source.insert("AR_OUTCOME_EVALUATION", "0");
         source.insert("AR_OUTCOME_MAX_JUDGED", "3");
+        let budget_settings = [
+            ("AR_PRICE_TABLE_PATH", "/prices.json"),
+            ("AR_REVIEW_COST_CAP_USD", "5.50"),
+            ("AR_REVIEW_TOKEN_CAP", "25000"),
+            ("AR_REVIEW_COST_SOFT_FRACTION", "0.75"),
+        ];
+        source.extend(budget_settings);
 
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(source.get(name).map(|value| (*value).to_owned()))
@@ -3582,6 +3632,9 @@ mod tests {
         let env = process_env_map(&process_env);
         assert!(env.contains_key("AR_OUTCOME_EVALUATION"));
         assert!(env.contains_key("AR_OUTCOME_MAX_JUDGED"));
+        for (key, value) in budget_settings {
+            assert_eq!(env.get(key), Some(&value));
+        }
 
         for required_name in [
             "WEBHOOK_SECRET",
@@ -3630,6 +3683,20 @@ mod tests {
                 && !rendered.contains("/tmp/unpackaged-youki"),
             "staged allowlist must not contain unrelated ambient values: {rendered}"
         );
+    }
+
+    #[test]
+    fn budget_settings_reject_nonfinite_negative_and_out_of_range_values() {
+        let limits: [f64; 2] = [1.0, f64::MAX];
+        let invalid_values: [f64; 4] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1];
+        for limit in limits {
+            assert!(valid_budget_value("test", 0.0, limit));
+            assert!(valid_budget_value("test", limit, limit));
+            for invalid in invalid_values {
+                assert!(!valid_budget_value("test", invalid, limit));
+            }
+        }
+        assert!(!valid_budget_value("test", 1.01, 1.0));
     }
 
     #[test]

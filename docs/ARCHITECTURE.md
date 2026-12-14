@@ -279,6 +279,15 @@ implementations. The shipped provider surface is OpenAI-compatible and supports
 hosted OpenAI-compatible APIs plus local or gateway-style backends such as
 Ollama, vLLM, OpenRouter, Together, Groq, and similar endpoints.
 
+The gateway loads prices and optional default limits at startup. Each
+semantic review resolves trusted repository overrides before context
+retrieval. Its router clones share one budget across embedding and completion
+calls. The agentic verifier requests a verdict at the soft limit. The router
+refuses new calls at the hard limit and the pipeline checks spend before
+posting, even when an optional verification step tolerates a provider error.
+The dispatcher reports exhaustion as pending and counts it separately.
+See [ADR-0033](./ADR-0033-review-budgets.md).
+
 ## Observability
 
 The gateway exposes separate operator routes with distinct semantics:

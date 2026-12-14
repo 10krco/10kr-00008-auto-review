@@ -13,6 +13,17 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  - interval: 1m
+    input_series:
+      - series: 'auto_review_reviews_budget_exhausted_total{job="auto_review",instance="gw:8090"}'
+        values: '0+3x10'
+    promql_expr_test:
+      - expr: auto_review:reviews_budget_exhausted:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'auto_review:reviews_budget_exhausted:rate5m{job="auto_review",instance="gw:8090"}'
+            value: 0.05
+
   # Most reviews fall back to the host's diff: the alert fires, whatever
   # mix of reasons the fallbacks carry.
   - interval: 1m

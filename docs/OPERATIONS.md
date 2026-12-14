@@ -854,7 +854,33 @@ unless `AR_PRICE_TABLE_PATH` points at a JSON override file:
 
 Prices are USD per million tokens. Provider-qualified keys
 (`<base-url>|<model>`) override model-only keys when the same model name is
-served by multiple providers.
+served by multiple providers. Restart the gateway after editing the price
+file. The budget and footer use the same table.
+
+### Limit spend per semantic review
+
+Both limits default to unset. For example, set `AR_REVIEW_COST_CAP_USD=2.50`
+and `AR_REVIEW_TOKEN_CAP=100000` to stop after either $2.50 in estimated
+charges or 100,000 reported input and output tokens, including embeddings.
+Zero stops model calls immediately. An unpriced model triggers one warning
+per budgeted review. Only the token limit covers its usage.
+
+The trusted base branch can raise or lower either default independently.
+For example, this `.auto_review.yaml` inherits the operator's token limit
+and replaces the dollar limit.
+
+```yaml
+review:
+  cost_cap_usd: 1.25
+```
+
+Use `review.token_cap` for the corresponding token override. Set
+`AR_REVIEW_COST_SOFT_FRACTION` between 0 and 1 (default 0.6) to choose
+when agentic verification stops exploring and requests a verdict.
+At the hard limit, the review stays pending without publishing findings.
+Track `auto_review_reviews_budget_exhausted_total` and adjust limits or
+pricing before retrying. Each retry starts fresh. In-flight calls can
+overshoot the allowance, and estimates ignore prompt-cache discounts.
 
 By default, the bot also appends an `LLM usage and cost` footer to posted
 reviews when token usage is available and the price table has matching entries

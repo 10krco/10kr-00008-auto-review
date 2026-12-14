@@ -26,7 +26,7 @@ use crate::outstanding::{
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
-use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs};
+use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs, ReviewDraft};
 use crate::scope::PrScope;
 use crate::summary::{self, bounded_review, SUMMARY_MARKER};
 use crate::threads::{reconcile, ThreadStatus};
@@ -35,7 +35,7 @@ use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
 use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
-use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
+use ar_llm::pricing::PriceTable;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
     fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, GuidelineBlocks,
@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -449,19 +449,15 @@ fn aggregate_usage(usage: &[UsageEntry]) -> Vec<UsageTotals> {
     reason = "the price table returns f64 USD estimates per call, and the footer reports their \
               sum"
 )]
-fn append_llm_usage_cost_footer(body: &mut String, usage: &[UsageEntry]) -> f64 {
+fn append_llm_usage_cost_footer(
+    body: &mut String,
+    usage: &[UsageEntry],
+    pricing: &PriceTable,
+) -> f64 {
     if usage.is_empty() {
         return 0.0;
     }
 
-    let pricing = env::var("AR_PRICE_TABLE_PATH")
-        .ok()
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-        })
-        .and_then(|path| load_openai_price_table(Some(path.as_path())).ok())
-        .unwrap_or_else(default_openai_price_table);
     let aggregated = aggregate_usage(usage);
 
     let mut lines = Vec::new();
@@ -1264,10 +1260,10 @@ async fn submit_with_summary(
 
 /// Build the cost footer unless `AR_REVIEW_COST_FOOTER`
 /// disables it; the estimated total is returned either way.
-fn cost_footer(usage: &UsageLog) -> (String, f64) {
+fn cost_footer(usage: &UsageLog, pricing: &PriceTable) -> (String, f64) {
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     let mut footer = String::new();
-    let total = append_llm_usage_cost_footer(&mut footer, &usage_entries);
+    let total = append_llm_usage_cost_footer(&mut footer, &usage_entries, pricing);
     if !footer.is_empty() && should_emit_cost_footer() {
         footer.insert_str(0, "\n\n");
     } else {
@@ -1291,8 +1287,9 @@ fn cost_footer(usage: &UsageLog) -> (String, f64) {
 /// and override-marker failures are logged and do not fail the review.
 #[inline]
 pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, ReviewError> {
+    let llm = args.review.budgeted_router(args.llm);
     let walkthrough_base = args.previous_review_sha;
-    review_with_walkthrough(args, None, None, None, walkthrough_base).await
+    review_with_walkthrough(args, None, None, None, walkthrough_base, &llm).await
 }
 
 /// Attach comparison provenance only for a locally computed patch.
@@ -1828,18 +1825,38 @@ pub async fn review_pull_request_with_history(
     workspace: Option<&PreparedWorkspace>,
     store: Option<&dyn ar_index::FindingStore>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    let llm = args.review.budgeted_router(args.llm);
     let walkthrough_base = increment.and(args.previous_review_sha);
-    review_with_walkthrough(args, increment, workspace, store, walkthrough_base).await
+    review_with_walkthrough(args, increment, workspace, store, walkthrough_base, &llm).await
 }
 
-/// Build the model input from the prepared repository and discussion.
-async fn core_args<'run>(
+/// Continue with the router created by [`crate::config::ReviewSettings::budgeted_router`]
+/// so that context embeddings count against this review's allowance.
+///
+/// # Errors
+///
+/// Returns the same errors as [`review_pull_request`].
+#[inline]
+pub async fn continue_review_with_history(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
+    store: Option<&dyn ar_index::FindingStore>,
+) -> Result<ReviewOutcome, ReviewError> {
+    let walkthrough_base = increment.and(args.previous_review_sha);
+    let llm = args.llm;
+    review_with_walkthrough(args, increment, workspace, store, walkthrough_base, llm).await
+}
+
+/// Generate and verify with the prepared repository and discussion.
+async fn generate_draft<'run>(
     args: &'run ReviewArgs<'_>,
     llm: &'run LlmRouter,
     (repo_full, diff, paths): (&'run str, &'run str, &'run [String]),
     workspace: Option<&PreparedWorkspace>,
     (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
-) -> (ReviewCoreArgs<'run>, String) {
+    increment: Option<&str>,
+) -> Result<(ReviewDraft, String), ReviewError> {
     let (guidelines, guidance) = guideline_blocks(workspace, paths, args, fence_nonce).await;
     let core = ReviewCoreArgs {
         review: args.review.clone(),
@@ -1860,7 +1877,9 @@ async fn core_args<'run>(
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
-    (core, guidance)
+    let result = run_review_core_with_increment(core, increment).await;
+    check_budget(llm)?;
+    Ok((result?, guidance))
 }
 
 /// Pin publication to the metadata evaluated after the reasoning pass.
@@ -1880,7 +1899,7 @@ async fn gate_metadata<'review>(
     input: ReviewArgs<'review>,
     llm: &LlmRouter,
     live: Option<&'review ar_forge::PullRequestSummary>,
-) -> (ReviewArgs<'review>, Option<PrMetadataValidation>) {
+) -> Result<(ReviewArgs<'review>, Option<PrMetadataValidation>), ReviewError> {
     let args = ReviewArgs {
         pr_title: live.map_or(input.pr_title, |pr| pr.title.as_str()),
         pr_body: live.map_or(input.pr_body, |pr| pr.body.as_str()),
@@ -1893,7 +1912,16 @@ async fn gate_metadata<'review>(
             MetadataVerdict::Passed | MetadataVerdict::Unavailable => None,
         };
 
-    (args, metadata_blocker)
+    check_budget(llm)?;
+    Ok((args, metadata_blocker))
+}
+
+/// Even a successful last call or a fail-open stage can consume the allowance.
+fn check_budget(router: &LlmRouter) -> Result<(), ReviewError> {
+    if let Some(ar_llm::Error::BudgetExceeded { spent_usd, cap_usd }) = router.budget_error() {
+        return Err(ReviewError::BudgetExhausted { spent_usd, cap_usd });
+    }
+    Ok(())
 }
 
 /// A caller supplying a standalone compare patch can request incremental
@@ -1904,8 +1932,10 @@ async fn review_with_walkthrough(
     workspace: Option<&PreparedWorkspace>,
     store: Option<&dyn ar_index::FindingStore>,
     walkthrough_base: Option<&str>,
+    router: &LlmRouter,
 ) -> Result<ReviewOutcome, ReviewError> {
-    let (llm, usage) = router_with_usage_log(input.llm);
+    check_budget(router)?;
+    let (llm, usage) = router_with_usage_log(router);
 
     let raw_diff = full_review_diff(&input).await?;
     let changed_files = review_files(&input).await?;
@@ -1918,24 +1948,22 @@ async fn review_with_walkthrough(
     let bot_login = input.host.bot_login().await.unwrap_or_default();
     let (prior_discussion, prior, history) = prior_discussion(&input, &bot_login, store).await;
     let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
-    let (core, guidance) = core_args(
+    let (draft, guidance) = generate_draft(
         &input,
         &llm,
         (&repo_full, &diff, &paths),
         workspace,
         (walkthrough_base, &prior_discussion, &fence_nonce),
+        pruned_increment.as_deref(),
     )
-    .await;
-    let draft = run_review_core_with_increment(core, pruned_increment.as_deref()).await?;
+    .await?;
     let mut output = draft.output;
     retain_in_scope(&mut output, &diff);
     let live = metadata_snapshot(&input).await;
-    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref()).await;
+    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref()).await?;
 
-    let labels = &mut Annotations {
-        uncertain: draft.uncertain,
-        ..Annotations::default()
-    };
+    let labels = &mut Annotations::default();
+    labels.uncertain = draft.uncertain;
     let thread_status = reconcile_findings(
         &args,
         &llm,
@@ -1960,13 +1988,14 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
+    check_budget(&llm)?;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
     let selected = select_approval(&args, policy.mode, rec, &mut req);
     let (decision, _) = clear_request(&args, reviewer, policy.mode, selected, &mut req).await;
-    let (footer, estimated_total_cost_usd) = cost_footer(&usage);
+    let (footer, estimated_total_cost_usd) = cost_footer(&usage, llm.prices());
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &output, labels).await;
@@ -2647,6 +2676,62 @@ mod tests {
         let posted = host.posted_reviews.lock().unwrap();
         assert_eq!(posted.len(), 1);
         posted[0].clone()
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixture and host state must be valid"
+    )]
+    async fn review_budget_stops_publication_at_the_token_cap() {
+        use crate::config::PrMetadataCheck;
+        use ar_llm::testing::ScriptedProvider;
+        let host = FakeReviewHost::default();
+        let provider = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
+            content: r#"{"summary":"clean","findings":[]}"#.into(),
+            input_tokens: 4,
+            output_tokens: 1,
+        }]));
+        let llm = Router::new().with(
+            ModelTier::Reasoning,
+            Arc::<ScriptedProvider>::clone(&provider),
+        );
+        let outcome = review_pull_request(ReviewArgs {
+            review: serde_yaml::from_str("token_cap: 5").expect("review settings"),
+            provider: "forgejo", finding_feedback_hint: true,
+            approval: Ok(ApprovalPolicy { max_changed_lines: 10, ..ApprovalPolicy::default() }),
+            increment_truncated: false,
+            author_login: "alice",
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "abc123",
+            base_ref: &test_base_ref(),
+            pr_title: "fix: keep host-neutral review posting",
+            pr_body: "## Summary\nKeep review posting behind a host trait.\n\n## Why\nSo Forgejo and GitHub can share the pipeline.",
+            ignored_paths: &GlobSet::empty(),
+            config_path: ".auto_review.yaml",
+            guidelines: "",
+            repo_context: &crate::ReviewContext::default(),
+            changed_files_override: Some(&[]),
+            diff_override: Some("diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1 @@\n+change\n"),
+            previous_review_sha: None,
+            verify_mode: VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: PrMetadataCheck::default(),
+        }).await;
+        assert_eq!(provider.call_count(), 1);
+        assert!(matches!(
+            outcome,
+            Err(ReviewError::BudgetExhausted {
+                cap_usd: None,
+                spent_usd
+            }) if spent_usd.is_finite()
+        ));
+        assert!(host.posted_reviews.lock().expect("reviews").is_empty());
     }
 
     async fn posted_host_review(diff: Option<&str>) -> CreateReviewRequest {
@@ -7107,7 +7192,7 @@ mod tests {
         clippy::separated_literal_suffix,
         reason = "the expected cost spells out its f64 literals; the restriction group forbids both suffix spellings and the expected value stays as written"
     )]
-    async fn review_pull_request_cost_footer_uses_price_table_override_from_env_path() {
+    async fn review_pull_request_cost_footer_uses_injected_prices() {
         let server = review_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
@@ -7142,13 +7227,8 @@ mod tests {
                 .to_string(),
         )
         .expect("write price override json");
-        let _override_env = EnvVarRestoreGuard::set(
-            "AR_PRICE_TABLE_PATH",
-            override_path
-                .to_str()
-                .expect("override path should be valid utf-8"),
-        );
-
+        let prices =
+            ar_llm::pricing::load_openai_price_table(Some(&override_path)).expect("prices");
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
         let provider = Arc::new(CostAwareProvider::new(
             vec![
@@ -7167,6 +7247,7 @@ mod tests {
         ));
 
         let llm = Router::new()
+            .with_review_defaults(prices, None, None, 0.6)
             .with(
                 ModelTier::Reasoning,
                 Arc::<CostAwareProvider>::clone(&provider),

@@ -10,6 +10,14 @@ use ar_prompts::ValidationError;
               ar_review::ReviewError; renaming it breaks those crates"
 )]
 pub enum ReviewError {
+    /// The review consumed its configured allowance before publication.
+    #[error("review budget exhausted")]
+    BudgetExhausted {
+        /// Estimated spend on priced requests.
+        spent_usd: f64,
+        /// Effective dollar cap, if configured.
+        cap_usd: Option<f64>,
+    },
     /// The Forgejo client failed.
     #[error("Forgejo error: {0}")]
     Forgejo(#[from] ar_forgejo::Error),

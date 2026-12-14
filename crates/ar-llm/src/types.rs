@@ -106,6 +106,12 @@ pub struct CompleteResponse {
     reason = "public name imported crate-wide as ar_llm::Error; renaming it changes the crate API"
 )]
 pub enum Error {
+    /// The reached USD cap, or `None` when only the token cap was reached.
+    #[error("review budget exhausted (spent ${spent_usd:.6})")]
+    BudgetExceeded {
+        cap_usd: Option<f64>,
+        spent_usd: f64,
+    },
     #[error("decode error: {0}")]
     Decode(String),
     #[error("HTTP error: {0}")]
