@@ -132,7 +132,9 @@ to resolve the conversation so it leaves the open-thread count.
 The bot resolves only threads it started. It leaves a shared Forgejo
 thread open when another bot finding at the same location still needs
 review. If the host declines a reply or resolution, the edit remains and
-the review continues. Your explicit feedback takes precedence. The bot
+the review continues. Replies and resolutions share a 30-second budget
+per review. If it runs out, the bot still edits the remaining addressed
+comments. Your explicit feedback takes precedence. The bot
 checks automated judgments again against the final commit when the pull
 request closes.
 

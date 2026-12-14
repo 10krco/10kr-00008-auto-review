@@ -28,6 +28,8 @@ use ar_index::findings::Finding;
 use ar_index::findings::ReviewRun;
 use ar_llm::testing::ScriptedProvider;
 use core::error::Error;
+use core::future::pending;
+use core::time::Duration;
 
 use alloc::sync::Arc;
 use ar_prompts::{
@@ -38,6 +40,7 @@ use ar_review::config::{parse_repo_config_strict, ReviewSettings};
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::sync::Mutex;
 use tokio::task::yield_now;
+use tokio::time::timeout;
 
 /// Categories returned by the scripted reviewer.
 const CANDIDATES: [&str; 8] = [
@@ -117,6 +120,7 @@ enum Rejection {
 
 /// Optional failure of a native thread operation.
 enum ThreadFailure {
+    Pending,
     Reply,
     Resolve,
     Unsupported,
@@ -627,6 +631,9 @@ impl ar_review::ReviewHost for RecordingHost {
             .lock()
             .map_err(|error| ar_forge::HostError::new(error.to_string()))?
             .push(format!("reply {pr}/{id} {body}"));
+        if matches!(self.thread_error, Some(ThreadFailure::Pending)) {
+            return pending().await;
+        }
         if matches!(self.thread_error, Some(ThreadFailure::Reply)) {
             return Err(ar_forge::HostError::new("HTTP 403"));
         }
@@ -3075,15 +3082,16 @@ async fn later_commit_acknowledges_only_bot_findings() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "exercise native thread failures through public review submission"
 )]
 async fn later_commit_acknowledges_despite_missing_or_denied_thread_support() {
-    let (body, _, _) = original_finding().await;
+    let (body, _, mut candidate) = original_finding().await;
     for (status, count) in [
+        (ThreadFailure::Pending, 1),
         (ThreadFailure::Unsupported, 0),
         (ThreadFailure::Reply, 1),
         (ThreadFailure::Resolve, 2),
@@ -3091,10 +3099,34 @@ async fn later_commit_acknowledges_despite_missing_or_denied_thread_support() {
         let mut fixture = with_inline("bot", body.clone(), Some(1));
         fixture.previous = Some("previous");
         fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n");
+        let edits = if matches!(status, ThreadFailure::Pending) {
+            *candidate.get_mut("message").expect("message") = serde_json::json!("Another defect");
+            fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n");
+            let (initial, _, _, _) = submit_candidates("", vec![candidate.clone()]).await;
+            let other_body = initial
+                .posted_reviews
+                .into_inner()
+                .expect("review")
+                .remove(0)
+                .comments
+                .remove(0)
+                .body;
+            let mut other = with_inline("bot", other_body, Some(1)).inline.remove(0);
+            other.id = 2;
+            fixture.inline.push(other);
+            2
+        } else {
+            1
+        };
         fixture.thread_error = Some(status);
-        let (host, _, _, _) = submit_with_history("", vec![], fixture, None).await;
+        let (host, _, _, _) = timeout(
+            Duration::from_secs(55),
+            submit_with_history("", vec![], fixture, None),
+        )
+        .await
+        .expect("optional thread requests must not stall publication");
         assert_eq!(host.thread_actions.lock().expect("actions").len(), count);
-        assert_eq!(host.inline_edits.lock().expect("edits").len(), 1);
+        assert_eq!(host.inline_edits.lock().expect("edits").len(), edits);
         assert_addressed_summary(&host.summary());
     }
 }

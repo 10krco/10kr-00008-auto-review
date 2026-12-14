@@ -14,8 +14,13 @@ use ar_index::FindingStore;
 use ar_llm::{ModelTier, Router};
 use ar_prompts::ReviewOutput;
 use core::fmt::Write as _;
+use core::time::Duration;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::{timeout, Instant};
+
+/// Time spent on optional native thread operations across one publication.
+const THREAD_BUDGET: Duration = Duration::from_secs(30);
 
 /// Only created from the active, bot-authored marker set.
 #[expect(clippy::pub_with_shorthand, reason = "history internal")]
@@ -116,6 +121,21 @@ impl Open {
             .map_err(|_error| "could not resolve addressed finding")?;
         }
         Ok(())
+    }
+
+    /// A stalled host must not hold the publication lock indefinitely.
+    async fn bounded_acknowledgment(
+        &self,
+        args: &ReviewArgs<'_>,
+        remaining: &mut Duration,
+    ) -> Result<(), &'static str> {
+        if remaining.is_zero() {
+            return Err("no time left for native thread operations");
+        }
+        let start = Instant::now();
+        let result = timeout(*remaining, self.acknowledge_thread(args)).await;
+        *remaining = remaining.saturating_sub(start.elapsed());
+        result.unwrap_or(Err("native thread operation timed out"))
     }
 
     /// Persist only after the snapshot-guarded edit succeeds.
@@ -281,12 +301,13 @@ pub(crate) async fn since(
     let mut open = String::new();
     let mut new = String::new();
     let mut again = String::new();
+    let mut remaining = THREAD_BUDGET;
     for prior in &history.open {
         let mut section = &mut open;
         if let Some(source) = fixes.get(&prior.id) {
             if prior.edit(args, store, *source).await {
                 section = &mut addressed;
-                if let Err(reason) = prior.acknowledge_thread(args).await {
+                if let Err(reason) = prior.bounded_acknowledgment(args, &mut remaining).await {
                     tracing::warn!(
                         comment = prior.id,
                         reason,
