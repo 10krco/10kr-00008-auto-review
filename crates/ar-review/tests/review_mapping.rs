@@ -19,6 +19,8 @@ fn clean_review_output_defaults_to_comment() {
         summary: "lgtm".into(),
         walkthrough: String::new(),
         mermaid: String::new(),
+        review_effort: None,
+        review_effort_reason: None,
         findings: Vec::new(),
     };
 
@@ -48,6 +50,8 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
         summary: "duplicate findings".into(),
         walkthrough: String::new(),
         mermaid: String::new(),
+        review_effort: None,
+        review_effort_reason: None,
         findings: vec![
             ReviewFinding {
                 original_message: None,
@@ -124,6 +128,8 @@ fn native_range_requires_one_right_side_hunk() {
         summary: String::new(),
         walkthrough: String::new(),
         mermaid: String::new(),
+        review_effort: None,
+        review_effort_reason: None,
         findings: vec![finding(1, 9, "crosses gap"), finding(9, 10, "valid range")],
     };
     let patch =
@@ -147,6 +153,8 @@ fn combined_prompt_reserves_room_for_file_blockers() {
         summary: String::new(),
         walkthrough: String::new(),
         mermaid: String::new(),
+        review_effort: None,
+        review_effort_reason: None,
         findings: (1..=52)
             .map(|index| ReviewFinding {
                 original_message: None,

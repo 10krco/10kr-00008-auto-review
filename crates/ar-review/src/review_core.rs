@@ -185,6 +185,8 @@ async fn run_stages(
                 summary: String::new(),
                 walkthrough: String::new(),
                 mermaid: String::new(),
+                review_effort: None,
+                review_effort_reason: None,
                 findings,
             },
             0,

@@ -2368,6 +2368,8 @@ line three of the renamed file\nline four of the renamed file\n";
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![finding("new_name.txt", line), finding("base_only.txt", 1)],
         };
         let changed: Vec<String> = workspace

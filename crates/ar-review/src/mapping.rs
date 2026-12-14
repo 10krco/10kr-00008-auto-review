@@ -804,6 +804,18 @@ pub(super) fn render_body(
     body.push_str(&agent_prompt::combined(mapped.prompts, prompt_budget));
     let start = body.len();
     body.push_str(&mapped.sections);
+    // Give all findings priority over optional planning advice.
+    if let (Some(score @ 1..=5), Some(reason)) =
+        (out.review_effort, out.review_effort_reason.as_deref())
+    {
+        if reason.chars().count() <= 120 && !reason.trim().is_empty() {
+            let explanation = overflow_cell(reason.trim());
+            let line = format!("\n\nEstimated review effort: {score}/5 \u{2014} {explanation}");
+            if line.len().saturating_add(64) <= limit.saturating_sub(body.len()) {
+                body.push_str(&line);
+            }
+        }
+    }
     // Current findings take priority over potentially long histories.
     body.push_str(&since.replace("<!--", r"<\!--"));
     if !out.walkthrough.is_empty() {
@@ -1168,6 +1180,8 @@ mod tests {
             summary: summary.into(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings,
         }
     }
@@ -1427,6 +1441,8 @@ mod tests {
             summary: "TL;DR".into(),
             walkthrough: "- File `a.rs`: refactored\n- File `b.rs`: new tests".into(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![],
         };
         let req = request_for_head(&out, "x");
@@ -1452,6 +1468,8 @@ mod tests {
             summary: "summary".into(),
             walkthrough: String::new(),
             mermaid: "graph TD\nA-->B".into(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![],
         };
         let req = request_for_head(&out, "x");
@@ -1467,6 +1485,8 @@ mod tests {
             summary: String::new(),
             walkthrough: "all the details".into(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![],
         };
         let req = request_for_head(&out, "x");
@@ -1484,6 +1504,8 @@ mod tests {
             summary: String::new(),
             walkthrough: "x".repeat(50_000),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![],
         };
         let req = request_for_head(&out, "x");
@@ -1523,6 +1545,8 @@ mod tests {
             summary: "short summary".into(),
             walkthrough: "brief walkthrough".into(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![],
         };
         let req = request_for_head(&out, "x");

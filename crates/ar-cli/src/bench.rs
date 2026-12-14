@@ -1557,6 +1557,8 @@ mod tests {
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![
                 ReviewFinding {
                     original_message: None,
@@ -1617,6 +1619,8 @@ mod tests {
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: vec![
                 ReviewFinding {
                     original_message: None,

@@ -65,6 +65,20 @@ mod tests {
     }
 
     #[test]
+    fn review_effort_schema_accepts_nullable_planning_fields() {
+        use serde_json::json;
+
+        let fields = &review_schema()["properties"];
+        let score = &fields["review_effort"];
+        let reason = &fields["review_effort_reason"];
+        assert_eq!(score["type"], json!(["integer", "null"]));
+        let values: [Option<u8>; 6] = [Some(1), Some(2), Some(3), Some(4), Some(5), None];
+        assert_eq!(score["enum"], json!(values));
+        assert_eq!(reason["type"], json!(["string", "null"]));
+        assert_eq!(reason["maxLength"].as_u64(), Some(120));
+    }
+
+    #[test]
     fn summary_schema_does_not_tell_model_to_state_what_pr_does() {
         let description = s_summary_description();
 
