@@ -41,7 +41,12 @@ pub async fn load(args: &ReviewArgs<'_>, nonce: &str) -> LinkedIssues {
                 && target_repo.eq_ignore_ascii_case(args.repo));
         let (owner, repo) = if local {
             (args.owner, args.repo)
-        } else if policy.allow_cross_repo {
+        } else if policy.allow_cross_repo
+            && args.review.allows_issue_sharing(&format!(
+                "{}:{target_owner}/{target_repo}>{}/{}",
+                args.provider, args.owner, args.repo
+            ))
+        {
             (target_owner, target_repo)
         } else {
             continue;

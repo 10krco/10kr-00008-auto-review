@@ -617,9 +617,10 @@ false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
 
 PR authors can choose which issues the reviewer fetches with the bot's
-repository access. By default it reads only the PR repository. Setting
-`linked_issues.allow_cross_repo: true` on the base branch permits other
-repositories on the same host. Private issue text could then reach the
+repository access. By default it reads only the PR repository. Other
+repositories on the same host require both `linked_issues.allow_cross_repo: true`
+on the destination base branch and an operator-approved provider, source
+and destination in `AR_ISSUE_SHARING` (empty by default). Private issue text could then reach the
 model provider and appear in review comments visible to PR readers who
 cannot read the source issue. Fencing limits how the reviewer uses the
 text but does not keep it confidential.

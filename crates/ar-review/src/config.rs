@@ -179,6 +179,9 @@ pub struct ReviewSettings {
     agent_prompts: Option<bool>,
     /// Explicit opt-ins, including default exclusions.
     allow_categories: Vec<FindingCategory>,
+    /// Operator approvals never come from repository YAML.
+    #[serde(skip)]
+    issue_sharing: String,
     /// Resolved separately from the top-level mapping.
     #[serde(skip)]
     linked_issues: LinkedIssueSettings,
@@ -204,6 +207,13 @@ impl ReviewSettings {
     /// Enable prompts by default on both hosts.
     pub(crate) fn agent_prompts(&self) -> bool {
         self.agent_prompts.unwrap_or(true)
+    }
+
+    /// Match a provider-specific source and destination in the operator policy.
+    pub(crate) fn allows_issue_sharing(&self, pair: &str) -> bool {
+        self.issue_sharing
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(pair))
     }
 
     /// Closing reference policy from the base branch.
@@ -267,6 +277,14 @@ impl ReviewSettings {
         !Self::protected(category)
             && !self.allow_categories.contains(&category)
             && (excluded || self.suppress_categories.contains(&category))
+    }
+
+    /// Supply the operator's comma-separated provider:source>destination approvals.
+    #[inline]
+    #[must_use = "the result carries the operator approvals"]
+    pub fn with_issue_sharing(mut self, approvals: String) -> Self {
+        self.issue_sharing = approvals;
+        self
     }
 }
 

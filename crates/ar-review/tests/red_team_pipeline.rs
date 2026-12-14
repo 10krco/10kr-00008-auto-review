@@ -154,6 +154,7 @@ struct RecordingHost {
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
     issue_requests: Mutex<Vec<String>>,
+    issue_sharing: &'static str,
     no_cheap: bool,
     other_review: Option<ar_forge::PullReviewSummary>,
     post_failure: Option<&'static str>,
@@ -2096,7 +2097,9 @@ async fn try_submit(
     let base_ref = review_base();
     let outcome = ar_review::pipeline::review_pull_request_with_history(
         ar_review::ReviewArgs {
-            review: config.review(),
+            review: config
+                .review()
+                .with_issue_sharing(host.issue_sharing.to_owned()),
             provider: "forgejo",
             finding_feedback_hint: true,
             approval: config.approval().map_err(|_invalid| "invalid config"),
@@ -6451,6 +6454,7 @@ async fn guideline_digest_reaches_both_verifiers() {
 )]
 async fn linked_issues_limit_local_lookups_and_skip_non_issues() {
     let fixture = RecordingHost {
+        issue_sharing: "forgejo:other/project>owner/repo",
         title: Some("Fixes #12".to_owned()),
         body: Some("Close other/project#9. Closes: #3. Resolves #7. Fixes #8"),
         ..Default::default()
@@ -6477,6 +6481,7 @@ async fn linked_issues_cross_repo_requires_explicit_opt_in_and_errors_are_skippe
     let yaml = "linked_issues: {allow_cross_repo: true, max_issues: 2}";
     parse_repo_config_strict(yaml).expect("valid settings");
     let fixture = RecordingHost {
+        issue_sharing: "forgejo:org/repo>owner/repo",
         body: Some("Fixes #4, closes OWNER/Repo#4, fixes https://host/a/b#3, resolves org/repo#5, fixes #6"),
         ..Default::default()
     };
@@ -6547,4 +6552,27 @@ async fn linked_issues_timeout_preserves_prior_context_and_continues_review() {
         .remove(0)
         .content
         .contains("Issue title 11"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect recorded lookups and prompt"
+)]
+async fn linked_issues_destination_opt_in_alone_cannot_read_other_repositories() {
+    let fixture = RecordingHost {
+        body: Some("Fixes private/team#5"),
+        ..Default::default()
+    };
+    let yaml = "linked_issues: {allow_cross_repo: true}";
+    let (host, _, model, _) = submit_to(fixture, yaml, Vec::new()).await;
+    assert!(host.issue_requests.lock().expect("requests").is_empty());
+    assert!(!model
+        .requests()
+        .remove(0)
+        .messages
+        .remove(0)
+        .content
+        .contains("Linked issues"));
 }

@@ -81,6 +81,7 @@ guidelines: |
 # Read issues named by closing keywords in the PR title or body.
 # Cross-repository lookups could share private issue text with the model
 # and PR readers. Only repositories on this host can be referenced.
+# The operator must also approve this direction in AR_ISSUE_SHARING.
 linked_issues:
   enabled: true
   max_issues: 3

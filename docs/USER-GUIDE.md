@@ -593,9 +593,21 @@ linked_issues:
 Set `enabled: false` to skip all lookups and omit the section.
 The reviewer also skips lookups when the base configuration cannot be read
 or parsed. A missing configuration file uses the defaults above.
-Enabling `allow_cross_repo` also accepts `Fixes owner/repo#12` on the same
-host. Enable it only when issue text from every repository the bot can read
-may be shared with the model provider and readers of the PR review.
+
+For `Fixes team/source#12` in a PR against `alice/widgets`, the destination
+repository must enable `allow_cross_repo`. The operator must also approve
+that direction on the configured host. For example, on Forgejo set
+
+```sh
+export AR_ISSUE_SHARING='forgejo:team/source>alice/widgets'
+```
+
+The list is empty by default. Separate entries with commas. Each entry
+uses `github` or `forgejo` followed by the source and destination as shown.
+Names match without regard to ASCII case. The reverse direction and
+other hosts require separate entries. Recheck approvals if the configured
+host changes or a repository moves. Approve only when the source issue
+text may be shared with the model provider and readers of the PR review.
 
 ### Repository guidelines
 

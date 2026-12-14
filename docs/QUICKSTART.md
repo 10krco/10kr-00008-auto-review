@@ -265,6 +265,7 @@ Common optional env vars:
 | `AR_REVIEW_COST_FOOTER` | `true` | Set `false` to persist cost without posting usage footer |
 | `AR_POLL_INTERVAL_SECS` | `60` | Inline-thread mention poll cadence; `0` disables |
 | `AR_SEVERITY_FLOOR` | `warning` | `note`, `warning`, or `error` |
+| `AR_ISSUE_SHARING` | empty | Comma-separated operator approvals such as `forgejo:team/source>alice/widgets`. The destination must also enable `linked_issues.allow_cross_repo`. |
 | `AR_REVIEW_CONCURRENCY` | — | Cap concurrent reviews |
 | `AR_LLM_MAX_INFLIGHT` | — | Cap simultaneous LLM calls per process |
 | `AR_GATEWAY_BARE` | `false` | Skip the embedded OCI launcher when intentionally using a different isolation boundary |
