@@ -1081,6 +1081,24 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_comparisons_are_not_calls_in_javascript() {
+        for path in [
+            "app.js", "app.jsx", "app.mjs", "app.cjs", "app.ts", "app.tsx",
+        ] {
+            let dir = tempdir().expect("workspace");
+            let source = "const result = lower < middle > (upper);\nlower(upper);";
+            fs::write(dir.path().join(path), source).expect("source");
+            let expected = if matches!(path, "app.ts" | "app.tsx") {
+                format!("{path}:1 in <module>\n{path}:2 in <module>")
+            } else {
+                format!("{path}:2 in <module>")
+            };
+            assert_eq!(Toolbox::new(dir.path()).find_callers("lower"), expected);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn rust_impl_headers_refer_to_existing_types() {
         let dir = tempdir().expect("workspace");
         let source = "struct Target;\nimpl Target {}\nimpl Trait for Target {}";

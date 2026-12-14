@@ -401,10 +401,7 @@ pub(crate) fn grammar_for_path(
         Some((tree_sitter_python::LANGUAGE.into(), python_query))
     } else if lower.ends_with(".go") {
         Some((tree_sitter_go::LANGUAGE.into(), go_query))
-    } else if [".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-    {
+    } else if is_javascript(path) {
         // JavaScript may contain JSX. Preserve the historical embedding grammar.
         match purpose {
             QueryPurpose::Verifier => {
@@ -424,6 +421,16 @@ pub(crate) fn grammar_for_path(
     } else {
         None
     }
+}
+
+/// JavaScript uses the JSX grammar without TypeScript type arguments.
+#[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
+pub(crate) fn is_javascript(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["js", "jsx", "mjs", "cjs"]
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+    })
 }
 
 /// Extract top-level symbols from a TSX (`.tsx`) source file. Same
