@@ -24,6 +24,11 @@ const GO_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const GO_VERIFIER: &str = "
+(type_alias name: (type_identifier) @binding)
+(parameter_declaration name: (identifier) @binding)
+(variadic_parameter_declaration name: (identifier) @binding)
+(type_parameter_declaration name: (identifier) @binding)
+(field_declaration name: (field_identifier) @binding)
 (var_spec name: (identifier) @binding)
 (const_spec name: (identifier) @binding)
 [(var_spec value: (expression_list)) (const_spec value: (expression_list))] @initializer
@@ -88,6 +93,7 @@ const RUST_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const RUST_VERIFIER: &str = "
+(parameter pattern: (identifier) @binding)
 (let_declaration pattern: (identifier) @binding)
 (function_signature_item name: (identifier) @binding)";
 
@@ -103,6 +109,10 @@ const TS_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const TS_VERIFIER: &str = "
+(required_parameter pattern: (identifier) @binding)
+(optional_parameter pattern: (identifier) @binding)
+(arrow_function parameter: (identifier) @binding)
+(public_field_definition name: (property_identifier) @binding)
 (variable_declarator name: (identifier) @binding)
 (function_signature name: (identifier) @binding)
 (method_signature name: (property_identifier) @binding)

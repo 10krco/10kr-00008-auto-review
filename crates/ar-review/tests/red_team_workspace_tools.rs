@@ -1167,6 +1167,58 @@ def reset(target: int):
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_exclude_named_declarations() {
+        for (path, source) in [
+            (
+                "app.go",
+                "package main\ntype Target = Original\nvar value Target",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f(Target int) {\n use(Target)\n}",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f(Target ...int) {\n use(Target)\n}",
+            ),
+            (
+                "app.go",
+                "package main\ntype S struct { Target int }\nvar value = s.Target",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f[Target any]() {\n var value Target\n}",
+            ),
+            (
+                "app.rs",
+                "// source\nfn f(Target: i32) {\n use_value(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nfunction f(Target: number) {\n use(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nfunction f(Target?: number) {\n use(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nclass C { Target = 42; }\nuse(c.Target);",
+            ),
+            ("app.ts", "// source\nconst f = Target =>\n use(Target);"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("Target"),
+                format!("{path}:3"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
         let dir = tempdir().expect("workspace");
         fs::write(
