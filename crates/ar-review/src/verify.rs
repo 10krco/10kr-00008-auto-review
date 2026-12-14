@@ -71,7 +71,7 @@ pub async fn verify_findings(
     output: ReviewOutput,
     diff: &str,
 ) -> Result<ReviewOutput, ReviewError> {
-    Ok(verify_with_evidence(router, output, diff).await.output)
+    Ok(verify_with_evidence(router, output, diff, "").await.output)
 }
 
 /// Verify candidates and preserve uncertainty for omitted or failed verdicts.
@@ -83,12 +83,13 @@ pub(super) async fn verify_with_evidence(
     router: &Router,
     output: ReviewOutput,
     diff: &str,
+    rules_digest: &str,
 ) -> Verification {
     if router.provider(ModelTier::Cheap).is_err() || output.findings.is_empty() {
         return Verification::unavailable(output);
     }
 
-    let prompt = render_user_prompt(&output, diff);
+    let prompt = render_user_prompt(&output, diff, rules_digest);
     let req = CompleteRequest {
         system: Some(verification_system_prompt().to_owned()),
         messages: vec![Message::user(prompt)],
@@ -171,9 +172,10 @@ fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Ver
 }
 
 /// Render the verifier's user prompt: numbered findings, then the capped diff.
-fn render_user_prompt(output: &ReviewOutput, diff: &str) -> String {
+fn render_user_prompt(output: &ReviewOutput, diff: &str, rules_digest: &str) -> String {
     let capped = cap_for_prompt(diff, CHEAP_TIER_DIFF_CAP, "[diff truncated for verifier]");
     let mut out = String::with_capacity(capped.len().saturating_add(1024));
+    out.push_str(rules_digest);
     out.push_str("Findings to verify:\n");
     for (index, finding) in output.findings.iter().enumerate() {
         #[expect(

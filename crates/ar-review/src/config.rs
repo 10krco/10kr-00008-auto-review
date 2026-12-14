@@ -222,8 +222,12 @@ pub struct RepoConfig {
 pub enum Source {
     /// Read AGENTS.md.
     AgentsMd,
+    /// Read .cursor/BUGBOT.md.
+    Bugbot,
     /// Read CLAUDE.md including .claude/CLAUDE.md at root.
     ClaudeMd,
+    /// Read REVIEW.md outside excluded directories.
+    ReviewMd,
 }
 
 /// How to interpret AGENTS.md.
@@ -255,7 +259,12 @@ impl Default for GuidelineFiles {
         Self {
             agents_md: AgentsMode::Full,
             enabled: true,
-            sources: vec![Source::AgentsMd, Source::ClaudeMd],
+            sources: vec![
+                Source::ReviewMd,
+                Source::Bugbot,
+                Source::AgentsMd,
+                Source::ClaudeMd,
+            ],
         }
     }
 }
