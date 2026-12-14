@@ -18,6 +18,7 @@ use ar_prompts::markdown::{append_suggestion, escape_fences};
 use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A failed history read prevents linking an otherwise repeated finding.
@@ -446,9 +447,12 @@ pub(super) fn map_review_with_evidence(
     let ranges = right_side_ranges(posting.diff);
     let mut suggestions = Vec::new();
     let mut inline = Vec::new();
+    let mut by_path = HashMap::<String, usize>::new();
     findings.duplicates = out.findings.len();
     for finding in unique_findings(&out.findings) {
         findings.duplicates = findings.duplicates.saturating_sub(1);
+        let count = by_path.entry(finding.path.clone()).or_default();
+        *count = count.saturating_add(1);
         if finding.severity != ReviewSeverity::Error {
             suggestions.push(finding);
         } else if finding.line_start == 0 {
@@ -495,6 +499,7 @@ pub(super) fn map_review_with_evidence(
     }
     include_open_matches(&mut summary, &mut inputs, labels);
     findings.counts = Counts {
+        by_path,
         blockers: inputs.errors,
         advisory: inputs.warnings.saturating_add(inputs.notes),
         selected_inline: comments.len(),

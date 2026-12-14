@@ -5,7 +5,7 @@
 use crate::approval::{ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode};
 use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
-use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
+use crate::diff::{cap_diff, delta_files, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
@@ -1604,6 +1604,7 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs.await, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
+    let inventory = increment.map_or(changed_files, |patch| delta_files(patch).into());
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
@@ -1615,6 +1616,7 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &output, labels).await;
     mapped.reconcile(open, addressed);
     let header = summary::Header {
+        files: summary::inventory(&inventory, args.ignored_paths),
         decision,
         metadata: blocker.is_some(),
         mode: policy.mode,
