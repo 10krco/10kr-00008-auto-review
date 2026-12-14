@@ -1485,7 +1485,8 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
         MetadataVerdict::Unavailable => return Ok(None),
     };
     let failed = blocker.is_some();
-    if failed == state.metadata_failed && (prior.dismissed || !prior.body.contains(RECHECK)) {
+    let unchanged = !prior.dismissed && failed == state.metadata_failed;
+    if unchanged && !prior.body.contains(RECHECK) {
         return Ok(None);
     }
     let guard = publication_lock(&args).lock_owned().await;
@@ -1503,7 +1504,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     {
         return Ok(None);
     }
-    if failed == state.metadata_failed {
+    if unchanged {
         refresh_summary(&args, &bot, &prior.body).await;
         return Ok(Some(if failed {
             Decision::ChangesRequested

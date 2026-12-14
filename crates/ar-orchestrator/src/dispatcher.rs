@@ -3458,6 +3458,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             ("REQUEST_CHANGES", 0, "broken", "", None, false),
             ("REQUEST_CHANGES", 0, FAIL, "", None, false),
             ("APPROVED", 0, FAIL, "", Some(RequestChanges), false),
+            ("DISMISSED", 0, FAIL, "", Some(RequestChanges), false),
             (
                 "COMMENT",
                 0,
@@ -3489,7 +3490,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             history.record(&job, "head").await.unwrap();
             dispatcher.dispatch_metadata_recheck(job.clone()).await;
             if expected == Some(RequestChanges) {
-                let receipt = host.review_requests.lock().unwrap()[0].3.body.clone();
+                let receipt = host
+                    .review_requests
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .expect("failure must have a change request")
+                    .3
+                    .body
+                    .clone();
                 replay_failed_metadata(receipt, history, FAIL).await;
             }
             assert!(host.clone_url_requests.lock().unwrap().is_empty());
