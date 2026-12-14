@@ -562,8 +562,10 @@ body and removes them before verification.
 ### Repository guidelines
 
 Open **Guidelines applied** in the review summary to see which rules reached
-the model. Each row shows the source, short base revision, scope, original
-byte count and outcome. An `AGENTS.md` can appear twice because review rules
+the model. Each row shows the source, base, scope, original
+byte count and outcome. YAML rules show the branch read by the configuration
+loader. Workspace files show the short SHA of the pinned base commit.
+An `AGENTS.md` can appear twice because review rules
 and general guidance share a file. Long lists show how many rows were omitted.
 
 The section also shows the effective profile, suppressed categories, number

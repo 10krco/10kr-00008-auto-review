@@ -1493,7 +1493,7 @@ async fn guideline_blocks(
     if let Some(status) = yaml_status {
         report.record(
             args.config_path,
-            &args.base_ref.sha,
+            &args.base_ref.name,
             "repository",
             args.guidelines.len(),
             status,
@@ -1504,7 +1504,7 @@ async fn guideline_blocks(
         let status = blocks.push_path_instruction(pattern, body, nonce);
         report.record(
             args.config_path,
-            &args.base_ref.sha,
+            &args.base_ref.name,
             pattern,
             body.len(),
             status,

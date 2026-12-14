@@ -137,7 +137,7 @@ impl Guidance {
     pub(crate) fn record(
         &mut self,
         path: &str,
-        sha: &str,
+        revision: &str,
         scope: &str,
         bytes: usize,
         status: ar_prompts::GuidelineStatus,
@@ -152,7 +152,7 @@ impl Guidance {
             _ => "unknown".to_owned(),
         };
         let source = file_cell(path);
-        let base = file_cell(sha.get(..7).unwrap_or(sha));
+        let base = file_cell(revision);
         let area = file_cell(scope);
         let row = format!("| {source} | {base} | {area} | {bytes} | {outcome} |\n");
         if self.rows.len().saturating_add(row.len()) <= 7 * 1024 {
@@ -498,7 +498,7 @@ mod tests {
             "skipped: excluded dir",
             "skipped: too large",
             "| 37 | truncated",
-            r"`dir\|\n\x60\x3c/details>` | `abcdef1`",
+            r"`dir\|\n\x60\x3c/details>` | `abcdef123`",
             "1 more sources omitted",
             "Learning IDs: 25, 8",
             "`ignored_paths` patterns: 2",

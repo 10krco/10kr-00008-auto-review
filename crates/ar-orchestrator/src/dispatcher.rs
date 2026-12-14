@@ -4147,7 +4147,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     async fn base_branch_guidelines_reach_the_summary_with_the_selected_config_path() {
         let summary = guidance_summary(".auto_review.yml").await;
         assert_eq!(
-            summary.matches("`.auto_review.yml`").count(),
+            summary.matches("`.auto_review.yml` | `trunk`").count(),
             3,
             "{summary}"
         );

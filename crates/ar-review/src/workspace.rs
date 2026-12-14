@@ -261,11 +261,12 @@ impl PreparedWorkspace {
             return;
         };
         let scoped = scoped_metadata(self.path(), tree, changed).await;
+        let short_sha = tree.sha.get(..7).unwrap_or(&tree.sha);
         for path in paths.iter().filter(|path| excluded_review(path)) {
             if let Some(entry) = files.get(path) {
                 report.record(
                     path,
-                    &tree.sha,
+                    short_sha,
                     "review rules",
                     entry.size,
                     GuidelineStatus::Skipped("excluded dir"),
@@ -318,7 +319,7 @@ impl PreparedWorkspace {
             } else {
                 "general"
             };
-            report.record(&entry.path, &tree.sha, scope, entry.size, status);
+            report.record(&entry.path, short_sha, scope, entry.size, status);
             tracing::debug!(sha = %tree.sha, path = ?entry.path, ?status, "repository guideline");
         }
     }
