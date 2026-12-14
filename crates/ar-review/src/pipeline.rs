@@ -1039,13 +1039,8 @@ async fn post_summary(args: &ReviewArgs<'_>, bot: &str, body: &str) -> Option<u6
     }
 }
 
-/// Distinguish concurrent attempts even when they review the same commit.
-async fn pending_notice(
-    target: &SummaryTarget,
-    args: &ReviewArgs<'_>,
-    req: &CreateReviewRequest,
-    bot: &str,
-) -> String {
+/// Read the submitted verdict independently of the editable summary.
+async fn submission_required(args: &ReviewArgs<'_>, req: &CreateReviewRequest, bot: &str) -> bool {
     // Dismissal must use the review we assessed. Suppression must instead
     // reflect any decision submitted or dismissed while the model was working.
     let prior = if req.comments.is_empty() {
@@ -1057,12 +1052,22 @@ async fn pending_notice(
     } else {
         None
     };
-    if !needs_review(
+    needs_review(
         req.event,
         prior.as_ref().map(|review| review.state.as_str()),
         !req.comments.is_empty(),
         title_has_marker(args.pr_title) || body_has_section(args.pr_body),
-    ) {
+    )
+}
+
+/// Distinguish concurrent attempts even when they review the same commit.
+async fn pending_notice(
+    target: &SummaryTarget,
+    args: &ReviewArgs<'_>,
+    req: &CreateReviewRequest,
+    bot: &str,
+) -> String {
+    if !submission_required(args, req, bot).await {
         return String::new();
     }
     if matches!(target, SummaryTarget::Review) {
@@ -1147,7 +1152,9 @@ async fn submit_with_summary(
                 .id,
         ));
     };
-    if notice.is_empty() {
+    // Other worker processes do not share our publication lock. Recheck
+    // after confirmation so a concurrent Ready cannot outlive its withdrawal.
+    if notice.is_empty() && !submission_required(args, req, bot).await {
         return Ok(None);
     }
     req.body = review_verdict(&req.body, Some(id), blocker);
@@ -1155,6 +1162,10 @@ async fn submit_with_summary(
         .host
         .create_review(args.owner, args.repo, args.pr_number, req)
         .await;
+    if notice.is_empty() && result.is_ok() {
+        // The confirmed summary is already final.
+        return Ok(Some(result?.id));
+    }
     if result.as_ref().is_err_and(|error| !error.review_rejected()) {
         // The forge may have accepted the review before the response was lost.
         return Ok(Some(result?.id));

@@ -123,6 +123,7 @@ struct RecordingHost {
     changed_code: bool,
     dismissed: Mutex<bool>,
     duplicate_lines: bool,
+    during_summary: Option<ar_forge::PullReviewSummary>,
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     history_failure: Option<&'static str>,
@@ -448,6 +449,18 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        // Another process can submit a review during the summary write,
+        // even while this process owns its publication lock.
+        if let Some(review) = self.during_summary.as_ref() {
+            if !self
+                .issue_comments
+                .lock()
+                .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+                .is_empty()
+            {
+                return Ok(vec![review.clone()]);
+            }
+        }
         if self.stale.is_some() || self.prior_event.is_some() {
             return Ok(vec![ar_forge::PullReviewSummary {
                 body: self.prior_body.clone(),
@@ -4728,6 +4741,58 @@ async fn summary_cannot_leave_a_withdrawn_ready_on_the_record() {
     let (host, outcome, _, _) = submit_to(
         fixture,
         "approval: {mode: on, exclude_authors: [alice]}",
+        Vec::new(),
+    )
+    .await;
+    assert!(outcome.review_id.is_some());
+    let review = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(review.event, ar_forge::ReviewEvent::Comment);
+    assert!(
+        review.body.contains("Needs human review"),
+        "{}",
+        review.body
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "scripted concurrent publication"
+)]
+async fn summary_rechecks_concurrent_ready_before_finishing() {
+    let (first, _, _, _) = submit_to(
+        RecordingHost::default(),
+        "approval: {mode: shadow}",
+        Vec::new(),
+    )
+    .await;
+    let ready = first
+        .posted_reviews
+        .into_inner()
+        .expect("reviews")
+        .remove(0);
+    assert!(ready.body.contains("Merge recommendation: Ready"));
+    let fixture = RecordingHost {
+        prior_event: Some("COMMENT"),
+        prior_head: Some("head".to_owned()),
+        during_summary: Some(ar_forge::PullReviewSummary {
+            body: ready.body,
+            comments_count: Some(0),
+            commit_id: Some("head".to_owned()),
+            dismissed: false,
+            id: 23,
+            state: "COMMENT".to_owned(),
+            user: ar_forge::PrReviewCommentUser {
+                is_bot: true,
+                login: "bot".to_owned(),
+            },
+        }),
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(
+        fixture,
+        "approval: {mode: shadow, exclude_authors: [alice]}",
         Vec::new(),
     )
     .await;
