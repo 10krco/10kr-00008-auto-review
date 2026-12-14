@@ -45,6 +45,15 @@ const PYTHON_QUERY_SOURCE: &str = "
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const PYTHON_VERIFIER: &str = "
 (assignment left: (identifier) @assignment)
+(for_statement left: (identifier) @assignment)
+(assignment left: [(pattern_list (identifier) @assignment)
+                   (tuple_pattern (identifier) @assignment)
+                   (list_pattern (identifier) @assignment)])
+(for_statement left: [(pattern_list (identifier) @assignment)
+                   (tuple_pattern (identifier) @assignment)
+                   (list_pattern (identifier) @assignment)])
+(named_expression name: (identifier) @assignment)
+(as_pattern alias: (as_pattern_target) @assignment)
 (global_statement (identifier) @existing)
 (nonlocal_statement (identifier) @existing)
 (parameters (identifier) @binding)

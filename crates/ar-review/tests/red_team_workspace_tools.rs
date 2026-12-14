@@ -950,6 +950,29 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_writes_after_python_targets() {
+        for header in [
+            "for target in items:",
+            "for key, target in items:",
+            "for (target, value) in items:",
+            "with resource() as target:",
+            "if target := read():",
+            "target, other = pair\nif ready:",
+            "try:\n    run()\nexcept Error as target:",
+        ] {
+            let dir = tempdir().expect("workspace");
+            let source = format!("{header}\n    target = normalize(target)");
+            fs::write(dir.path().join("app.py"), &source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                format!("app.py:{}", source.lines().count()),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_preserve_python_writes() {
         let dir = tempdir().expect("workspace");
         let source = "target = 1
