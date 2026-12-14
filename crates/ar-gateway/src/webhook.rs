@@ -120,15 +120,6 @@ struct CommentEvent {
     sender: CommentSender,
 }
 
-/// Additional payload fields required when a Forgejo PR is edited.
-#[derive(Deserialize)]
-struct ForgejoEdit {
-    /// Changed fields, if reported by the server.
-    changes: Option<ReviewEdits>,
-    /// Actor responsible for editing the PR.
-    sender: CommentSender,
-}
-
 /// Repository host selected by the CI review request.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -726,13 +717,13 @@ pub(crate) fn candidate_response(
 /// Acknowledge a signed PR delivery and schedule admission for lifecycle events.
 async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<&str>) -> Response {
     let parsed: Result<PullRequestEvent, _> = serde_json::from_slice(body);
-    let admission = parsed.as_ref().ok().and_then(|evt| {
-        Some((
-            state.forgejo.as_ref()?,
-            admission_trigger(evt.action, body, &state.bot_login)?,
-        ))
-    });
-    let retry_on_full = matches!(admission, Some((_, forgejo_review::Trigger::FollowUp)));
+    let trigger = parsed
+        .as_ref()
+        .ok()
+        .and_then(|evt| admission_trigger(evt, &state.bot_login));
+    let edit = matches!(trigger, Some(forgejo_review::Trigger::FollowUp));
+    let admission = state.forgejo.as_ref().zip(trigger);
+    let retry_on_full = edit && admission.is_some();
     let duplicate = || is_duplicate(state, delivery_id);
     if !retry_on_full && duplicate().await {
         return (StatusCode::OK, "duplicate").into_response();
@@ -755,14 +746,34 @@ async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<
             evt.pull_request.merged,
         );
     }
-    if let Some((forgejo, trigger)) = admission {
-        let result = forgejo_review::schedule(state, forgejo.clone(), evt, trigger, async {
+    let metadata = (edit
+        && evt.pull_request.state.as_deref() == Some("open")
+        && !evt.pull_request.draft
+        && !evt.pull_request.merged
+        && is_safe_repo_path_segment(&evt.repository.owner.login)
+        && is_safe_repo_path_segment(&evt.repository.name))
+    .then(|| PrKey {
+        owner: evt.repository.owner.login.clone(),
+        repo: evt.repository.name.clone(),
+        pr_number: evt.number,
+    });
+    if admission.is_none() && metadata.is_none() {
+        return accept_without_review(&evt, &state.bot_login);
+    }
+    if let Some((forgejo, reason)) = admission {
+        let result = forgejo_review::schedule(state, forgejo.clone(), evt, reason, async {
             retry_on_full && duplicate().await
         })
         .await;
-        return candidate_response(result, retry_on_full);
+        if result.is_err() {
+            return candidate_response(result, retry_on_full);
+        }
     }
-    accept_without_review(&evt, &state.bot_login)
+    // Automatic follow-ups claim delivery only after reserving queue capacity.
+    if let Some(job) = metadata {
+        state.dispatcher.dispatch_metadata_recheck(job).await;
+    }
+    (StatusCode::ACCEPTED, "").into_response()
 }
 
 /// Only enqueue work here. Host and model calls run outside the request.
@@ -823,25 +834,21 @@ fn accept_without_review(evt: &PullRequestEvent, bot_login: &str) -> Response {
 }
 
 /// Identify candidate events and mark those that may restore same-head eligibility.
-fn admission_trigger(
-    action: PullRequestAction,
-    body: &[u8],
-    bot_login: &str,
-) -> Option<forgejo_review::Trigger> {
+fn admission_trigger(evt: &PullRequestEvent, bot_login: &str) -> Option<forgejo_review::Trigger> {
     use forgejo_review::Trigger;
-    match action {
+    match evt.action {
         PullRequestAction::Opened | PullRequestAction::Synchronized => Some(Trigger::Push),
         PullRequestAction::ReadyForReview | PullRequestAction::Reopened => {
             Some(Trigger::Transition)
         }
         // A title edit also covers Forgejo's draft removal; live policy decides eligibility.
-        PullRequestAction::Edited => {
-            let edit: ForgejoEdit = serde_json::from_slice(body).ok()?;
-            (!edit.sender.is_bot
-                && !is_bot_self(&edit.sender.login, bot_login)
-                && edit.changes.is_some_and(|changes| changes.affects_review()))
-            .then_some(Trigger::FollowUp)
-        }
+        PullRequestAction::Edited => (!evt.sender.is_bot
+            && !is_bot_self(&evt.sender.login, bot_login)
+            && evt
+                .changes
+                .as_ref()
+                .is_some_and(|changes| changes.title.is_some() || changes.body.is_some()))
+        .then_some(Trigger::FollowUp),
         PullRequestAction::Assigned
         | PullRequestAction::Closed
         | PullRequestAction::Demilestoned
@@ -903,6 +910,7 @@ mod tests {
     type HmacSha256 = Hmac<Sha256>;
 
     struct RecordingDispatcher {
+        metadata: Mutex<Vec<PrKey>>,
         seen: Mutex<Vec<ReviewJob>>,
     }
 
@@ -917,6 +925,7 @@ mod tests {
 
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                metadata: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
             })
         }
@@ -930,6 +939,11 @@ mod tests {
         )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
+        }
+
+        #[expect(clippy::unwrap_used, reason = "Test recorder lock must be available")]
+        async fn dispatch_metadata_recheck(&self, job: PrKey) {
+            self.metadata.lock().unwrap().push(job);
         }
 
         async fn dispatch_when_ready_with_completion(
@@ -1224,6 +1238,105 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::ACCEPTED);
             assert_eq!(recorder.jobs().len(), expected_jobs);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Fixture and signed deliveries must succeed"
+    )]
+    #[expect(clippy::indexing_slicing, reason = "The fixture has known JSON keys")]
+    async fn signed_forgejo_metadata_edit_ignores_ineligible_deliveries() {
+        use serde_json::json;
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let secret = hex::encode(bytes);
+        let mut edit: serde_json::Value =
+            serde_json::from_slice(&pr_payload("edited", false)).unwrap();
+        edit["pull_request"]["state"] = json!("open");
+        edit["pull_request"]["merged"] = json!(false);
+        edit["changes"] = json!({"title":{"from":"old"}});
+        for (field, value) in [
+            ("/changes", json!({"ref":{"from":"old"}})),
+            ("/changes", json!(null)),
+            ("/sender/login", json!("Auto-Review")),
+            ("/sender/is_bot", json!(true)),
+            ("/pull_request/draft", json!(true)),
+            ("/pull_request/merged", json!(true)),
+            ("/pull_request/state", json!("closed")),
+            ("/pull_request/state", json!(null)),
+            ("/action", json!("opened")),
+            ("/action", json!("synchronized")),
+        ] {
+            let mut payload = edit.clone();
+            payload["sender"]["is_bot"] = json!(false);
+            *payload.pointer_mut(field).unwrap() = value;
+            let body = payload.to_string().into_bytes();
+            let sig = sign(&secret, &body);
+            let recorder = RecordingDispatcher::new();
+            let (status, _) = send(
+                &secret,
+                "pull_request",
+                body,
+                Some(&sig),
+                Arc::<RecordingDispatcher>::clone(&recorder),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(recorder.metadata.lock().unwrap().is_empty(), "{field}");
+            assert!(recorder.jobs().is_empty(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Fixture and signed deliveries must succeed"
+    )]
+    #[expect(clippy::indexing_slicing, reason = "The fixture has known JSON keys")]
+    async fn signed_forgejo_metadata_edit_rechecks_once_without_semantic_review() {
+        use crate::dedup::RecentDeliveries;
+        use serde_json::json;
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let secret = hex::encode(bytes);
+        for changes in [
+            json!({"title":{"from":"old"}}),
+            json!({"body":{"from":""}}),
+            json!({"title":{"from":"old"}, "body":{"from":"text"}}),
+        ] {
+            let mut payload: serde_json::Value =
+                serde_json::from_slice(&pr_payload("edited", false)).unwrap();
+            payload["pull_request"]["state"] = json!("open");
+            payload["changes"] = changes;
+            let body = payload.to_string();
+            let recorder = RecordingDispatcher::new();
+            let app = build_router(
+                AppState::new(
+                    secret.as_str(),
+                    Arc::<RecordingDispatcher>::clone(&recorder),
+                )
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8))),
+            );
+            for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+                let request = Request::post("/webhooks/forgejo")
+                    .header(EVENT_HEADER, "pull_request")
+                    .header(SIG_HEADER, sign(&secret, body.as_bytes()))
+                    .header(DELIVERY_HEADER, "edit")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+                assert_eq!(
+                    *recorder.metadata.lock().unwrap(),
+                    [PrKey {
+                        owner: "o".into(),
+                        repo: "r".into(),
+                        pr_number: 7,
+                    }]
+                );
+                assert!(recorder.jobs().is_empty());
+            }
         }
     }
 

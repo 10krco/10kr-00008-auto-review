@@ -129,6 +129,7 @@ impl Fixture {
     async fn post_event(&self, action: &str, draft: bool, delivery: &str) -> Response {
         let mut payload: Value = serde_json::from_slice(&pr_payload(action, draft)).unwrap();
         if action == "edited" {
+            payload["pull_request"]["state"] = json!("open");
             payload["changes"] = json!({"title": {"from": "custom-prefixed title"}});
         }
         self.post_payload("pull_request", payload, delivery).await
@@ -1523,11 +1524,13 @@ async fn forgejo_pr_edit_can_be_redelivered_after_candidate_saturation() {
     let post = || fixture.post_event("edited", false, "retry-full");
     candidates.set_candidate_queue_full(true).await;
     assert_eq!(post().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fixture.recorder.metadata.lock().unwrap().is_empty());
     candidates.set_candidate_queue_full(false).await;
     assert_eq!(post().await.status(), StatusCode::ACCEPTED);
     fixture.idle().await;
     assert_eq!(post().await.status(), StatusCode::OK);
     fixture.idle().await;
+    assert_eq!(fixture.recorder.metadata.lock().unwrap().len(), 1);
     let jobs = fixture.recorder.jobs();
     assert_eq!(jobs.len(), 1);
     assert!(jobs.first().unwrap().force);
