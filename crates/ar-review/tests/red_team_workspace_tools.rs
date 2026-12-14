@@ -1105,6 +1105,18 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_function_expressions_prefer_the_innermost_name() {
+        for path in ["app.js", "app.ts", "app.tsx"] {
+            let dir = tempdir().expect("workspace");
+            let source = "const wrapper = function inner() { target(); };\n(function once(){ target(); })();\nconst fallback = function(){ target(); };\nconst it = function* gen(){ target(); };\nfunction* stream(){ target(); }\nconst outer = class Nested { value = target(); };";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:1 in inner\n{path}:2 in once\n{path}:3 in fallback\n{path}:4 in gen\n{path}:5 in stream\n{path}:6 in Nested"));
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn rust_impl_headers_refer_to_existing_types() {
         let dir = tempdir().expect("workspace");
         let source = "struct Target;\nimpl Target {}\nimpl Trait for Target {}";

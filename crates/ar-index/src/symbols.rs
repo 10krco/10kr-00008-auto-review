@@ -113,12 +113,16 @@ const TS_QUERY_SOURCE: &str = "
 
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const TS_VERIFIER: &str = "
+(class name: (type_identifier) @name) @struct
+(generator_function_declaration name: (identifier) @name) @function
 (abstract_method_signature name: (property_identifier) @binding)
 (property_signature name: (property_identifier) @binding)
 (enum_body name: (property_identifier) @binding)
 (enum_assignment name: (property_identifier) @binding)
 (required_parameter pattern: (identifier) @binding)
 (optional_parameter pattern: (identifier) @binding)
+(function_expression name: (identifier) @name) @function
+(generator_function name: (identifier) @name) @function
 (arrow_function parameter: (identifier) @binding)
 (public_field_definition name: (property_identifier) @binding)
 (variable_declarator name: (identifier) @binding)
@@ -126,7 +130,7 @@ const TS_VERIFIER: &str = "
 (method_signature name: (property_identifier) @binding)
 (method_definition name: (private_property_identifier) @name) @function
 (public_field_definition name: (private_property_identifier) @binding)
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (parenthesized_expression [(arrow_function) (function_expression)])]) @function
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
 ";
 
 /// Load the symbol query only for callers that need definitions.
@@ -429,14 +433,17 @@ fn javascript_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractErro
 (function_declaration name: (identifier) @name) @function
 (generator_function_declaration name: (identifier) @name) @function
 (class_declaration name: (identifier) @name) @struct
+(class name: (identifier) @name) @struct
 (method_definition name: [(property_identifier) (private_property_identifier)] @name) @function
 (field_definition property: [(property_identifier) (private_property_identifier)] @binding)
 (formal_parameters (identifier) @binding)
 (formal_parameters (assignment_pattern left: (identifier) @binding))
 (formal_parameters (rest_pattern (identifier) @binding))
+(function_expression name: (identifier) @name) @function
+(generator_function name: (identifier) @name) @function
 (arrow_function parameter: (identifier) @binding)
 (variable_declarator name: (identifier) @binding)
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (parenthesized_expression [(arrow_function) (function_expression)])]) @function
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
 ";
     static QUERIES: Queries = Queries::new();
     QUERIES.load(
