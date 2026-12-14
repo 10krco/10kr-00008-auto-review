@@ -8,7 +8,7 @@ use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::history::Annotations;
 use crate::noise::rank_and_cap;
 use crate::noise::Suppressed;
-use crate::outstanding::FAILED_METADATA;
+use crate::outstanding::{CODE_READY, FAILED_METADATA};
 use crate::pipeline::PublicationCounts;
 use crate::scope::posted_range;
 use crate::summary::{bounded, Counts, REVIEW_BODY_MAX_BYTES};
@@ -487,10 +487,6 @@ pub(super) fn map_review_with_evidence(
         (ReviewEvent::Comment, "Comment")
     };
     let advisory = suggestions.len();
-    let metadata = if metadata_blocks { FAILED_METADATA } else { "" };
-    let mut summary = format!(
-        "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
-    );
     let (config_advisory, mut inputs, policy) = context;
     inputs.errors = blockers;
     inputs.warnings = suggestions
@@ -498,10 +494,17 @@ pub(super) fn map_review_with_evidence(
         .filter(|finding| finding.severity == ReviewSeverity::Warning)
         .count();
     inputs.notes = advisory.saturating_sub(inputs.warnings);
-    if metadata_blocks {
-        inputs.flags.push("PR metadata requires changes");
+    include_open_matches(&mut inputs, labels);
+    if threads.blocks() {
+        inputs.flags.push("review threads require attention");
     }
-    include_open_matches(&mut summary, &mut inputs, labels);
+    let code_ready = recommend(&inputs, policy) == MergeRecommendation::Ready;
+    let mut summary = decision_line(verdict, &inputs, metadata_blocks, code_ready);
+    if !labels.deduplicated.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&labels.deduplicated.len().to_string());
+        summary.push_str(" previously reported findings still open");
+    }
     findings.counts = Counts {
         by_path,
         blockers: inputs.errors,
@@ -514,8 +517,8 @@ pub(super) fn map_review_with_evidence(
         open: labels.deduplicated.len(),
         addressed: 0,
     };
-    if threads.blocks() {
-        inputs.flags.push("review threads require attention");
+    if metadata_blocks {
+        inputs.flags.push("PR metadata requires changes");
     }
     summary.push_str("\n\nMerge recommendation: ");
     let recommendation = recommend(&inputs, policy);
@@ -549,24 +552,50 @@ pub(super) fn map_review_with_evidence(
     )
 }
 
-/// Count matched candidates for approval without treating them as newly posted.
-fn include_open_matches(
-    summary: &mut String,
-    inputs: &mut ApprovalInputs<'_>,
-    labels: &Annotations,
-) {
-    if !labels.deduplicated.is_empty() {
-        for severity in &labels.deduplicated {
-            let count = match *severity {
-                ReviewSeverity::Error => &mut inputs.errors,
-                ReviewSeverity::Warning => &mut inputs.warnings,
-                ReviewSeverity::Note => &mut inputs.notes,
-            };
-            *count = count.saturating_add(1);
+/// Keep the counts needed for approval on later metadata-only edits.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn decision_line(
+    verdict: &str,
+    inputs: &ApprovalInputs<'_>,
+    metadata: bool,
+    code_ready: bool,
+) -> String {
+    let advisory = inputs.warnings.saturating_add(inputs.notes);
+    let mut line = format!(
+        "**{verdict}** \u{2014} Blocking findings: {}. Non-blocking findings: {advisory}.",
+        inputs.errors
+    );
+    if inputs.notes > 0 {
+        line.push_str(" Notes: ");
+        line.push_str(&inputs.notes.to_string());
+        line.push('.');
+    }
+    if code_ready {
+        line.push_str(CODE_READY);
+        if let Some(count) = inputs.increment_lines() {
+            line.push_str(" Increment lines: ");
+            line.push_str(&count.to_string());
+            line.push('.');
         }
-        summary.push_str("\n\n");
-        summary.push_str(&labels.deduplicated.len().to_string());
-        summary.push_str(" previously reported findings still open");
+    }
+    if metadata {
+        line.push_str(FAILED_METADATA);
+    }
+    line
+}
+
+/// Count matched candidates for approval without treating them as newly posted.
+fn include_open_matches(inputs: &mut ApprovalInputs<'_>, labels: &Annotations) {
+    for severity in &labels.deduplicated {
+        let count = match *severity {
+            ReviewSeverity::Error => &mut inputs.errors,
+            ReviewSeverity::Warning => &mut inputs.warnings,
+            ReviewSeverity::Note => &mut inputs.notes,
+        };
+        *count = count.saturating_add(1);
     }
 }
 

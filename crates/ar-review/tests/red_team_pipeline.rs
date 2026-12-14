@@ -55,6 +55,7 @@ const CANDIDATES: [&str; 8] = [
 ];
 
 const NONCE: &str = "0123456789abcdef";
+const RECHECK_POLICY: &str = "approval: {mode: on, max_changed_lines: 10}";
 
 /// Every code point `fence_untrusted` must strip, including the range
 /// endpoints.
@@ -403,7 +404,7 @@ impl ar_review::ReviewHost for RecordingHost {
             merged: false,
             author_login: "alice".to_owned(),
             number: pr_number,
-            title: "title".to_owned(),
+            title: self.title.clone().unwrap_or_else(|| "title".to_owned()),
             body: "body".to_owned(),
             draft: false,
             state: "open".to_owned(),
@@ -5547,6 +5548,200 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
         latest_bot_recommendation(&[review], "bot", &pr),
         Some(RecordedRecommendation::Ready(1))
     );
+}
+
+fn aggregate_files() -> Vec<ar_forge::ChangedFile> {
+    vec![ar_forge::ChangedFile {
+        filename: "src/lib.rs".to_owned(),
+        status: "modified".to_owned(),
+        additions: Some(10),
+        deletions: Some(1),
+        changes: 11,
+        patch: None,
+        previous_filename: None,
+    }]
+}
+
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "set up a recheck through the public boundary"
+)]
+async fn recheck_receipt(
+    files: Vec<ar_forge::ChangedFile>,
+    prior: &'static str,
+    body: String,
+    name: &str,
+    sha: &str,
+    passed: bool,
+) -> Vec<ar_forge::CreateReviewRequest> {
+    let config: ar_review::RepoConfig = serde_yaml::from_str(RECHECK_POLICY).expect("policy");
+    let host = RecordingHost {
+        files,
+        prior_event: Some(prior),
+        prior_head: Some("head".to_owned()),
+        prior_body: body,
+        ..Default::default()
+    };
+    let base_ref = ar_review::trusted_files::BaseRef {
+        name: name.to_owned(),
+        sha: sha.to_owned(),
+    };
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::new(ScriptedProvider::new(vec![if passed {
+            r#"{"passed":true,"rationale":"ok","offending_text":""}"#
+        } else {
+            r#"{"passed":false,"rationale":"unclear","offending_text":"fix"}"#
+        }])),
+    );
+    ar_review::pipeline::recheck_metadata(ar_review::ReviewArgs {
+        review: config.review(),
+        provider: "forgejo",
+        finding_feedback_hint: true,
+        approval: config.approval().map_err(|_invalid| "invalid config"),
+        increment_truncated: host.delta_truncated,
+        author_login: "alice",
+        host: &host,
+        llm: &llm,
+        owner: "owner",
+        repo: "repo",
+        pr_number: 7,
+        head_sha: host.unavailable_on_head.unwrap_or("head"),
+        base_ref: &base_ref,
+        pr_title: host.title.as_deref().unwrap_or("fix: something"),
+        pr_body: "body",
+        ignored_paths: &ar_review::build_glob_set(&config.ignored_paths),
+        config_path: ".auto_review.yaml",
+        guidelines: "",
+        repo_context: &ar_review::ReviewContext::default(),
+        changed_files_override: None,
+        diff_override: None,
+        previous_review_sha: host.previous,
+        verify_mode: ar_review::VerifyMode::Simple,
+        workspace_path: None,
+        min_severity: ReviewSeverity::Warning,
+        pr_metadata_check: ar_review::config::PrMetadataCheck {
+            enabled: true,
+            ..Default::default()
+        },
+    })
+    .await
+    .expect("recheck");
+    host.posted_reviews.into_inner().expect("reviews")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the standalone receipt through the public pipeline"
+)]
+async fn metadata_recheck_after_clean_standalone_approval() {
+    let first = RecordingHost {
+        title: Some("fix: clarify output".into()),
+        post_failure: Some("forbidden"),
+        ..Default::default()
+    };
+    let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
+    let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::Approved);
+    let failed =
+        recheck_receipt(Vec::new(), "APPROVED", previous.body, "main", "base", false).await;
+    let blocked = failed
+        .first()
+        .expect("standalone approval must allow a failing recheck");
+    assert_eq!(blocked.event, ar_forge::ReviewEvent::RequestChanges);
+    let fixed = recheck_receipt(
+        Vec::new(),
+        "REQUEST_CHANGES",
+        blocked.body.clone(),
+        "main",
+        "base",
+        true,
+    )
+    .await;
+    assert_eq!(
+        fixed.first().expect("corrected title").event,
+        ar_forge::ReviewEvent::Approved
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe eligibility through a full review and a passing recheck"
+)]
+async fn metadata_recheck_preserves_increment_eligibility() {
+    for (truncated, name, sha) in [
+        (true, "main", "base"),
+        (false, "main", "base"),
+        (false, "release", "base"),
+        (false, "main", "new"),
+    ] {
+        let first = RecordingHost {
+            title: Some("x".repeat(90)),
+            previous: Some("previous"),
+            delta_truncated: truncated,
+            files: aggregate_files(),
+            delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            ..Default::default()
+        };
+        let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
+        let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
+        assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
+        let mut reviews = recheck_receipt(
+            aggregate_files(),
+            "REQUEST_CHANGES",
+            previous.body,
+            name,
+            sha,
+            true,
+        )
+        .await;
+        if name != "main" || sha != "base" {
+            assert!(
+                reviews.is_empty(),
+                "prior evidence for a different base: {name} {sha}"
+            );
+            continue;
+        }
+        let verdict = reviews.remove(0);
+        let expected = if truncated {
+            ar_forge::ReviewEvent::Comment
+        } else {
+            ar_forge::ReviewEvent::Approved
+        };
+        assert_eq!(verdict.event, expected, "truncated: {truncated}");
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise public review with two heads"
+)]
+async fn metadata_rechecks_have_a_current_review_after_a_repeated_failure() {
+    let title = Some("x".repeat(90));
+    let first = RecordingHost {
+        title: title.clone(),
+        ..Default::default()
+    };
+    let (host, _, _, _) = submit_to(first, "", Vec::new()).await;
+    let previous = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
+    let second = RecordingHost {
+        title,
+        prior_event: Some("REQUEST_CHANGES"),
+        prior_head: Some("old".to_owned()),
+        prior_body: previous.body,
+        ..Default::default()
+    };
+    let (current, _, _, _) = submit_to(second, "", Vec::new()).await;
+    let reviews = current.posted_reviews.lock().expect("reviews");
+    assert_eq!(reviews.first().expect("head receipt").commit_id, "head");
 }
 
 #[tokio::test]

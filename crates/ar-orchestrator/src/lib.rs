@@ -30,8 +30,8 @@ pub mod state;
 )]
 pub use crate::{
     dispatcher::{
-        run_review_job, InlineDispatcher, JobDispatcher, NoOpDispatcher, ReviewJob,
-        ReviewObservation, ReviewObserver, SpawningDispatcher,
+        run_review_job, InlineDispatcher, JobDispatcher, MetadataRecheckJob, NoOpDispatcher,
+        ReviewJob, ReviewObservation, ReviewObserver, SpawningDispatcher,
     },
     dynamodb_history::{
         AwsDynamoDbReviewHistoryClient, DynamoDbReviewHistory, DynamoDbReviewHistoryClient,

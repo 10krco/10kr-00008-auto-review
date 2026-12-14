@@ -98,8 +98,19 @@ pub struct ApprovalInputs<'review> {
     pub increment: Option<&'review str>,
     /// Note findings.
     pub notes: usize,
+    /// Line count from the same incremental review on a metadata-only edit.
+    pub reviewed_delta_lines: Option<u64>,
     /// Warning findings.
     pub warnings: usize,
+}
+
+impl ApprovalInputs<'_> {
+    /// A title edit does not change the already-reviewed increment.
+    pub(super) fn increment_lines(&self) -> Option<u64> {
+        self.increment
+            .map(delta_lines)
+            .or(self.reviewed_delta_lines)
+    }
 }
 
 /// Human-readable explanation of a policy decision.
@@ -237,8 +248,8 @@ pub fn recommend(inputs: &ApprovalInputs<'_>, policy: &ApprovalPolicy) -> MergeR
         return human("changed file limit exceeded");
     }
     if policy.max_changed_lines > 0 {
-        let lines = if let Some(diff) = inputs.increment {
-            delta_lines(diff)
+        let lines = if let Some(lines) = inputs.increment_lines() {
+            lines
         } else {
             let mut total: u64 = 0;
             for file in inputs.changed_files {

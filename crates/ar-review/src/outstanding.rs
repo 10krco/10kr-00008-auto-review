@@ -13,10 +13,21 @@ pub const CHAT_APPROVAL_RECEIPT: &str = "Approved on request under the base bran
 )]
 pub(super) const FAILED_METADATA: &str = " The pre-merge PR metadata check also requires changes.";
 
+/// Positive evidence from the original review, independent of the metadata gate.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const CODE_READY: &str = " Code review eligible.";
+
 /// The latest decision by the configured bot, or latest comment if no decision exists.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct BotReviewState {
+    /// Advisory count retained for policy re-evaluation.
+    pub advisory: usize,
+    /// The original review could recommend approval apart from PR metadata.
+    pub code_ready: bool,
     /// Inline Error comments for chat's override summary.
     pub error_findings: Vec<String>,
     /// Host-normalized review state.
@@ -25,8 +36,12 @@ pub struct BotReviewState {
     pub has_error_findings: bool,
     /// The review reports a failed PR metadata check.
     pub metadata_failed: bool,
+    /// Notes within the advisory count.
+    pub notes: usize,
     /// Host review identifier.
     pub review_id: u64,
+    /// Line count for a previously reviewed increment, if applicable.
+    pub reviewed_delta_lines: Option<u64>,
 }
 
 /// Whether the host accepted a dismissal.
@@ -184,7 +199,11 @@ fn latest_bot_entry<'reviews>(
 
 /// Only for publication, a later comment can supersede a dismissed decision.
 /// Active change requests still take precedence over every comment.
-fn submission_baseline<'reviews>(
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn submission_baseline<'reviews>(
     reviews: &'reviews [PullReviewSummary],
     bot: &str,
 ) -> Option<&'reviews PullReviewSummary> {
@@ -261,6 +280,19 @@ pub fn latest_bot_recommendation(
     }
 }
 
+/// This acknowledgement restates the policy result without replacing
+/// the full review's evidence. A dismissal still withdraws consent.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared with the metadata recheck"
+)]
+pub(super) fn live_chat_approval(review: &PullReviewSummary, head: &str) -> bool {
+    review.body.trim() == CHAT_APPROVAL_RECEIPT
+        && review.commit_id.as_deref() == Some(head)
+        && !review.dismissed
+        && review.state.eq_ignore_ascii_case("APPROVED")
+}
+
 /// Chat ignores its own approval receipts, but honors later withdrawals.
 fn recommendation_review<'reviews>(
     reviews: &'reviews [PullReviewSummary],
@@ -271,12 +303,8 @@ fn recommendation_review<'reviews>(
         .iter()
         .filter(|review| {
             // A dismissed approval withdraws consent until a new review.
-            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
-                && review.commit_id.as_deref() == Some(head)
-                && !review.dismissed
-                && review.state.eq_ignore_ascii_case("APPROVED");
             review.user.login.eq_ignore_ascii_case(bot_login)
-                && !live_receipt
+                && !live_chat_approval(review, head)
                 && review
                     .commit_id
                     .as_deref()
@@ -390,6 +418,56 @@ pub async fn latest_bot_review_state(
     else {
         return Ok(None);
     };
+    Ok(Some(bot_review_state(host, owner, repo, pr, &review).await))
+}
+
+/// The head alone does not identify the diff after a base change.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn base_marker(branch: &str, sha: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(branch.as_bytes());
+    hash.update([u8::MIN]);
+    hash.update(sha.as_bytes());
+    format!(" Base: `{}`.", hex::encode(hash.finalize()))
+}
+
+/// Standalone reviews keep the receipt just below the visible verdict.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn decision_receipt(body: &str) -> (&str, &str) {
+    let mut lines = body.lines();
+    let mut first = lines.next().unwrap_or_default();
+    if first.starts_with("**This approval only clears") {
+        first = lines.find(|line| !line.is_empty()).unwrap_or_default();
+    }
+    let receipt = if first.starts_with(['\u{1f534}', '\u{1f7e1}', '\u{1f7e2}']) {
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix("<!-- ")?.strip_suffix(" -->"))
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    (first, receipt)
+}
+
+/// Interpret one already selected decision, including its inline evidence.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) async fn bot_review_state(
+    host: &dyn ReviewHost,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    review: &PullReviewSummary,
+) -> BotReviewState {
     let blocking = review.state.eq_ignore_ascii_case("REQUEST_CHANGES");
     let comments = if blocking && review.comments_count != Some(0) {
         host.list_pull_review_comments(owner, repo, pr, review.id)
@@ -404,27 +482,46 @@ pub async fn latest_bot_review_state(
         .map(|comment| comment.body)
         .filter(|body| body.contains("Error:"))
         .collect();
-    // Standalone summaries retain the same receipt below the visible verdict.
-    let mut lines = review.body.lines();
-    let summary = lines.next().and_then(|first| {
-        let receipt = if first.starts_with("\u{1f534} Changes requested \u{2014} ") {
-            lines.next()?.strip_prefix("<!-- ")?.strip_suffix(" -->")?
-        } else {
-            first
-        };
-        receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ")
-    });
+    let (first, receipt) = decision_receipt(&review.body);
+    let summary = receipt.strip_prefix("**Changes requested** \u{2014} Blocking findings: ");
     let summary_errors = summary
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(count, _)| count.parse::<usize>().is_ok_and(|n| n > 0));
-    Ok(Some(BotReviewState {
+    let count = |field: &str| {
+        receipt
+            .split_once(field)?
+            .1
+            .split_once('.')?
+            .0
+            .parse::<usize>()
+            .ok()
+    };
+    // Older standalone reviews expose only the total, so assume warnings.
+    let advisory = count("Non-blocking findings: ")
+        .or_else(|| {
+            first
+                .strip_prefix("\u{1f7e1} No blocking findings \u{2014} ")?
+                .strip_suffix(" advisory findings")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_default();
+    BotReviewState {
+        advisory,
+        code_ready: receipt.contains(CODE_READY),
+        reviewed_delta_lines: receipt
+            .split_once(" Increment lines: ")
+            .and_then(|(_, value)| value.split_once('.')?.0.parse().ok()),
+        notes: count(" Notes: ")
+            .filter(|notes| *notes <= advisory)
+            .unwrap_or_default(),
         review_id: review.id,
-        event: review.state,
+        event: review.state.clone(),
         has_error_findings: blocking
             && (unavailable || summary_errors || !error_findings.is_empty()),
         metadata_failed: blocking && summary.is_some_and(|line| line.ends_with(FAILED_METADATA)),
         error_findings,
-    }))
+    }
 }
 
 #[cfg(test)]

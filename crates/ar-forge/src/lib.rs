@@ -383,6 +383,17 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Read the metadata used for the verdict. Guarded hosts pin subsequent writes to this text.
+    #[inline]
+    async fn get_metadata_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<PullRequestSummary, HostError> {
+        self.get_pull_request(owner, repo, pr_number).await
+    }
+
     /// Compare from the posted tree, never from a different merge base.
     /// Hosts must opt in because generic comparisons may use a merge base.
     #[inline]
