@@ -4107,7 +4107,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
         let pr = pr_repo_with(
             &[("README.md", "base")],
-            &[("services/billing/x.rs", "pub fn bill() {}\n")],
+            &[("services/billing/[id].rs", "pub fn bill() {}\n")],
             &[
                 ("AGENTS.md", "ROOT-RULE"),
                 ("REVIEW.md", "REVIEW-RULE"),
@@ -4125,7 +4125,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .unwrap()
             .success());
         let host = RecordingReviewHost {
-            changed_filename: Some("services/billing/x.rs"),
+            changed_filename: Some("services/billing/[id].rs"),
             ..RecordingReviewHost::default()
         }
         .with_head_clone_url(&pr.url)
@@ -4140,7 +4140,7 @@ path_instructions:
   - {path: 'services/**', instructions: FIRST-RULE}
   - {path: '[', instructions: UNRELATED-RULE}
   - {path: '**', instructions: UNRELATED-RULE, typo: true}
-  - {path: '**/*.rs', instructions: SECOND-RULE}",
+  - {path: 'services/**/\\[id\\].rs', instructions: SECOND-RULE}",
         );
         let provider = Arc::new(CannedProvider::new(vec![]));
         let llm = router_with(Arc::clone(&provider));
@@ -4162,8 +4162,9 @@ path_instructions:
         for rule in [
             "YAML-RULE",
             r#"label="guidelines""#,
-            r#"glob="services/**""#,
+            "services/**",
             "FIRST-RULE",
+            r"services/**/\[id\].rs",
             "SECOND-RULE",
             "REVIEW-RULE",
             "ROOT-RULE",

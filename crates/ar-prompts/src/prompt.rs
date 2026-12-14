@@ -218,7 +218,9 @@ impl GuidelineBlocks {
         body: &str,
         nonce: &str,
     ) -> GuidelineStatus {
-        self.push_block(&[("glob", glob)], body, nonce, false)
+        // Marker attributes strip backslashes, changing escaped glob syntax.
+        let scoped = format!("Applies to glob {glob}\n{body}");
+        self.push_block(&[], &scoped, nonce, false)
     }
 
     /// Include one explicitly headed AGENTS.md section in review and verification.
