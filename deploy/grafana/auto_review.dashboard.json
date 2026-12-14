@@ -401,6 +401,47 @@
         {"expr": "sum by (mode, decision) (increase(auto_review_approval_decisions_total[1d]))", "legendFormat": "{{mode}} / {{decision}}", "refId": "A"}
       ],
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "row",
+      "title": "Noise",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 77},
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Suppressed by category (24h)",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:findings_suppressed_category:1d", "legendFormat": "{{category}}", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Noise controls (24h)",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:findings_overflow:1d", "legendFormat": "inline overflow", "refId": "A"},
+        {"expr": "auto_review:findings_deduplicated:1d", "legendFormat": "open matches", "refId": "B"},
+        {"expr": "auto_review:finding_messages_truncated:1d", "legendFormat": "messages shortened", "refId": "C"},
+        {"expr": "auto_review:reviews_skipped_redundant:1d", "legendFormat": "redundant reviews skipped", "refId": "D"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Addressed findings and native threads (24h)",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:findings_addressed:1d", "legendFormat": "marked addressed", "refId": "A"},
+        {"expr": "auto_review:threads_resolved:1d", "legendFormat": "threads resolved", "refId": "B"},
+        {"expr": "auto_review:thread_resolve_failures:1d", "legendFormat": "resolution failures", "refId": "C"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
     }
   ],
   "refresh": "30s",

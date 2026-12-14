@@ -7,7 +7,9 @@ use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSid
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::history::Annotations;
 use crate::noise::rank_and_cap;
+use crate::noise::Suppressed;
 use crate::outstanding::FAILED_METADATA;
+use crate::pipeline::PublicationCounts;
 use crate::scope::posted_range;
 use crate::summary::{bounded, Counts, REVIEW_BODY_MAX_BYTES};
 use crate::threads::{comparison_footer, stamp_comparison, ThreadStatus};
@@ -187,9 +189,16 @@ impl MappedFindings {
     }
 
     /// Include only edits acknowledged by the host.
-    pub(crate) const fn reconcile(&mut self, open: usize, addressed: usize) {
+    pub(crate) fn reconcile(
+        &mut self,
+        open: usize,
+        publication: &mut PublicationCounts,
+        suppressed: &Suppressed,
+    ) {
+        publication.overflow = self.counts.overflow;
+        publication.suppressed_by_category = suppressed.by_category();
         self.counts.open = open;
-        self.counts.addressed = addressed;
+        self.counts.addressed = publication.addressed;
     }
 }
 
@@ -468,19 +477,14 @@ pub(super) fn map_review_with_evidence(
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
     let (comments, overflow) = inline_comments(inline, posting, &ranges, labels, &mut findings);
-    let event = if blockers > 0
+    let (event, verdict) = if blockers > 0
         || metadata_blocks
         || threads.blocks()
         || labels.deduplicated.contains(&ReviewSeverity::Error)
     {
-        ReviewEvent::RequestChanges
+        (ReviewEvent::RequestChanges, "Changes requested")
     } else {
-        ReviewEvent::Comment
-    };
-    let verdict = if event == ReviewEvent::RequestChanges {
-        "Changes requested"
-    } else {
-        "Comment"
+        (ReviewEvent::Comment, "Comment")
     };
     let advisory = suggestions.len();
     let metadata = if metadata_blocks { FAILED_METADATA } else { "" };
@@ -503,6 +507,7 @@ pub(super) fn map_review_with_evidence(
         blockers: inputs.errors,
         advisory: inputs.warnings.saturating_add(inputs.notes),
         selected_inline: comments.len(),
+        overflow: overflow.len(),
         non_inline: blockers
             .saturating_add(advisory)
             .saturating_sub(comments.len()),

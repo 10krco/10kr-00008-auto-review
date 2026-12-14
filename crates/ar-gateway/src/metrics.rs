@@ -168,6 +168,22 @@ pub struct Metrics {
     cost_buckets: Buckets,
     /// Total estimated cost rounded per review to micro-dollars.
     cost_micro_usd: AtomicU64,
+    /// Suppression counts in `FindingCategory::ALL` order.
+    suppressed_by_category: [AtomicU64; FindingCategory::ALL.len()],
+    /// Generated finding messages shortened before filtering.
+    finding_messages_truncated: AtomicU64,
+    /// Prior findings marked addressed by a confirmed comment edit.
+    findings_addressed: AtomicU64,
+    /// Candidates matching open findings from prior reviews.
+    findings_deduplicated: AtomicU64,
+    /// Inline candidates displaced by the configured cap.
+    findings_overflow: AtomicU64,
+    /// Successful summary updates that needed no new review.
+    reviews_skipped_redundant: AtomicU64,
+    /// Native thread resolution calls that failed or timed out.
+    thread_resolve_failures: AtomicU64,
+    /// Confirmed native thread resolutions.
+    threads_resolved: AtomicU64,
     pub verifier_findings_dropped: AtomicU64,
     pub review_queue_waits: AtomicU64,
     /// Full reviews that used the host's diff because the local merge-base
@@ -477,6 +493,41 @@ impl Metrics {
         let mut out = String::with_capacity(1024);
         let metrics: &[(&str, &str, &AtomicU64)] = &[
             (
+                "auto_review_finding_messages_truncated_total",
+                "Generated finding messages shortened before filtering.",
+                &self.finding_messages_truncated,
+            ),
+            (
+                "auto_review_findings_addressed_total",
+                "Prior findings marked addressed by a confirmed comment edit.",
+                &self.findings_addressed,
+            ),
+            (
+                "auto_review_findings_deduplicated_total",
+                "Candidates matching open findings from prior reviews.",
+                &self.findings_deduplicated,
+            ),
+            (
+                "auto_review_findings_overflow_total",
+                "Inline candidates displaced by the configured cap.",
+                &self.findings_overflow,
+            ),
+            (
+                "auto_review_reviews_skipped_redundant_total",
+                "Successful summary updates that needed no new review.",
+                &self.reviews_skipped_redundant,
+            ),
+            (
+                "auto_review_thread_resolve_failures_total",
+                "Native thread resolution calls that failed or timed out.",
+                &self.thread_resolve_failures,
+            ),
+            (
+                "auto_review_threads_resolved_total",
+                "Confirmed native thread resolutions.",
+                &self.threads_resolved,
+            ),
+            (
                 "auto_review_outcome_judge_calls_total",
                 "Finding outcome judge batches attempted.",
                 &self.judge_calls,
@@ -681,6 +732,14 @@ impl Metrics {
             FindingCategory::ALL.map(FindingCategory::as_str),
             &self.posted_by_category,
         );
+        render_family(
+            &mut out,
+            "auto_review_findings_suppressed_category_total",
+            "Candidates removed by category policy.",
+            "category",
+            FindingCategory::ALL.map(FindingCategory::as_str),
+            &self.suppressed_by_category,
+        );
         self.findings_buckets.render(
             &mut out,
             "auto_review_review_findings_per_review",
@@ -869,6 +928,9 @@ impl ReviewObserver for MetricsObserver {
                 approval,
                 duration,
                 category_counts,
+                publication,
+                deduplicated_count,
+                truncated_count,
                 errors,
                 estimated_cost_usd,
                 findings_count,
@@ -876,6 +938,31 @@ impl ReviewObserver for MetricsObserver {
                 verifier_dropped,
                 warnings,
             } => {
+                for (counter, count) in self
+                    .metrics
+                    .suppressed_by_category
+                    .iter()
+                    .zip(publication.suppressed_by_category)
+                {
+                    counter.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                for (counter, count) in [
+                    (&self.metrics.finding_messages_truncated, truncated_count),
+                    (&self.metrics.findings_addressed, publication.addressed),
+                    (&self.metrics.findings_deduplicated, deduplicated_count),
+                    (&self.metrics.findings_overflow, publication.overflow),
+                    (
+                        &self.metrics.reviews_skipped_redundant,
+                        usize::from(approval.is_none()),
+                    ),
+                    (
+                        &self.metrics.thread_resolve_failures,
+                        publication.thread_resolve_failures,
+                    ),
+                    (&self.metrics.threads_resolved, publication.threads_resolved),
+                ] {
+                    counter.fetch_add(count as u64, Ordering::Relaxed);
+                }
                 if let Some(decision) = approval {
                     self.metrics.record_approval(decision);
                 }
@@ -1001,6 +1088,7 @@ fn millis_to_seconds(millis: u64) -> f64 {
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
+    use ar_review::pipeline::PublicationCounts;
 
     fn success(millis: u64, findings_count: usize, verifier_dropped: usize) -> ReviewObservation {
         success_with_approval(
@@ -1019,6 +1107,9 @@ mod tests {
     ) -> ReviewObservation {
         ReviewObservation::Succeeded {
             approval: Some(approval),
+            publication: Box::default(),
+            deduplicated_count: 0,
+            truncated_count: 0,
             duration: Duration::from_millis(millis),
             category_counts: FindingCategory::ALL.map(|category| {
                 if category == FindingCategory::Correctness {
@@ -1050,6 +1141,10 @@ mod tests {
         const EXPECTED: &[&str] = &[
             "auto_review_chat_commands_received_total",
             "auto_review_chat_handler_unconfigured_total",
+            "auto_review_finding_messages_truncated_total",
+            "auto_review_findings_addressed_total",
+            "auto_review_findings_deduplicated_total",
+            "auto_review_findings_overflow_total",
             "auto_review_jobs_dispatched_total",
             "auto_review_outcome_judge_calls_total",
             "auto_review_poll_chat_failures_total",
@@ -1068,11 +1163,14 @@ mod tests {
             "auto_review_reviews_failed_unknown_total",
             "auto_review_reviews_failed_workspace_total",
             "auto_review_reviews_skipped_disabled_total",
+            "auto_review_reviews_skipped_redundant_total",
             "auto_review_reviews_skipped_same_sha_total",
             "auto_review_reviews_skipped_trivial_total",
             "auto_review_reviews_skipped_unknown_total",
             "auto_review_reviews_started_total",
             "auto_review_reviews_succeeded_total",
+            "auto_review_thread_resolve_failures_total",
+            "auto_review_threads_resolved_total",
             "auto_review_verifier_findings_dropped_total",
             "auto_review_webhook_duplicates_total",
             "auto_review_webhook_payload_failures_total",
@@ -1092,6 +1190,7 @@ mod tests {
             "auto_review_finding_reactions_total",
             "auto_review_findings_posted_by_category_total",
             "auto_review_findings_posted_total",
+            "auto_review_findings_suppressed_category_total",
             "auto_review_local_diff_fallbacks_total",
             "auto_review_outcome_evaluations_total",
         ];
@@ -1184,6 +1283,58 @@ mod tests {
     }
 
     #[test]
+    fn noise_counters_accumulate_only_successful_publications() {
+        let metrics = Arc::new(Metrics::new());
+        let observer = MetricsObserver::new(Arc::clone(&metrics));
+        for approval in [None, Some((Mode::Off, Decision::NotEligible))] {
+            let mut publication = Box::<PublicationCounts>::default();
+            publication.addressed = 5;
+            publication.threads_resolved = 2;
+            publication.thread_resolve_failures = 3;
+            publication.overflow = 4;
+            publication.suppressed_by_category = FindingCategory::ALL
+                .map(|category| usize::from(category == FindingCategory::Style));
+            observer.record(ReviewObservation::Succeeded {
+                approval,
+                publication,
+                category_counts: [0; FindingCategory::ALL.len()],
+                deduplicated_count: 6,
+                truncated_count: 7,
+                duration: Duration::ZERO,
+                estimated_cost_usd: f64::default(),
+                findings_count: 0,
+                errors: 0,
+                warnings: 0,
+                notes: 0,
+                verifier_dropped: 0,
+            });
+        }
+        observer.record(ReviewObservation::Skipped { reason: "same_sha" });
+        observer.record(ReviewObservation::Failed {
+            duration: Duration::ZERO,
+            error_class: "llm",
+        });
+        let out = metrics.render();
+        for suffix in [
+            "findings_suppressed_category_total{category=\"style\"} 2",
+            "findings_suppressed_category_total{category=\"tests\"} 0",
+            "findings_overflow_total 8",
+            "findings_addressed_total 10",
+            "findings_deduplicated_total 12",
+            "threads_resolved_total 4",
+            "thread_resolve_failures_total 6",
+            "reviews_skipped_redundant_total 1",
+            "finding_messages_truncated_total 14",
+        ] {
+            let expected = format!("auto_review_{suffix}");
+            assert!(
+                out.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn posted_findings_and_cost_include_only_successful_reviews() {
         let metrics = Arc::new(Metrics::new());
         let observer = MetricsObserver::new(Arc::clone(&metrics));
@@ -1195,6 +1346,9 @@ mod tests {
         for (findings_count, errors, warnings, notes, category, estimated_cost_usd) in reviews {
             observer.record(ReviewObservation::Succeeded {
                 approval: Some((Mode::Shadow, Decision::WouldApprove)),
+                publication: Box::default(),
+                deduplicated_count: 0,
+                truncated_count: 0,
                 duration: Duration::ZERO,
                 category_counts: FindingCategory::ALL.map(|value| {
                     if value == category {

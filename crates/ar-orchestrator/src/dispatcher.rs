@@ -8,6 +8,7 @@ use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::GuidelineFiles;
+use ar_review::pipeline::PublicationCounts;
 use ar_review::workspace::prepare_with_guidelines;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
@@ -94,11 +95,17 @@ pub enum ReviewObservation {
         approval: Option<(Mode, Decision)>,
         /// Posted findings in [`FindingCategory::ALL`] order.
         category_counts: [usize; FindingCategory::ALL.len()],
+        /// Matches against earlier open findings.
+        deduplicated_count: usize,
         duration: Duration,
         errors: usize,
         estimated_cost_usd: f64,
         findings_count: usize,
         notes: usize,
+        /// Filtering, overflow and thread outcomes.
+        publication: Box<PublicationCounts>,
+        /// Generated messages shortened before filtering.
+        truncated_count: usize,
         verifier_dropped: usize,
         warnings: usize,
     },
@@ -1124,6 +1131,9 @@ async fn run_review_input(
             observe(ReviewObservation::Succeeded {
                 approval: outcome.review_id.map(|_| outcome.approval),
                 category_counts: outcome.category_counts,
+                deduplicated_count: outcome.deduplicated_count,
+                publication: Box::new(outcome.publication.clone()),
+                truncated_count: outcome.truncated_count,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
                 notes: outcome.notes,
@@ -5410,7 +5420,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 findings_count: 1,
                 notes: 0,
                 verifier_dropped: 0,
-                warnings: 1
+                warnings: 1,
+                deduplicated_count: 0,
+                publication: _publication,
+                truncated_count: 0
             }
         )));
     }
@@ -5460,8 +5473,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14
-                } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
+                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, truncated_count: 4
+                } if publication.overflow == 0 && *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
 
@@ -5917,6 +5930,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             deduplicated_count: 0,
             truncated_count: 0,
             suppressed_count: 0,
+            publication: PublicationCounts::default(),
             posted: Vec::new(),
             category_counts: [0; FindingCategory::ALL.len()],
             findings_count: errors.saturating_add(warnings).saturating_add(notes),

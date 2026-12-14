@@ -6,7 +6,7 @@ use crate::addressed::{
 };
 use crate::ignored::judgment_diff;
 use crate::mapping::{sanitize_title, unique_findings};
-use crate::pipeline::ReviewArgs;
+use crate::pipeline::{PublicationCounts, ReviewArgs};
 use crate::workspace::PreparedWorkspace;
 use ar_index::findings::{EvaluationSource, Finding, FindingKey};
 use ar_index::sensitive::is_credential_path;
@@ -92,7 +92,11 @@ impl From<&Occurrence<'_>> for Open {
 
 impl Open {
     /// Native acknowledgments are best effort after the durable comment edit.
-    async fn acknowledge_thread(&self, args: &ReviewArgs<'_>) -> Result<(), &'static str> {
+    async fn acknowledge_thread(
+        &self,
+        args: &ReviewArgs<'_>,
+        resolving: &mut bool,
+    ) -> Result<(), &'static str> {
         let host = args.host;
         let capabilities = host.capabilities().await;
         if !capabilities.thread_replies || !capabilities.resolve_threads {
@@ -110,6 +114,7 @@ impl Open {
                 .map_err(|_error| "could not reply to addressed finding")?;
         }
         if capabilities.resolve_threads {
+            *resolving = true;
             host.resolve_review_thread(
                 args.owner,
                 args.repo,
@@ -128,14 +133,27 @@ impl Open {
         &self,
         args: &ReviewArgs<'_>,
         remaining: &mut Duration,
+        counts: &mut PublicationCounts,
     ) -> Result<(), &'static str> {
         if remaining.is_zero() {
             return Err("no time left for native thread operations");
         }
         let start = Instant::now();
-        let result = timeout(*remaining, self.acknowledge_thread(args)).await;
+        // A timeout before the resolve call (e.g. during a reply) is not a resolution attempt.
+        let mut resolving = false;
+        let result = timeout(*remaining, self.acknowledge_thread(args, &mut resolving))
+            .await
+            .unwrap_or(Err("native thread operation timed out"));
         *remaining = remaining.saturating_sub(start.elapsed());
-        result.unwrap_or(Err("native thread operation timed out"))
+        if resolving {
+            let counter = if result.is_ok() {
+                &mut counts.threads_resolved
+            } else {
+                &mut counts.thread_resolve_failures
+            };
+            *counter = counter.saturating_add(1);
+        }
+        result
     }
 
     /// Persist only after the snapshot-guarded edit succeeds.
@@ -292,16 +310,16 @@ pub(crate) async fn since(
     results: Option<HashMap<u64, EvaluationSource>>,
     output: &ReviewOutput,
     labels: &Annotations,
-) -> (String, usize, usize) {
+) -> (String, usize, PublicationCounts) {
+    let mut counts = PublicationCounts::default();
     let mut summary = String::new();
     let Some(fixes) = results else {
         return (
             summary,
             history.open.len().max(labels.deduplicated.len()),
-            0,
+            counts,
         );
     };
-    let mut resolved_count: usize = 0;
     let mut addressed = String::new();
     let mut open = String::new();
     let mut new = String::new();
@@ -311,9 +329,12 @@ pub(crate) async fn since(
         let mut section = &mut open;
         if let Some(source) = fixes.get(&prior.id) {
             if prior.edit(args, store, *source).await {
-                resolved_count = resolved_count.saturating_add(1);
+                counts.addressed = counts.addressed.saturating_add(1);
                 section = &mut addressed;
-                if let Err(reason) = prior.bounded_acknowledgment(args, &mut remaining).await {
+                if let Err(reason) = prior
+                    .bounded_acknowledgment(args, &mut remaining, &mut counts)
+                    .await
+                {
                     tracing::warn!(
                         comment = prior.id,
                         reason,
@@ -363,9 +384,9 @@ pub(crate) async fn since(
         history
             .open
             .len()
-            .saturating_sub(resolved_count)
+            .saturating_sub(counts.addressed)
             .max(labels.deduplicated.len()),
-        resolved_count,
+        counts,
     )
 }
 /// Recover the same bounded excerpt used for the original report.

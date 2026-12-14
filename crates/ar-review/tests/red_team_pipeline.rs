@@ -1841,6 +1841,16 @@ async fn t3_category_policy_preserves_protected_findings() {
         assert_eq!(outcome.truncated_count, 0);
         assert_eq!(outcome.findings_count, 3);
         assert_eq!(outcome.suppressed_count, 5);
+        assert_eq!(
+            outcome.publication.overflow,
+            usize::saturating_sub(3, inline)
+        );
+        assert_eq!(
+            outcome.publication.suppressed_by_category,
+            ar_prompts::FindingCategory::ALL.map(|category| usize::from(
+                hidden.split(", ").any(|name| name == category.as_str())
+            ))
+        );
         assert_eq!(outcome.verifier_dropped, 0);
         let requests = verifier.requests();
         let candidates = &requests
@@ -3313,20 +3323,19 @@ async fn later_commit_acknowledges_only_bot_findings() {
         fixture.delta = (!delta.is_empty()).then_some(delta);
         fixture.no_cheap = disabled;
         fixture.changed_code = changed;
-        let (host, _, _, judge) =
+        let (host, outcome, _, judge) =
             submit_with_history("ignored_paths: [ignored]", vec![], fixture, Some(&store)).await;
         let edits = host.inline_edits.lock().expect("edits").clone();
         let rows = store.findings_for_pr(&run.pr).await.expect("rows");
         let row = rows.first().expect("stored");
-        assert_eq!(
-            edits.len(),
-            usize::from(source.is_some()),
-            "{author} {previous:?} {delta}"
-        );
+        assert_eq!(edits.len(), usize::from(source.is_some()));
         assert_history_summary(&host, author, previous, source.is_some());
+        assert_native_success(&outcome, edits.len());
         assert_eq!(row.outcome_source.as_deref(), source);
-        let judged = source == Some("llm_judge");
-        assert_eq!(judge.requests().len(), usize::from(judged));
+        assert_eq!(
+            judge.requests().len(),
+            usize::from(source == Some("llm_judge"))
+        );
         if source.is_some() {
             assert_eq!(row.outcome, "addressed");
             assert_eq!(
@@ -3336,6 +3345,18 @@ async fn later_commit_acknowledges_only_bot_findings() {
             assert_addressed_summary(&host.summary(), 1);
         }
     }
+}
+
+fn assert_native_success(outcome: &ar_review::ReviewOutcome, edits: usize) {
+    assert_eq!(outcome.publication.addressed, edits, "confirmed edits");
+    assert_eq!(
+        outcome.publication.threads_resolved, edits,
+        "confirmed native resolutions"
+    );
+    assert_eq!(
+        outcome.publication.thread_resolve_failures, 0,
+        "no failed resolution"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3375,12 +3396,18 @@ async fn later_commit_acknowledges_despite_missing_or_denied_thread_support() {
             1
         };
         fixture.thread_error = Some(status);
-        let (host, _, _, _) = timeout(
+        let (host, outcome, _, _) = timeout(
             Duration::from_secs(55),
             submit_with_history("", vec![], fixture, None),
         )
         .await
         .expect("optional thread requests must not stall publication");
+        assert_eq!(outcome.publication.addressed, edits);
+        assert_eq!(outcome.publication.threads_resolved, 0);
+        assert_eq!(
+            outcome.publication.thread_resolve_failures,
+            usize::from(count == 2)
+        );
         assert_eq!(host.thread_actions.lock().expect("actions").len(), count);
         assert_eq!(host.inline_edits.lock().expect("edits").len(), edits);
         assert_addressed_summary(&host.summary(), edits);

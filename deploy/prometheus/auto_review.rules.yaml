@@ -62,6 +62,31 @@ groups:
           sum(increase(auto_review_finding_outcomes_total{outcome="addressed"}[7d]))
             / sum(increase(auto_review_finding_outcomes_total{outcome=~"addressed|not_addressed|dismissed_.*"}[7d]))
 
+      # Rolling counts across gateways for the Noise row.
+      - record: auto_review:findings_suppressed_category:1d
+        expr: sum by (category) (increase(auto_review_findings_suppressed_category_total[1d]))
+
+      - record: auto_review:findings_overflow:1d
+        expr: sum(increase(auto_review_findings_overflow_total[1d]))
+
+      - record: auto_review:findings_deduplicated:1d
+        expr: sum(increase(auto_review_findings_deduplicated_total[1d]))
+
+      - record: auto_review:finding_messages_truncated:1d
+        expr: sum(increase(auto_review_finding_messages_truncated_total[1d]))
+
+      - record: auto_review:reviews_skipped_redundant:1d
+        expr: sum(increase(auto_review_reviews_skipped_redundant_total[1d]))
+
+      - record: auto_review:findings_addressed:1d
+        expr: sum(increase(auto_review_findings_addressed_total[1d]))
+
+      - record: auto_review:threads_resolved:1d
+        expr: sum(increase(auto_review_threads_resolved_total[1d]))
+
+      - record: auto_review:thread_resolve_failures:1d
+        expr: sum(increase(auto_review_thread_resolve_failures_total[1d]))
+
       # Rolling averages weighted by successful reviews across gateways.
       # Empty windows have no mean or quantile (NaN).
       - record: auto_review:findings_per_review:1d

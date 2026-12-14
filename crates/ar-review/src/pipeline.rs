@@ -73,6 +73,22 @@ pub enum VerifyMode {
     Simple,
 }
 
+/// Policy and reconciliation counts for a successful publication.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PublicationCounts {
+    /// Prior findings whose inline edit succeeded.
+    pub addressed: usize,
+    /// Inline candidates displaced by the cap, before summary truncation.
+    pub overflow: usize,
+    /// Removed candidates in [`FindingCategory::ALL`] order.
+    pub suppressed_by_category: [usize; FindingCategory::ALL.len()],
+    /// Native resolution attempts that failed or timed out.
+    pub thread_resolve_failures: usize,
+    /// Confirmed native thread resolutions.
+    pub threads_resolved: usize,
+}
+
 /// What [`review_pull_request`] posted.
 #[derive(Debug, Clone)]
 #[expect(
@@ -98,6 +114,8 @@ pub struct ReviewOutcome {
     pub notes: usize,
     /// Inline findings after filtering and deduplication, in submission order.
     pub posted: Vec<PostedFinding>,
+    /// Category filtering, overflow and native thread outcomes.
+    pub publication: PublicationCounts,
     /// Absent when only the persistent summary was updated.
     pub review_id: Option<u64>,
     /// Candidates discarded by category, excluded from posted and verifier counts.
@@ -1618,9 +1636,9 @@ async fn review_with_walkthrough(
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
-    let (since, open, addressed) =
+    let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &output, labels).await;
-    mapped.reconcile(open, addressed);
+    mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
@@ -1652,7 +1670,7 @@ async fn review_with_walkthrough(
         (policy.mode, decision),
         labels.deduplicated.len(),
         findings,
-        (draft.suppressed.total(), draft.truncated_count),
+        (publication, draft.truncated_count),
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
@@ -1732,7 +1750,7 @@ fn review_outcome(
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    (suppressed_count, truncated_count): (usize, usize),
+    (publication, truncated_count): (PublicationCounts, usize),
     verifier_dropped: usize,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
@@ -1740,7 +1758,8 @@ fn review_outcome(
         approval,
         deduplicated_count,
         truncated_count,
-        suppressed_count,
+        suppressed_count: publication.suppressed_by_category.iter().sum(),
+        publication,
         category_counts: findings.category_counts,
         posted: findings.posted,
         findings_count: findings

@@ -45,6 +45,8 @@ pub(crate) struct Counts {
     pub non_inline: usize,
     /// Unresolved earlier findings.
     pub open: usize,
+    /// Inline candidates displaced by the configured cap before body truncation.
+    pub overflow: usize,
     /// Comments selected for inline review before any host retry.
     pub selected_inline: usize,
 }
