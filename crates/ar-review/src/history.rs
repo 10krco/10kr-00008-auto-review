@@ -164,7 +164,7 @@ impl History {
         diff: &str,
         findings: &mut Vec<ReviewFinding>,
         labels: &mut Annotations,
-        fallback: impl Fn(&ReviewFinding) -> bool,
+        mut fallback: impl FnMut(&ReviewFinding) -> bool,
     ) {
         labels.history_unavailable = self.unavailable;
         if self.anchors.is_empty() {

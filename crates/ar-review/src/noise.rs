@@ -44,6 +44,16 @@ impl Suppressed {
         body.push_str(&summary);
     }
 
+    /// Counts for the gateway in the same order as posted findings.
+    pub(crate) fn by_category(&self) -> [usize; FindingCategory::ALL.len()] {
+        FindingCategory::ALL.map(|category| {
+            self.counts
+                .get(category.as_str())
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
     /// Number of candidates removed across both passes.
     #[inline]
     #[must_use = "returns the count without side effects"]

@@ -308,6 +308,28 @@ does not mean the evaluation failed.
   `auto_review_findings_posted_by_category_total{category}` count posted
   findings by severity (`error`, `warning`, `note`) and by the 11 fixed
   categories. All series start at zero.
+- The **Noise** row shows rolling daily increases across gateways.
+  These counters start at zero and include only successful runs.
+  Compare them with posted volume before tightening a profile. A shortened
+  finding can also be suppressed, so the counts can overlap.
+  - `auto_review_findings_suppressed_category_total{category}` counts
+    candidates removed by category policy, with all 11 categories present.
+  - `auto_review_findings_overflow_total` counts
+    inline candidates displaced by the cap, even if the summary runs out
+    of space.
+  - `auto_review_findings_deduplicated_total` counts
+    candidates matched to open findings from earlier reviews.
+  - `auto_review_finding_messages_truncated_total` counts
+    generated messages shortened before filtering.
+  - `auto_review_reviews_skipped_redundant_total` counts
+    successful summary updates that needed no new review.
+  - `auto_review_findings_addressed_total` counts
+    prior findings marked addressed by a successful comment edit.
+  - `auto_review_threads_resolved_total` counts
+    confirmed native thread resolutions.
+  - `auto_review_thread_resolve_failures_total` counts
+    native resolution calls that failed or timed out. Unsupported
+    operations and reply failures are excluded.
 - `auto_review_review_findings_per_review` and `auto_review_review_cost_usd`
   are histograms of posted finding counts and estimated USD per successful
   review. Both include reviews with zero findings, even when the cost footer

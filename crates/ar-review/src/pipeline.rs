@@ -73,6 +73,22 @@ pub enum VerifyMode {
     Simple,
 }
 
+/// Policy and reconciliation counts for a successful publication.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PublicationCounts {
+    /// Prior findings whose inline edit succeeded.
+    pub addressed: usize,
+    /// Inline candidates displaced by the cap, before summary truncation.
+    pub overflow: usize,
+    /// Removed candidates in [`FindingCategory::ALL`] order.
+    pub suppressed_by_category: [usize; FindingCategory::ALL.len()],
+    /// Native resolution attempts that failed or timed out.
+    pub thread_resolve_failures: usize,
+    /// Confirmed native thread resolutions.
+    pub threads_resolved: usize,
+}
+
 /// What [`review_pull_request`] posted.
 #[derive(Debug, Clone)]
 #[expect(
@@ -98,6 +114,8 @@ pub struct ReviewOutcome {
     pub notes: usize,
     /// Inline findings after filtering and deduplication, in submission order.
     pub posted: Vec<PostedFinding>,
+    /// Category filtering, overflow and native thread outcomes.
+    pub publication: PublicationCounts,
     /// Absent when only the persistent summary was updated.
     pub review_id: Option<u64>,
     /// Candidates discarded by category, excluded from posted and verifier counts.
@@ -1618,9 +1636,9 @@ async fn review_with_walkthrough(
     let (footer, estimated_total_cost_usd) = cost_footer(&usage);
     let blocker = metadata_blocker.as_ref();
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
-    let (since, open, addressed) =
+    let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &output, labels).await;
-    mapped.reconcile(open, addressed);
+    mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
@@ -1650,9 +1668,9 @@ async fn review_with_walkthrough(
     Ok(review_outcome(
         review_id,
         (policy.mode, decision),
-        labels.deduplicated.len(),
+        thread_status.include_in(labels.deduplicated.len(), &mut publication),
         findings,
-        (draft.suppressed.total(), draft.truncated_count),
+        (publication, draft.truncated_count),
         draft.verifier_dropped,
         estimated_total_cost_usd,
     ))
@@ -1732,7 +1750,7 @@ fn review_outcome(
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    (suppressed_count, truncated_count): (usize, usize),
+    (publication, truncated_count): (PublicationCounts, usize),
     verifier_dropped: usize,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
@@ -1740,7 +1758,8 @@ fn review_outcome(
         approval,
         deduplicated_count,
         truncated_count,
-        suppressed_count,
+        suppressed_count: publication.suppressed_by_category.iter().sum(),
+        publication,
         category_counts: findings.category_counts,
         posted: findings.posted,
         findings_count: findings
@@ -1918,6 +1937,7 @@ mod tests {
     #[derive(Default)]
     struct FakeReviewHost {
         capped: bool,
+        deny_resolution: bool,
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
         summary: Mutex<String>,
         threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
@@ -2071,6 +2091,9 @@ mod tests {
             _pr_number: u64,
             thread: &ar_forge::OwnedReviewThread,
         ) -> Result<(), ar_forge::HostError> {
+            if self.deny_resolution {
+                return Err(ar_forge::HostError::new("resolution denied"));
+            }
             let mut threads = self.threads.lock().map_err(|error| {
                 ar_forge::HostError::new(format!("poisoned test inventory: {error}"))
             })?;
@@ -2612,6 +2635,7 @@ mod tests {
         anchor: Option<ar_forge::ReviewThreadAnchor>,
         addressed: bool,
         suffix: &str,
+        deny_resolution: bool,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
         let concern =
@@ -2626,6 +2650,7 @@ mod tests {
         );
         thread.anchor = anchor;
         let host = FakeReviewHost {
+            deny_resolution,
             threads: Mutex::new(vec![thread]),
             ..FakeReviewHost::default()
         };
@@ -2640,7 +2665,7 @@ mod tests {
         ]))).with(ModelTier::Cheap, Arc::new(CannedProvider::new(vec![
             r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
         ])));
-        review_pull_request(ReviewArgs {
+        let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
             provider: "forgejo",
             finding_feedback_hint: true,
@@ -2672,17 +2697,38 @@ mod tests {
         })
         .await
         .expect("post follow-up review");
-        if addressed {
+        assert_eq!(
+            outcome.publication.threads_resolved,
+            usize::from(addressed && !deny_resolution)
+        );
+        assert_eq!(
+            outcome.publication.thread_resolve_failures,
+            usize::from(addressed && deny_resolution)
+        );
+        assert_eq!(outcome.publication.addressed, 0);
+        if addressed && !deny_resolution {
             assert_eq!(
                 host.threads.into_inner().expect("test inventory"),
                 Vec::<ar_forge::OwnedReviewThread>::new()
             );
         }
-        host.posted_reviews
+        let posted = host
+            .posted_reviews
             .into_inner()
             .expect("posted reviews")
             .pop()
-            .expect("follow-up review")
+            .expect("follow-up review");
+        assert_eq!(
+            outcome.deduplicated_count,
+            usize::from(posted.comments.is_empty())
+        );
+        posted
+    }
+
+    #[tokio::test]
+    async fn denied_owned_thread_resolution_is_counted() {
+        let posted = post_follow_up(None, true, "", true).await;
+        assert_eq!(posted.event, ReviewEvent::RequestChanges);
     }
 
     #[tokio::test]
@@ -2700,7 +2746,7 @@ mod tests {
             )),
             None,
         ] {
-            let posted = post_follow_up(anchor, true, "").await;
+            let posted = post_follow_up(anchor, true, "", false).await;
             assert_eq!(posted.event, ReviewEvent::RequestChanges);
             assert_eq!(posted.comments.len(), 1);
             assert_eq!(
@@ -2717,7 +2763,7 @@ mod tests {
     async fn uncertainty_footer_does_not_duplicate_same_thread() {
         let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
         let suffix = "\n\n<!-- auto-review:replacement v1 -->\n\n````suggestion\nhandle()?;\n````\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
-        let posted = post_follow_up(Some(anchor), false, suffix).await;
+        let posted = post_follow_up(Some(anchor), false, suffix, false).await;
         assert_eq!(posted.event, ReviewEvent::RequestChanges);
         assert_eq!(posted.comments.len(), 0);
     }
@@ -2726,7 +2772,7 @@ mod tests {
     async fn finding_evidence_does_not_duplicate_same_thread() {
         let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
         let suffix = "\n\n<!-- auto-review:evidence v1 -->\n\n<details><summary>Why this was flagged</summary>\n\n- `b.rs:1` \u{2014} Caller\n\n</details>";
-        let posted = post_follow_up(Some(anchor), false, suffix).await;
+        let posted = post_follow_up(Some(anchor), false, suffix, false).await;
         assert_eq!(posted.comments.len(), 0);
     }
 
@@ -2734,7 +2780,7 @@ mod tests {
     async fn prior_text_example_does_not_hide_distinct_concern() {
         let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
         let suffix = "\n\n```text\nother();\n```\nOnly for a different operation.";
-        let posted = post_follow_up(Some(anchor), false, suffix).await;
+        let posted = post_follow_up(Some(anchor), false, suffix, false).await;
         assert_eq!(posted.comments.len(), 1);
     }
 

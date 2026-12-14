@@ -1,7 +1,7 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
 use crate::mapping::{parse_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
-use crate::pipeline::ReviewArgs;
+use crate::pipeline::{PublicationCounts, ReviewArgs};
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
 use ar_index::sensitive::is_credential_path;
@@ -22,8 +22,14 @@ const COMPARISON_FOOTER: &str = "\n\n<!-- auto_review:comparison-base:v1:";
 pub(super) struct ThreadStatus {
     /// Resolution relied on evidence from the pinned base.
     check_base: bool,
+    /// Candidates suppressed by the thread fallback outside marker history.
+    deduplicated: usize,
     /// Previously posted concerns, including those addressed in this run.
     inventoried: Vec<OwnedReviewThread>,
+    /// Native failures before later acknowledgments.
+    resolution_failures: usize,
+    /// Successful native operations before later acknowledgments.
+    resolutions: usize,
     /// The forge could not establish thread inventory or resolution.
     unconfirmed: bool,
     /// Previously reported blockers not confirmed resolved.
@@ -31,13 +37,17 @@ pub(super) struct ThreadStatus {
 }
 
 impl ThreadStatus {
-    /// Reuse a conversation only for the same concern at a verified anchor.
+    /// Count and reuse a conversation only for the same concern at a verified anchor.
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "borrow the base SHA without cloning it"
     )]
-    pub(super) fn already_posted(&self, args: &ReviewArgs<'_>, comment: &ReviewComment) -> bool {
-        self.inventoried.iter().any(|thread| {
+    pub(super) fn already_posted(
+        &mut self,
+        args: &ReviewArgs<'_>,
+        comment: &ReviewComment,
+    ) -> bool {
+        let repeated = self.inventoried.iter().any(|thread| {
             thread.path == comment.path
                 && thread.anchor.as_ref().is_some_and(|anchor| {
                     anchor.head_sha == args.head_sha
@@ -62,7 +72,9 @@ impl ThreadStatus {
                         .map_or(concern, |(prefix, _)| prefix)
                         == comment.body
                 })
-        })
+        });
+        self.deduplicated = self.deduplicated.saturating_add(usize::from(repeated));
+        repeated
     }
 
     /// Add the thread-specific reasons after the verdict.
@@ -103,6 +115,21 @@ impl ThreadStatus {
         if !head_is_current(args, self.check_base.then_some(args.base_ref.sha.as_str())).await {
             self.unconfirmed = true;
         }
+    }
+
+    /// Merge inventory-only matches and native calls with history-based results.
+    pub(super) fn include_in(
+        &self,
+        deduplicated: usize,
+        publication: &mut PublicationCounts,
+    ) -> usize {
+        publication.threads_resolved = publication
+            .threads_resolved
+            .saturating_add(self.resolutions);
+        publication.thread_resolve_failures = publication
+            .thread_resolve_failures
+            .saturating_add(self.resolution_failures);
+        deduplicated.saturating_add(self.deduplicated)
     }
 
     /// A stale inventory is most likely after the resolution calls and assessments.
@@ -192,10 +219,12 @@ pub(super) async fn reconcile(
             .await
         {
             Ok(()) => {
+                status.resolutions = status.resolutions.saturating_add(1);
                 status.unresolved = status.unresolved.saturating_sub(1);
                 status.check_base |= restored.is_some();
             }
             Err(error) => {
+                status.resolution_failures = status.resolution_failures.saturating_add(1);
                 tracing::warn!(%error, "could not confirm bot thread resolution");
                 status.unconfirmed = true;
             }

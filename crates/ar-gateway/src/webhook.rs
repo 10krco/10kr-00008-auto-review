@@ -2258,6 +2258,28 @@ mod tests {
         assert!(h1 && h2 && h3);
     }
 
+    fn assert_noise_counters_start_at_zero(text: &str) {
+        for name in [
+            "findings_overflow",
+            "findings_deduplicated",
+            "findings_addressed",
+            "threads_resolved",
+            "thread_resolve_failures",
+            "reviews_skipped_redundant",
+            "finding_messages_truncated",
+        ] {
+            let sample = format!("auto_review_{name}_total 0");
+            assert!(text.lines().any(|line| line == sample), "missing {sample}");
+        }
+        for category in ar_review::FindingCategory::ALL {
+            let sample = format!(
+                "auto_review_findings_suppressed_category_total{{category=\"{}\"}} 0",
+                category.as_str()
+            );
+            assert!(text.lines().any(|line| line == sample), "missing {sample}");
+        }
+    }
+
     #[tokio::test]
     #[expect(
         clippy::unwrap_used,
@@ -2281,6 +2303,7 @@ mod tests {
         assert!(text.contains("# HELP auto_review_webhooks_pull_request_total"));
         assert!(text.contains("# TYPE auto_review_webhooks_pull_request_total counter"));
         assert!(text.contains("auto_review_jobs_dispatched_total 0\n"));
+        assert_noise_counters_start_at_zero(&text);
         assert!(text.contains("auto_review_outcome_judge_calls_total 0\n"));
         for result in ["ok", "failed"] {
             assert!(text.contains(&format!(
