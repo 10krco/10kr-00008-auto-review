@@ -100,7 +100,7 @@ fn append_ignored_note(out: &mut String, omitted: usize) {
 #[inline]
 #[must_use = "use the safe diff at model boundaries and the paths for the author notice"]
 pub fn withhold_credential_hunks(diff: &str) -> (String, Vec<String>) {
-    prepare_review_diff(diff, None)
+    prepare_review_diff(diff, None, true)
 }
 
 /// Collect withheld paths before applying configured globs to the original paths.
@@ -112,11 +112,21 @@ pub(super) fn withhold_and_filter_diff_paths(
     diff: &str,
     ignored: &GlobSet,
 ) -> (String, Vec<String>) {
-    prepare_review_diff(diff, Some(ignored))
+    prepare_review_diff(diff, Some(ignored), true)
+}
+
+/// The comparison parser accepts only Git sections, without presentation notes.
+#[expect(clippy::pub_with_shorthand, reason = "review pipeline internal")]
+pub(super) fn judgment_diff(diff: &str, ignored: &GlobSet) -> String {
+    prepare_review_diff(diff, Some(ignored), false).0
 }
 
 /// Classify raw sections before rendering the diff with optional path pruning.
-fn prepare_review_diff(diff: &str, ignore_matcher: Option<&GlobSet>) -> (String, Vec<String>) {
+fn prepare_review_diff(
+    diff: &str,
+    ignore_matcher: Option<&GlobSet>,
+    notes: bool,
+) -> (String, Vec<String>) {
     let sections = split_diff_sections(diff);
     if sections.is_empty() {
         return (diff.to_owned(), Vec::new());
@@ -154,7 +164,9 @@ fn prepare_review_diff(diff: &str, ignore_matcher: Option<&GlobSet>) -> (String,
             output.push_str(section);
         }
     }
-    append_ignored_note(&mut output, omitted);
+    if notes {
+        append_ignored_note(&mut output, omitted);
+    }
     (output, withheld.into_iter().collect())
 }
 

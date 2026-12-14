@@ -1,5 +1,7 @@
 //! Match new candidates against the bot's earlier inline findings.
 
+#[path = "later.rs"]
+pub mod later;
 use crate::mapping::{
     finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
     REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
@@ -30,6 +32,8 @@ enum State {
 
 /// A prior occurrence while reconciling successive review submissions.
 struct Occurrence<'body> {
+    /// Original body and durable identity when available.
+    comment: &'body ar_forge::InlineReviewComment,
     /// The host supplies a current line independently of the stored marker.
     has_host_line: bool,
     /// Fingerprints and original comment.
@@ -38,6 +42,8 @@ struct Occurrence<'body> {
     report: Report,
     /// Siblings in one review cannot supersede each other.
     review: Option<u64>,
+    /// The matching store record, if known.
+    stored: Option<&'body StoredFinding>,
 }
 
 /// One prior occurrence with its optional current host position.
@@ -65,6 +71,8 @@ pub(super) struct History {
     ids: HashSet<String>,
     /// Prior messages used only to resolve otherwise equal matches.
     messages: HashMap<u64, String>,
+    /// Current open bot postings eligible for later-commit assessment.
+    open: Vec<later::Open>,
     /// Occurrences with both fingerprints in common, newest first.
     pairs: HashMap<(String, String), Vec<Report>>,
     /// Distinct reports for each normalized title, newest first.
@@ -80,6 +88,8 @@ pub(super) struct History {
 #[derive(Default)]
 #[expect(clippy::pub_with_shorthand, reason = "internal review pipeline")]
 pub(super) struct Annotations {
+    /// Open reports corroborated by the current review.
+    pub confirmed: HashSet<u64>,
     /// Candidates already reported and still open.
     pub deduplicated: Vec<ReviewSeverity>,
     /// Reports issued while inline history could not be read.
@@ -216,6 +226,7 @@ impl Annotations {
     /// Apply a single matched report without changing its fingerprint.
     fn keep(&mut self, finding: &ReviewFinding, report: Report) -> bool {
         if matches!(report.state, State::Open) {
+            self.confirmed.insert(report.id);
             self.deduplicated.push(finding.severity);
             return false;
         }
@@ -478,6 +489,8 @@ pub(super) async fn load(
         let report = positioned_report(comment, &marker, stored);
 
         let next = Occurrence {
+            comment,
+            stored,
             has_host_line: comment.line.is_some(),
             marker,
             report,
@@ -490,6 +503,11 @@ pub(super) async fn load(
     let mut current: Vec<_> = active.reports.into_values().collect();
     current.sort_unstable_by_key(|occurrence| Reverse(occurrence.report.id));
     for occurrence in current {
+        if matches!(occurrence.report.state, State::Open)
+            && occurrence.comment.in_reply_to.is_none()
+        {
+            history.open.push(later::Open::from(&occurrence));
+        }
         index_report(&mut history, occurrence);
     }
     history
@@ -501,7 +519,7 @@ fn disposition(outcome: Option<&str>, content: &str) -> State {
     match outcome {
         Some("addressed") => State::Addressed,
         Some("dismissed_incorrect" | "dismissed_wont_fix") => State::Dismissed,
-        None if content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
+        _ if content.starts_with("\u{2705} **Addressed in ") => State::Addressed,
         _ => State::Open,
     }
 }

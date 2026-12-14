@@ -257,6 +257,48 @@ impl FindingStore for DynamoDbFindingStore {
         Ok(total)
     }
     #[inline]
+    async fn record_addressed(
+        &self,
+        key: &FindingKey,
+        source: EvaluationSource,
+        at: i64,
+        prior_final_head: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let pr = &key.pr;
+        self.edit(pr, Some(key), |rows| {
+            if observation(rows, pr, key.review_id).is_some_and(|obs| {
+                obs.state == "merged" || Some(obs.head.as_str()) != prior_final_head
+            }) {
+                return Ok(());
+            }
+            if let Some(entry) = posting(rows, pr, key) {
+                let row = &mut entry.row;
+                if row.outcome_source.as_deref() != Some("feedback")
+                    && row.pr_state_at_eval.as_deref() != Some("merged")
+                    && row.final_head_sha.as_deref() == prior_final_head
+                {
+                    row.final_head_sha = None;
+                    row.pr_state_at_eval = None;
+                    row.outcome_reason = None;
+                    row.outcome = "addressed".into();
+                    row.outcome_source = Some(
+                        match source {
+                            EvaluationSource::Deterministic => "deterministic",
+                            EvaluationSource::LlmJudge => "llm_judge",
+                            EvaluationSource::Skipped => "skipped",
+                        }
+                        .into(),
+                    );
+                    row.outcome_at = Some(at);
+                    advance(rows, pr);
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[inline]
     async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
         let pr = &key.pr;
         let sk = format!(

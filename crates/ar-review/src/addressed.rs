@@ -43,6 +43,8 @@ pub struct FileHunks {
     file_delta: bool,
     /// Individually bounded text evidence for the judge.
     hunks: Vec<JudgeHunk>,
+    /// A type change needs both its old and new sections.
+    replacement: bool,
     /// A deletion or path change affects every anchor in the file.
     whole_file: Option<Region>,
 }
@@ -128,7 +130,10 @@ impl FileHunks {
             .saturating_add(DEFAULT_CONTEXT);
         let mut relevant = String::new();
         for hunk in &self.hunks {
-            if finding.line_start == 0 || hunk.edits.range(first..=last).next().is_some() {
+            if self.replacement
+                || finding.line_start == 0
+                || hunk.edits.range(first..=last).next().is_some()
+            {
                 relevant.push_str(&hunk.text);
                 if relevant.len() >= HUNK_BYTES {
                     break;
@@ -139,6 +144,15 @@ impl FileHunks {
             hunks: crate::cap_diff(&relevant, HUNK_BYTES),
             finding,
         })
+    }
+
+    /// If the anchor disappeared outside the expected range, include other validated edits.
+    pub(crate) fn moved_item(&self, finding: Finding) -> Option<JudgeItem> {
+        let mut file_level = finding.clone();
+        file_level.line_start = 0;
+        let mut item = self.judge_item(file_level)?;
+        item.finding = finding;
+        Some(item)
     }
 
     /// Read Git headers only before the first hunk.
@@ -342,6 +356,14 @@ fn record_section(
     retain: &impl Fn(&str) -> bool,
 ) -> Option<()> {
     let path = extract_diff_path(section)?;
+    // A type change has a deletion and an addition at the same path.
+    // Even a truncated second section makes deterministic deletion unsafe.
+    let repeated = seen.contains_key(path.as_ref());
+    if repeated {
+        let replacement = files.entry(path.to_string()).or_default();
+        replacement.whole_file = Some(Region::Touched);
+        replacement.replacement = true;
+    }
     let counts = seen.entry(path.to_string()).or_default();
     complete_hunks(section, counts)?;
     let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
@@ -375,7 +397,7 @@ fn record_section(
     if change.file_delta && change.edits.is_empty() {
         change.whole_file.get_or_insert(Region::Touched);
     }
-    if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
+    if !repeated && (file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted)) {
         change.hunks = mem::take(&mut file.hunks);
         *file = change;
     }

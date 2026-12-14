@@ -228,11 +228,13 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
             2,
         )
         .await;
+        let addressed = format!("\u{2705} **Addressed in deadbeef**\n\n{BLOCKER}");
+        let body = if per_repository { &addressed } else { BLOCKER };
         let owned_root = thread(
             "owned",
             false,
             &connection(
-                vec![comment("root", "Bot", 77, BLOCKER, None)],
+                vec![comment("root", "Bot", 77, body, None)],
                 2,
                 Some("reply"),
             ),
@@ -255,7 +257,7 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
         let mut expected = OwnedReviewThread::new(
             "owned".into(),
             "src/lib.rs".into(),
-            BLOCKER.into(),
+            body.into(),
             vec!["Fixed the condition".into()],
         );
         expected.anchor = Some(if per_repository {

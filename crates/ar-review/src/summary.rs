@@ -80,7 +80,7 @@ pub(crate) fn bounded_review(body: &mut String, limit: usize) {
 )]
 pub(crate) fn render(
     output: &ReviewOutput,
-    verdict: &str,
+    (verdict, since): (&str, &str),
     profile: &str,
     suppressed: &Suppressed,
     mapped: MappedFindings,
@@ -90,5 +90,5 @@ pub(crate) fn render(
     let mut preamble = format!("{verdict}\n\nReview profile: {profile}");
     suppressed.append_summary(&mut preamble);
     let prefix = format!("{SUMMARY_MARKER}\n\n{notice}");
-    render_body(output, &preamble, mapped, &prefix, footer)
+    render_body(output, &preamble, mapped, &prefix, footer, since)
 }

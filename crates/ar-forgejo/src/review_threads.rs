@@ -72,9 +72,7 @@ struct CommentRow {
 impl CommentRow {
     /// Only bot-authored blocking findings may be reconciled.
     fn is_owned_blocker(&self, actor: i64) -> bool {
-        self.user.id == actor
-            // Covers both the historical label and the current `(blocking)` form.
-            && self.body.starts_with("\u{1f534} **Error:** ")
+        self.user.id == actor && OwnedReviewThread::is_blocker(&self.body)
     }
 
     /// Treat only explicit null or a valid resolver as evidence of state.

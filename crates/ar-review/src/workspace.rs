@@ -8,6 +8,7 @@
 use crate::config::GuidelineFiles;
 use crate::error::ReviewError;
 use crate::guidelines::{candidates, select_guidelines, BaseTree, GuidelineSource};
+use alloc::borrow::Cow;
 use ar_forge::ChangedFile;
 use ar_prompts::{GuidelineBlocks, GuidelineStatus};
 use core::time::Duration;
@@ -452,6 +453,30 @@ impl PreparedWorkspace {
                 && edit.added == original_edit.removed
         })?;
         (inverse.body.len() <= 8000).then(|| inverse.body.to_owned())
+    }
+
+    /// A rewrite can leave the incremental merge base behind the reviewed
+    /// tree. Reuse a matching increment or compare the two trees directly.
+    pub(crate) async fn later_diff<'diff>(
+        &self,
+        previous: &str,
+        head: &str,
+        increment: Option<&'diff str>,
+    ) -> Option<Cow<'diff, str>> {
+        if self.head_sha != head || !is_valid_git_sha(previous) {
+            return None;
+        }
+        if self.incremental_base.as_deref().ok() == Some(previous) {
+            if let Some(diff) = increment {
+                return Some(diff.into());
+            }
+        }
+        let attributes = self.comparison_base()?;
+        let direct = self
+            .diff_to_head(previous, attributes, LOCAL_DIFF_MAX_BYTES)
+            .await
+            .ok()?;
+        Some(direct.text.into())
     }
 
     /// The merge base of the pull request's base and head commits, when
