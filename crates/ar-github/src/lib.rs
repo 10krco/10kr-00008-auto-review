@@ -578,6 +578,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
         repo: &str,
         pr_number: u64,
         comment_id: u64,
+        _review_id: Option<u64>,
     ) -> Result<(), ar_forge::HostError> {
         let token = &self.installation_token;
         let threads = crate::review_threads::ThreadClient::new(&self.client);

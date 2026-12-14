@@ -546,7 +546,8 @@ pub trait ReviewHost: Send + Sync {
         ))
     }
 
-    /// Resolve by root comment id only after verifying authenticated ownership.
+    /// Resolve an addressed comment's conversation only after verifying bot ownership
+    /// of the root. Supply the enclosing review id when known to scope the lookup.
     #[inline]
     async fn resolve_review_thread(
         &self,
@@ -554,6 +555,7 @@ pub trait ReviewHost: Send + Sync {
         _repo: &str,
         _pr_number: u64,
         _comment_id: u64,
+        _review_id: Option<u64>,
     ) -> Result<(), HostError> {
         Err(HostError::new("review thread resolution is unavailable"))
     }

@@ -3,6 +3,7 @@
 use super::{decode_json_response, host_error, Client, PAGINATION_MAX_PAGES, PAGINATION_PAGE_SIZE};
 use alloc::collections::BTreeMap;
 use ar_forge::{HostError, OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
+use core::iter::once;
 use core::time::Duration;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -205,11 +206,14 @@ async fn unresolved(
     client: &Client,
     pull: &str,
     actor: i64,
-    addressed: Option<u64>,
+    addressed: Option<(u64, Option<u64>)>,
 ) -> Result<Vec<Thread>, HostError> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     for review in strict_reviews(client, pull).await? {
+        if matches!(addressed, Some((_, Some(id))) if id != review.id) {
+            continue;
+        }
         let url = client
             .url(&format!("{pull}/reviews/{}/comments", review.id))
             .map_err(|error| host_error(&error))?;
@@ -229,7 +233,14 @@ async fn unresolved(
                 "incomplete Forgejo per-review comment snapshot",
             ));
         }
-        collect_owned_roots(&review, comments, actor, addressed, &mut seen, &mut result)?;
+        collect_owned_roots(
+            &review,
+            comments,
+            actor,
+            addressed.map(|(id, _)| id),
+            &mut seen,
+            &mut result,
+        )?;
     }
     Ok(result)
 }
@@ -272,11 +283,17 @@ fn collect_owned_roots(
         let selected = match addressed {
             None => root.is_owned_blocker(actor),
             Some(id) => {
-                root.id == id
-                    && root.user.id == actor
-                    && !ordered.as_slice().iter().any(|other| {
-                        other.user.id == actor && !other.body.starts_with("\u{2705} Addressed in ")
-                    })
+                let members = once(&root).chain(ordered.as_slice());
+                root.user.id == actor
+                    && members
+                        .clone()
+                        .any(|row| row.id == id && row.user.id == actor)
+                    && members
+                        .filter(|row| row.user.id == actor && row.id != id)
+                        .all(|row| {
+                            row.body.starts_with("\u{2705} Addressed in ")
+                                || row.body.starts_with("\u{2705} **Addressed in ")
+                        })
             }
         };
         if selected && !root.is_resolved()? {
@@ -372,16 +389,15 @@ pub(super) async fn resolve_addressed(
     repo: &str,
     pr: u64,
     id: u64,
+    review_id: Option<u64>,
 ) -> Result<(), HostError> {
     let actor = checked_actor(client).await?;
     let pull = format!("repos/{owner}/{repo}/pulls/{pr}");
-    let current = unresolved(client, &pull, actor, Some(id))
+    let current = unresolved(client, &pull, actor, Some((id, review_id)))
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| {
-            HostError::new("Forgejo could not confirm a single unresolved bot finding")
-        })?;
+        .ok_or_else(|| HostError::new("Forgejo could not confirm a fully addressed bot thread"))?;
     resolve_root(client, owner, repo, &current.root).await
 }
 

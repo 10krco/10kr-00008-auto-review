@@ -20,7 +20,7 @@ const THREAD_QUERIES: &str = "
                         id isResolved viewerCanResolve isOutdated path line diffSide startLine originalStartLine
                         comments(first: 1) {
                             ...CommentPage
-                            nodes { databaseId originalCommit { oid } originalLine path }
+                            nodes { databaseId: fullDatabaseId originalCommit { oid } originalLine path }
                         }
                     }
                     pageInfo { hasNextPage endCursor }
@@ -72,7 +72,7 @@ struct Comment {
     /// Comment body as published on GitHub.
     body: String,
     /// REST id of the first comment, used for addressed finding lookup.
-    database_id: Option<u64>,
+    database_id: Option<Value>,
     /// Opaque GraphQL comment ID.
     id: String,
     /// Commit associated with the comment at creation.
@@ -87,6 +87,12 @@ struct Comment {
 }
 
 impl Comment {
+    /// GitHub serializes `BigInt` as a decimal string. Accept integer JSON too.
+    fn comment_id(&self) -> Option<u64> {
+        let id = self.database_id.as_ref()?;
+        id.as_u64().or_else(|| id.as_str()?.parse().ok())
+    }
+
     /// Use only matching root coordinates on the head side. GitHub supplies
     /// the side on the thread, but no historical comparison base for LEFT.
     fn historical_anchor(
@@ -355,7 +361,7 @@ impl<'client> ThreadClient<'client> {
                 thread.viewer_can_resolve == Some(true)
                     && thread.comments.nodes.first().is_some_and(|root| {
                         root.reply_to.is_none()
-                            && root.database_id == Some(comment_id)
+                            && root.comment_id() == Some(comment_id)
                             && root.author.as_ref().is_some_and(|author| {
                                 author.kind == "Bot" && author.database_id == Some(bot_id)
                             })

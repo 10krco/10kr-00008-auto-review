@@ -1560,8 +1560,9 @@ impl ar_forge::ReviewHost for Client {
         repo: &str,
         pr_number: u64,
         comment_id: u64,
+        review_id: Option<u64>,
     ) -> Result<(), ar_forge::HostError> {
-        review_threads::resolve_addressed(self, owner, repo, pr_number, comment_id).await
+        review_threads::resolve_addressed(self, owner, repo, pr_number, comment_id, review_id).await
     }
 
     #[inline]

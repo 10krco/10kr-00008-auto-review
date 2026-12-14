@@ -307,10 +307,11 @@ impl ReviewHost for PublicationHost<'_> {
         repo: &str,
         pr_number: u64,
         comment_id: u64,
+        review_id: Option<u64>,
     ) -> Result<(), HostError> {
         self.check(owner, repo, pr_number).await?;
         self.host
-            .resolve_review_thread(owner, repo, pr_number, comment_id)
+            .resolve_review_thread(owner, repo, pr_number, comment_id, review_id)
             .await
     }
 

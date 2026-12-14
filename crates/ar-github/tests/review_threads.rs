@@ -56,7 +56,11 @@ async fn graphql(
                     && body
                         .get("query")
                         .and_then(Value::as_str)
-                        .is_some_and(|query| query.contains(operation))
+                        .is_some_and(|query| {
+                            query.contains(operation)
+                                && (operation != "query ReviewThreads"
+                                    || query.contains("databaseId: fullDatabaseId"))
+                        })
                     && body.get("variables") == Some(&variables)
             })
         })
@@ -713,7 +717,11 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             (12, "Bot", 77, true, false, None),
         ] {
             let mut root = comment("root", kind, account, "advisory", parent);
-            root["databaseId"] = json!(id);
+            root["databaseId"] = if id == 12 && per_repository {
+                json!("4904597513")
+            } else {
+                json!(id)
+            };
             let mut row = thread(
                 &format!("thread-{id}"),
                 resolved,
@@ -744,12 +752,14 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             .mount(&server)
             .await;
         for id in [8, 9, 10, 11, 13] {
-            host.resolve_review_thread("o", "r", 5, id)
+            host.resolve_review_thread("o", "r", 5, id, None)
                 .await
                 .err()
                 .ok_or("unexpected success")?;
         }
-        host.resolve_review_thread("o", "r", 5, 12).await?;
+        let target = if per_repository { 4_904_597_513 } else { 12 };
+        host.resolve_review_thread("o", "r", 5, target, None)
+            .await?;
         server.verify().await;
     }
     Ok(())

@@ -18,6 +18,48 @@ mod tests {
     const RESOLVE: &str = "/api/v1/repos/acme/demo/pulls/comments/10/resolve";
     const FINDING: &str = "\u{1f534} **Error:** (blocking) Unchecked index";
     #[tokio::test]
+    async fn addressed_advisory_requires_every_finding_on_a_shared_bot_thread() {
+        let edited = "\u{2705} **Addressed in deadbeef**\n\nadvisory";
+        for (id, author, first, second, allowed) in [
+            (10, 42, edited, "advisory", false),
+            (11, 42, "advisory", edited, false),
+            (11, 51, edited, edited, false),
+            (10, 42, edited, edited, true),
+            (11, 42, edited, edited, true),
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42,"login":"actual-bot"})).await;
+            let mut note = root();
+            note["user"]["id"] = json!(author);
+            note["body"] = json!(first);
+            let mut other = comment(1, 11, 42, 8, "2026-11-20T00:00:01Z");
+            other["body"] = json!(second);
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "1")
+                    .set_body_json(json!([{"id":1,"comments_count":2}])),
+            )
+            .await;
+            review_comments(&server, 1, json!([note, other])).await;
+            note["resolver"] = json!({"id":42});
+            Mock::given(method("POST"))
+                .and(path(RESOLVE))
+                .respond_with(ResponseTemplate::new(200).set_body_json(note))
+                .expect(u64::from(allowed))
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client
+                    .resolve_review_thread("acme", "demo", 7, id, Some(1))
+                    .await
+                    .is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[tokio::test]
     #[expect(clippy::expect_used, reason = "public thread operation results")]
     async fn addressed_advisory_uses_only_v18_threads() {
         let body = "\u{2705} Addressed in deadbeef";
@@ -26,7 +68,7 @@ mod tests {
         v17.reply_to_review_comment("acme", "demo", 7, 10, body)
             .await
             .expect_err("no replies");
-        v17.resolve_review_thread("acme", "demo", 7, 10)
+        v17.resolve_review_thread("acme", "demo", 7, 10, Some(1))
             .await
             .expect_err("no resolution");
 
@@ -44,8 +86,8 @@ mod tests {
             &server,
             "1",
             ResponseTemplate::new(200)
-                .insert_header("x-total-count", "1")
-                .set_body_json(json!([{"id":1,"comments_count":2}])),
+                .insert_header("x-total-count", "2")
+                .set_body_json(json!([{"id":2,"comments_count":1},{"id":1,"comments_count":2}])),
         )
         .await;
         let mut reply = comment(1, 11, 42, 8, "2026-11-20T00:00:01Z");
@@ -63,7 +105,7 @@ mod tests {
             .await
             .expect("reply");
         client
-            .resolve_review_thread("acme", "demo", 7, 10)
+            .resolve_review_thread("acme", "demo", 7, 10, Some(1))
             .await
             .expect("resolve");
     }

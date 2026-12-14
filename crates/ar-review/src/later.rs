@@ -32,6 +32,8 @@ pub(super) struct Open {
     id: u64,
     /// Unambiguous durable posting.
     key: Option<FindingKey>,
+    /// Enclosing review for hosts that group comments by review.
+    review_id: Option<u64>,
 }
 
 /// Cache misses as well as successful reads for this assessment only.
@@ -73,6 +75,7 @@ impl From<&Occurrence<'_>> for Open {
             finding,
             head: prior.stored.map(|row| row.head_sha.clone()),
             id: prior.report.id,
+            review_id: prior.comment.review_id,
             key: prior.stored.map(|row| FindingKey {
                 pr: row.pr.clone(),
                 finding_id: marker.id.into(),
@@ -102,9 +105,15 @@ impl Open {
                 .map_err(|_error| "could not reply to addressed finding")?;
         }
         if capabilities.resolve_threads {
-            host.resolve_review_thread(args.owner, args.repo, args.pr_number, self.id)
-                .await
-                .map_err(|_error| "could not resolve addressed finding")?;
+            host.resolve_review_thread(
+                args.owner,
+                args.repo,
+                args.pr_number,
+                self.id,
+                self.review_id,
+            )
+            .await
+            .map_err(|_error| "could not resolve addressed finding")?;
         }
         Ok(())
     }

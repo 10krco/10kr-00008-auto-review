@@ -639,6 +639,7 @@ impl ar_review::ReviewHost for RecordingHost {
         _: &str,
         pr: u64,
         id: u64,
+        _review_id: Option<u64>,
     ) -> Result<(), ar_forge::HostError> {
         self.thread_actions
             .lock()

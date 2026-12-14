@@ -701,6 +701,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         repo: &str,
         pr_number: u64,
         comment_id: u64,
+        _review_id: Option<u64>,
     ) -> Result<(), ar_forge::HostError> {
         let (token, resolution_token) = self.thread_tokens(owner, repo).await?;
         let threads = crate::review_threads::ThreadClient::new(&self.client);
