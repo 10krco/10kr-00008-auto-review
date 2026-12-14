@@ -72,23 +72,17 @@ impl CandidateRejection {
 #[derive(Deserialize)]
 pub(crate) struct ReviewEdits {
     /// Description change, if present.
-    body: Option<PreviousValue>,
+    #[serde(default, deserialize_with = "changed_field")]
+    body: bool,
     /// Title change, if present.
-    title: Option<PreviousValue>,
-}
-
-/// Detect a changed field without reading its old value.
-#[derive(Deserialize)]
-struct PreviousValue {
-    /// GitHub can send a null previous body. Only field presence matters.
-    #[serde(rename = "from")]
-    _from: IgnoredAny,
+    #[serde(default, deserialize_with = "changed_field")]
+    title: bool,
 }
 
 impl ReviewEdits {
     /// Whether the delivery changes review context.
     pub(crate) const fn affects_review(&self) -> bool {
-        self.body.is_some() || self.title.is_some()
+        self.body || self.title
     }
 }
 
@@ -152,6 +146,14 @@ struct CiReviewRequest {
     /// Whether to force a review.
     #[serde(default)]
     force: bool,
+}
+
+/// GitHub identifies edits by key. Discard even a null or unfamiliar old value.
+fn changed_field<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// Top-level webhook handler.

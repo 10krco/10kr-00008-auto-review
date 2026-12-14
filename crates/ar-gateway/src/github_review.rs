@@ -123,6 +123,24 @@ struct Revision {
     sha: String,
 }
 
+impl Revision {
+    /// Only accept revisions that can be used in GitHub API paths.
+    fn is_valid(&self) -> bool {
+        is_safe_repo_path_segment(&self.owner)
+            && is_safe_repo_path_segment(&self.repo)
+            && valid_sha(&self.sha)
+    }
+
+    /// Identify the PR independently of its current head.
+    fn pr_key(&self) -> PrKey {
+        PrKey {
+            owner: self.owner.clone(),
+            pr_number: self.number,
+            repo: self.repo.clone(),
+        }
+    }
+}
+
 /// Result of checking readiness after a worker slot opens.
 enum Admission {
     /// The current job was handed to the worker.
@@ -177,11 +195,7 @@ async fn admit(
     let candidate = revision.clone();
     let admission_policy = policy.clone();
     let pending_force = Arc::clone(follow_up);
-    let key = PrKey {
-        owner: revision.owner.clone(),
-        pr_number: revision.number,
-        repo: revision.repo.clone(),
-    };
+    let key = revision.pr_key();
     github
         .dispatcher
         .dispatch_when_ready(
@@ -350,16 +364,31 @@ pub(crate) async fn schedule(
         number: evt.number,
         sha: evt.pull_request.head.sha,
     };
+    let metadata = (force
+        && evt.pull_request.state.as_deref() == Some("open")
+        && !evt.pull_request.draft
+        && !evt.pull_request.merged
+        && revision.is_valid())
+    .then(|| revision.pr_key());
     enqueue(
         Arc::clone(&state.metrics),
-        github,
+        github.clone(),
         revision,
         evt.installation.id,
         (force, retry),
         Instant::now(),
         duplicate,
     )
-    .await
+    .await?;
+    // A full queue leaves this delivery unclaimed for redelivery.
+    if let Some(job) = metadata {
+        github
+            .host
+            .remember_installation(&job.owner, &job.repo, evt.installation.id)
+            .await;
+        github.dispatcher.dispatch_metadata_recheck(job).await;
+    }
+    Ok(())
 }
 
 /// Resolve the current PR head off the HTTP path; comments do not name a review revision.
@@ -460,10 +489,7 @@ async fn enqueue(
     duplicate: impl Future<Output = bool>,
 ) -> Result<(), CandidateRejection> {
     let (force, retry) = intent;
-    if !is_safe_repo_path_segment(&revision.owner)
-        || !is_safe_repo_path_segment(&revision.repo)
-        || !valid_sha(&revision.sha)
-    {
+    if !revision.is_valid() {
         return CandidateRejection::check_duplicate(duplicate).await;
     }
     let pending_force = {
