@@ -684,12 +684,16 @@ async fn append_guideline(
     if entry.size > 64 * 1024 {
         return Ok(GuidelineStatus::TooLarge);
     }
-    if !blocks.can_fit_file(&entry.path, entry.size, nonce) {
+    // A scoped file's Markdown can be shorter than its header. Preflight
+    // only the fence here and let push_file budget the parsed body.
+    let scoped = entry.path.ends_with(".instructions.md");
+    let minimum = if scoped { 0 } else { entry.size };
+    if !blocks.can_fit_file(&entry.path, minimum, nonce) {
         return Ok(GuidelineStatus::OverBudget);
     }
     let bytes = git_stdout_in(root, &["cat-file", "blob", &entry.oid]).await?;
     let text = String::from_utf8_lossy(&bytes);
-    let body = if entry.path.ends_with(".instructions.md") {
+    let body = if scoped {
         match scoped_instructions(&text, changed) {
             Ok(body) => body,
             Err(reason) => return Ok(GuidelineStatus::Skipped(reason)),

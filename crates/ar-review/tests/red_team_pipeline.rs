@@ -4681,6 +4681,88 @@ async fn repeated_findings_normalize_single_line_legacy_ranges() {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    clippy::absolute_paths,
+    reason = "integration fixture setup must succeed"
+)]
+fn guideline_git(root: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout)
+        .expect("stdout")
+        .trim()
+        .to_owned()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::absolute_paths,
+    clippy::tests_outside_test_module,
+    reason = "integration fixture setup must succeed"
+)]
+async fn scoped_guideline_body_exactly_fits_after_stripping_header() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| guideline_git(root.path(), args);
+    git(&["init", "-b", "main"]);
+    let path = ".github/instructions/a.instructions.md";
+    let body = "Use UTC.\n";
+    std::fs::create_dir_all(root.path().join(".github/instructions")).expect("directory");
+    std::fs::write(
+        root.path().join(path),
+        format!("---\napplyTo: '**'\n---\n{body}"),
+    )
+    .expect("rule");
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let workspace = ar_review::workspace::prepare_with_guidelines(
+        &format!("file://{}", root.path().display()),
+        &git(&["rev-parse", "HEAD"]),
+        None,
+        None,
+        "main",
+        &ar_review::config::GuidelineFiles::default(),
+    )
+    .await
+    .expect("workspace");
+    let fence_len =
+        |name, text| fence_untrusted("guidelines", &[("path", name)], text, 8192, NONCE).len();
+    let mut blocks = GuidelineBlocks::default();
+    // Leave exactly one fenced rule in the fourth 8 KiB block.
+    let limit: usize = 8192;
+    let full = limit.saturating_sub(fence_len("padding", ""));
+    for length in [full, full, full, full.saturating_sub(fence_len(path, body))] {
+        assert_eq!(
+            blocks.push_file("padding", &"\n".repeat(length), NONCE),
+            ar_prompts::GuidelineStatus::Applied
+        );
+    }
+    assert!(
+        blocks.can_fit_file(path, body.len(), NONCE),
+        "body must fit"
+    );
+    workspace
+        .append_guidelines(&["app.ts".to_owned()], &mut blocks, NONCE)
+        .await;
+    assert!(
+        !blocks.can_fit_file(path, 0, NONCE),
+        "the matched rule should fill the remaining budget"
+    );
+}
+
 /// T3b: the checkout contains head-only guidance, while the base has multiple rules.
 #[tokio::test]
 #[expect(
@@ -4691,26 +4773,7 @@ async fn repeated_findings_normalize_single_line_legacy_ranges() {
 )]
 async fn head_only_guidelines_never_enter_the_prompt() {
     let root = tempfile::tempdir().expect("tempdir");
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(root.path())
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success());
-        String::from_utf8(output.stdout)
-            .expect("stdout")
-            .trim()
-            .to_owned()
-    };
+    let git = |args: &[&str]| guideline_git(root.path(), args);
     git(&["init", "-b", "main"]);
     for (path, body) in [
         ("REVIEW.md", "ROOT-REVIEW"),
