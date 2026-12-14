@@ -3318,14 +3318,25 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn metadata_recheck_preserves_the_block_until_the_comment_succeeds() {
+    async fn metadata_recheck_dismisses_before_comment_and_retries_interrupted_publication() {
         let job = job_at("head").pr_key();
         let history = Arc::new(InMemoryReviewHistory::new());
         history.record(&job, "head").await.unwrap();
-        for rejected in [true, false] {
+        for (prior, failure, rejected, submitted, success) in [
+            (
+                "REQUEST_CHANGES",
+                Some(StaleRequest::ResponseLost),
+                false,
+                false,
+                false,
+            ),
+            ("REQUEST_CHANGES", None, true, false, false),
+            ("DISMISSED", None, false, true, true),
+        ] {
             let host = Arc::new(RecordingReviewHost {
+                stale_request: failure,
                 reject_review: rejected,
-                ..metadata_host("REQUEST_CHANGES", 0, "")
+                ..metadata_host(prior, 0, "")
             });
             let dispatcher = InlineDispatcher::new_with_host(
                 Arc::<RecordingReviewHost>::clone(&host),
@@ -3338,8 +3349,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             )
             .with_history(Arc::<InMemoryReviewHistory>::clone(&history));
             dispatcher.dispatch_metadata_recheck(job.clone()).await;
-            assert_eq!(host.dismissals.lock().unwrap().is_empty(), rejected);
-            assert_eq!(host.status_requests.lock().unwrap().is_empty(), rejected);
+            assert_eq!(!host.review_requests.lock().unwrap().is_empty(), submitted);
+            assert_eq!(
+                host.dismissals.lock().unwrap().is_empty(),
+                prior == "DISMISSED"
+            );
+            assert_eq!(!host.status_requests.lock().unwrap().is_empty(), success);
         }
     }
 

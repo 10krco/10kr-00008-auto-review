@@ -1376,10 +1376,7 @@ pub async fn review_pull_request_with_increment(
 
 /// Active change requests take precedence. A newer comment can follow an
 /// approval on a previous head, for example after a change to shadow mode.
-fn metadata_baseline<'reviews>(
-    reviews: &'reviews mut Vec<PullReviewSummary>,
-    bot: &str,
-) -> Option<&'reviews PullReviewSummary> {
+fn metadata_baseline(reviews: &mut Vec<PullReviewSummary>, bot: &str) -> Option<PullReviewSummary> {
     // Chat also submits COMMENT reviews, for example autofix suggestions.
     // Only a policy verdict can supersede the evidence from a full review.
     reviews.retain(|review| {
@@ -1391,9 +1388,20 @@ fn metadata_baseline<'reviews>(
                 line.starts_with("**") && line.contains("** \u{2014} Blocking findings: ")
             })
     });
-    let baseline = submission_baseline(reviews, bot)?;
+    let Some(baseline) = submission_baseline(reviews, bot) else {
+        // A successful dismissal may have been followed by a lost response
+        // or a rejected comment. Reuse the receipt only for a metadata-only
+        // request. Never dismiss it again or treat it as a live decision.
+        let mut previous = latest_bot_review(reviews, bot)?;
+        if !previous.state.eq_ignore_ascii_case("DISMISSED") {
+            return None;
+        }
+        previous.dismissed = true;
+        "REQUEST_CHANGES".clone_into(&mut previous.state);
+        return Some(previous);
+    };
     if !baseline.state.eq_ignore_ascii_case("APPROVED") {
-        return Some(baseline);
+        return Some(baseline.clone());
     }
     reviews
         .iter()
@@ -1405,6 +1413,7 @@ fn metadata_baseline<'reviews>(
         })
         .max_by_key(|review| review.id)
         .or(Some(baseline))
+        .cloned()
 }
 
 /// Preserve the full review below the updated verdict.
@@ -1451,7 +1460,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     if prior.commit_id.as_deref() != Some(args.head_sha) {
         return Ok(None);
     }
-    let state = bot_review_state(host, owner, repo, pr, prior).await;
+    let state = bot_review_state(host, owner, repo, pr, &prior).await;
     if state.has_error_findings
         || (state.metadata_failed
             && recommendation_paragraph(&prior.body).is_some_and(|value| {
@@ -1476,7 +1485,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
         MetadataVerdict::Unavailable => return Ok(None),
     };
     let failed = blocker.is_some();
-    if failed == state.metadata_failed && !prior.body.contains(RECHECK) {
+    if failed == state.metadata_failed && (prior.dismissed || !prior.body.contains(RECHECK)) {
         return Ok(None);
     }
     let guard = publication_lock(&args).lock_owned().await;
@@ -1484,6 +1493,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     if metadata_baseline(&mut current, &bot).is_none_or(|review| {
         review.id != prior.id
             || review.state != prior.state
+            || review.dismissed != prior.dismissed
             || review.body != prior.body
             || review.commit_id != prior.commit_id
     }) || !host
@@ -1523,7 +1533,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let decision = publish_metadata(
         &args,
         &bot,
-        prior,
+        &prior,
         policy.mode,
         selected,
         &mut request,
@@ -1534,9 +1544,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     Ok(decision)
 }
 
-/// Write the passing receipt before dismissing. If publication fails the
-/// change request is still active. If dismissal succeeds the receipt is
-/// already available to a retry, even after a lost response.
+/// Confirm dismissal before publishing a non-blocking comment (ADR-0030).
 async fn publish_metadata(
     args: &ReviewArgs<'_>,
     bot: &str,
@@ -1547,19 +1555,16 @@ async fn publish_metadata(
     blocker: Option<&PrMetadataValidation>,
 ) -> Result<Option<Decision>, ReviewError> {
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
-    request.body = review_verdict(&request.body, None, blocker);
-    args.host.create_review(owner, repo, pr, request).await?;
-    if request.event == ReviewEvent::Comment {
+    if !prior.dismissed {
         let (resolved, confirmed) =
             clear_request(args, (bot, Some(prior)), mode, decision, request).await;
         if !confirmed {
             return Ok(None);
         }
         decision = resolved;
-        if request.event == ReviewEvent::Approved {
-            args.host.create_review(owner, repo, pr, request).await?;
-        }
     }
+    request.body = review_verdict(&request.body, None, blocker);
+    args.host.create_review(owner, repo, pr, request).await?;
     refresh_summary(args, bot, &request.body).await;
     Ok(Some(decision))
 }
