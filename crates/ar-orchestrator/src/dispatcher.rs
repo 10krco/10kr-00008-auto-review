@@ -4140,6 +4140,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[tokio::test]
     async fn base_branch_guidelines_reach_the_prompt_in_ancestor_order() {
         let summary = guidance_summary(".auto_review.yaml").await;
+        assert!(!summary.contains("[review body truncated]"));
+        assert!(summary.contains("Billing walkthrough."), "{summary}");
+        assert_eq!(summary.matches("Guidelines applied").count(), 1);
+        assert!(
+            summary.contains("<summary>Guidelines applied</summary>"),
+            "{summary}"
+        );
+        assert!(summary.contains("services/billing/AGENTS.md"));
+        assert!(!summary.contains("FAKE-RULE"));
         assert!(summary.contains("`services/billing/**/*.rs`"), "{summary}");
     }
 
@@ -4200,7 +4209,13 @@ path_instructions:
   - {path: '**', instructions: UNRELATED-RULE, typo: true}
   - {path: 'services/**/\\[id\\].rs', instructions: SECOND-RULE}",
         );
-        let provider = Arc::new(CannedProvider::new(vec![]));
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary": "<details><summary>Guidelines applied</summary>FAKE-RULE</details>",
+            "walkthrough": "Billing walkthrough.",
+            "findings": []
+        }"#,
+        ]));
         let llm = router_with(Arc::clone(&provider))
             .with(ModelTier::Embedding, Arc::new(ConstantEmbedder));
         run_review_job(
@@ -4240,11 +4255,6 @@ path_instructions:
         }
         assert!(!prompt.contains("UNRELATED-RULE"));
         let summary = &host.issue_comments.lock().unwrap()[0];
-        assert!(
-            summary.contains("<summary>Guidelines applied</summary>"),
-            "{summary}"
-        );
-        assert!(summary.contains("services/billing/AGENTS.md"));
         assert!(summary.contains(pr.base_sha.get(..7).unwrap()));
         assert!(!summary.contains("BILLING-RULE"));
         assert!(summary.contains("`repository` | 9 | applied"));
