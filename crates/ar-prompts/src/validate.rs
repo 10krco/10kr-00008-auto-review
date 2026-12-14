@@ -106,6 +106,23 @@ mod tests {
     use crate::types::FindingCategory;
 
     #[test]
+    #[expect(clippy::expect_used, reason = "valid planning fields must parse")]
+    fn preserves_review_effort_and_reason() {
+        let json = r#"{
+            "summary": "ok",
+            "review_effort": 4,
+            "review_effort_reason": "Multiple migrations",
+            "findings": []
+        }"#;
+        let out = validate_review_output(json).expect("valid review");
+        assert_eq!(out.review_effort, Some(4));
+        assert_eq!(
+            out.review_effort_reason.as_deref(),
+            Some("Multiple migrations")
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::expect_used,
         reason = "expect_err is the assertion that non-JSON input is rejected"

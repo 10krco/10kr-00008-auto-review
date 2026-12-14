@@ -857,6 +857,7 @@ fn review_effort_is_advisory_and_requires_a_valid_pair() -> Result<(), Box<dyn E
         json!("a".repeat(121)),
         json!("Small change\nNeeds domain review"),
         json!("Small\rchange"),
+        json!("\0"),
         json!("Small\u{2028}change"),
     ] {
         assert_eq!(render(json!(3), reason)?.body, baseline.body);

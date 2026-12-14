@@ -809,14 +809,16 @@ pub(super) fn render_body(
         (out.review_effort, out.review_effort_reason.as_deref())
     {
         if reason.chars().count() <= 120
-            && !reason.trim().is_empty()
             && !reason.contains([
                 '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
             ])
         {
-            let explanation = overflow_cell(reason.trim());
+            let escaped = overflow_cell(reason);
+            let explanation = escaped.trim();
             let line = format!("\n\nEstimated review effort: {score}/5 \u{2014} {explanation}");
-            if line.len().saturating_add(64) <= limit.saturating_sub(body.len()) {
+            if !explanation.is_empty()
+                && line.len().saturating_add(64) <= limit.saturating_sub(body.len())
+            {
                 body.push_str(&line);
             }
         }
