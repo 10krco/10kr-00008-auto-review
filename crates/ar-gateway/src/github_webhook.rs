@@ -587,6 +587,7 @@ mod tests {
     const PR_NUMBER: u64 = 42;
     const REVIEW_PARENT_ID: u64 = 123;
     struct RecordingDispatcher {
+        metadata: Mutex<Vec<PrKey>>,
         seen: Mutex<Vec<ReviewJob>>,
     }
 
@@ -601,6 +602,7 @@ mod tests {
 
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                metadata: Mutex::new(Vec::new()),
                 seen: Mutex::new(Vec::new()),
             })
         }
@@ -614,6 +616,11 @@ mod tests {
         )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
+        }
+
+        #[expect(clippy::unwrap_used, reason = "Test recorder lock must be available")]
+        async fn dispatch_metadata_recheck(&self, job: PrKey) {
+            self.metadata.lock().unwrap().push(job);
         }
     }
 
@@ -1326,6 +1333,93 @@ mod tests {
                 }
                 rx.try_recv().unwrap_err();
             }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "The signed GitHub fixture must succeed")]
+    async fn signed_github_metadata_edit_rechecks_once_and_remembers_installation() {
+        use serde_json::json;
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let secret = hex::encode(bytes);
+        let edit = json!({
+            "action": "edited",
+            "number": PR_NUMBER,
+            "repository": {"name":"r", "full_name":"o/r", "owner":{"login":"o"}},
+            "pull_request": {"state":"open", "draft":false, "merged":false, "head":{"sha":"deadbeef"}},
+            "installation": {"id":INSTALLATION_ID},
+            "sender": {"login":"alice", "type":"User"},
+            "changes": {"title":{"from":"old"}}
+        });
+        for (field, value, eligible) in [
+            ("/changes", json!({"title":{"from":"old"}}), true),
+            ("/changes", json!({"body":{}}), true),
+            ("/changes", json!({"title":null,"body":false}), true),
+            ("/changes", json!({"base":{"ref":{"from":"main"}}}), false),
+            ("/changes", json!(null), false),
+            ("/sender/type", json!("Bot"), false),
+            ("/sender/login", json!("Auto-Review[bot]"), false),
+            ("/sender", json!(null), false),
+            ("/pull_request/state", json!("closed"), false),
+            ("/pull_request/state", json!(null), false),
+            ("/pull_request/draft", json!(true), false),
+            ("/pull_request/merged", json!(true), false),
+            ("/action", json!("opened"), false),
+            ("/action", json!("assigned"), false),
+        ] {
+            let mut payload = edit.clone();
+            *payload.pointer_mut(field).unwrap() = value;
+            let body = payload.to_string();
+            let recorder = RecordingDispatcher::new();
+            let host = app_host(&github.uri());
+            let deps = GitHubDeps::new(
+                secret.as_str(),
+                Arc::clone(&host),
+                Arc::<RecordingDispatcher>::clone(&recorder),
+            )
+            .with_bot_identity("auto-review[bot]", "auto-review");
+            let app = build_router(
+                AppState::new("unused", Arc::new(NoOpDispatcher))
+                    .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                    .with_github(deps.clone()),
+            );
+            let post = || {
+                app.clone().oneshot(github_request(
+                    "pull_request",
+                    body.as_bytes(),
+                    Some(&sign(&secret, body.as_bytes())),
+                ))
+            };
+            if eligible {
+                deps.review_candidates.set_candidate_queue_full(true).await;
+                assert_eq!(
+                    post().await.unwrap().status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert!(recorder.metadata.lock().unwrap().is_empty());
+                deps.review_candidates.set_candidate_queue_full(false).await;
+            }
+            for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+                assert_eq!(post().await.unwrap().status(), status, "{body}");
+                let expected = eligible.then(|| PrKey {
+                    owner: "o".into(),
+                    repo: "r".into(),
+                    pr_number: PR_NUMBER,
+                });
+                assert_eq!(
+                    recorder.metadata.lock().unwrap().as_slice(),
+                    expected.as_slice(),
+                    "{body}"
+                );
+            }
+            if eligible {
+                let _token = host.installation_token_for("o", "r").await.unwrap();
+            }
+            wait_for_watch_exit(&deps).await;
         }
     }
 

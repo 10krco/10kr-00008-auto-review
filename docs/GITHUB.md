@@ -151,6 +151,12 @@ admission policy. Bot comments do not trigger another review. Comments addressed
 to the bot continue through the chat command path. No review-specific workflow
 or repository secret is needed, including for fork PRs.
 
+When a person edits the title or description of an open, non-draft PR, the
+App also rechecks enabled metadata rules if it has already reviewed the
+current commit. Without the *Pull request* event subscription, GitHub does
+not send those edits. Comment `@auto-review re-review` to request a fresh
+review after editing (requires *Issue comment* events).
+
 To review drafts or wait for particular CI jobs, add either option to
 `.auto_review.yaml` on the PR's **base branch**:
 
