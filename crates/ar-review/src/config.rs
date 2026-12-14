@@ -9,6 +9,7 @@
 use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
 use ar_prompts::{FindingCategory, ReviewSeverity};
+use globset::{Glob, GlobBuilder};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ignored_paths",
     "pr_metadata_check",
     "override_approvers",
+    "path_instructions",
     "review",
 ];
 
@@ -39,6 +41,11 @@ const KNOWN_APPROVAL_KEYS: &[&str] = &[
     "max_finding_severity",
     "mode",
 ];
+
+/// Supported fields of a path-scoped guideline.
+const KNOWN_PATH_INSTRUCTION_KEYS: &[&str] = &["instructions", "path"];
+/// Runtime considers only the first 50 entries, including invalid ones.
+const MAX_PATH_INSTRUCTIONS: usize = 50;
 
 /// Allow-list of the keys inside a `pr_metadata_check` mapping.
 const KNOWN_PR_METADATA_CHECK_KEYS: &[&str] = &["enabled", "checks", "additional_rules"];
@@ -54,6 +61,48 @@ const KNOWN_REVIEW_KEYS: &[&str] = &[
     "severity_floor",
     "suppress_categories",
 ];
+
+/// One base-branch rule before glob compilation.
+#[derive(Deserialize, Serialize)]
+struct PathInstruction {
+    /// Guidance for matched files.
+    instructions: String,
+    /// Repository-relative glob.
+    path: String,
+}
+
+impl PathInstruction {
+    /// Validate one entry independently so a typo cannot discard adjacent rules.
+    fn decode(value: &serde_yaml::Value) -> Result<(Glob, String), serde_yaml::Error> {
+        let mapping = value
+            .as_mapping()
+            .ok_or_else(|| serde_yaml::Error::custom("expected a mapping"))?;
+        for key in mapping.keys() {
+            let field = key
+                .as_str()
+                .ok_or_else(|| serde_yaml::Error::custom("expected a string key"))?;
+            if !KNOWN_PATH_INSTRUCTION_KEYS.contains(&field) {
+                return Err(serde_yaml::Error::unknown_field(
+                    field,
+                    KNOWN_PATH_INSTRUCTION_KEYS,
+                ));
+            }
+        }
+        let rule: Self = serde_yaml::from_value(value.clone())?;
+        if rule.path.trim().is_empty() {
+            return Err(serde_yaml::Error::custom("path must be a nonempty glob"));
+        }
+        if rule.instructions.len() > 4096 {
+            return Err(serde_yaml::Error::custom("instructions exceed 4 KiB"));
+        }
+        let pattern = GlobBuilder::new(&rule.path)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()
+            .map_err(serde_yaml::Error::custom)?;
+        Ok((pattern, rule.instructions))
+    }
+}
 
 /// Named baseline for repository review settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +134,9 @@ pub struct ReviewSettings {
     /// Maximum number of new inline conversations per review.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     max_inline_comments: Option<usize>,
+    /// Runtime rules resolved from the top-level key, independent of the review mapping.
+    #[serde(skip)]
+    path_instructions: Vec<(Glob, String)>,
     /// Defaults for all omitted keys.
     profile: Profile,
     /// Explicit repository floor.
@@ -101,6 +153,26 @@ impl ReviewSettings {
     /// Enable prompts by default on both hosts.
     pub(crate) fn agent_prompts(&self) -> bool {
         self.agent_prompts.unwrap_or(true)
+    }
+
+    /// Yield each matching rule once, in declaration order.
+    pub(crate) fn matching_instructions<'review>(
+        &'review self,
+        files: &'review [String],
+    ) -> impl Iterator<Item = (&'review str, &'review str)> {
+        self.path_instructions.iter().filter_map(move |rule| {
+            let matcher = globset::GlobSetBuilder::new()
+                .add(rule.0.clone())
+                .build()
+                .map_err(|_error| {
+                    tracing::warn!("ignoring path instruction that failed to compile");
+                })
+                .ok()?;
+            files
+                .iter()
+                .any(|file| matcher.is_match(file))
+                .then_some((rule.0.glob(), rule.1.as_str()))
+        })
     }
 
     /// Repository selection before resolving profile defaults.
@@ -209,6 +281,10 @@ pub struct RepoConfig {
     /// An empty list disables overrides. Matching is case-insensitive.
     #[serde(default)]
     pub override_approvers: Vec<String>,
+
+    /// Keep malformed entries isolated from the other repository settings.
+    #[serde(default = "empty_path_instructions")]
+    path_instructions: serde_yaml::Value,
 
     /// Decode separately so invalid categories cannot reset admission controls.
     #[serde(default)]
@@ -369,6 +445,29 @@ impl RepoConfig {
             .any(|approver| approver.eq_ignore_ascii_case(login))
     }
 
+    /// Decode only the bounded prefix, logging entry positions without rule contents.
+    fn path_rules(&self) -> Vec<(Glob, String)> {
+        let Some(entries) = self.path_instructions.as_sequence() else {
+            tracing::warn!("ignoring path_instructions, expected a list");
+            return Vec::new();
+        };
+        if entries.len() > MAX_PATH_INSTRUCTIONS {
+            tracing::warn!("ignoring path_instructions after the first 50 entries");
+        }
+        entries
+            .iter()
+            .take(MAX_PATH_INSTRUCTIONS)
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                PathInstruction::decode(entry)
+                    .map_err(|_error| {
+                        tracing::warn!(index, "ignoring invalid path_instructions entry");
+                    })
+                    .ok()
+            })
+            .collect()
+    }
+
     /// Resolve the runtime policy independently of other base-branch settings.
     #[inline]
     #[must_use = "the caller applies the policy during review"]
@@ -393,6 +492,7 @@ impl RepoConfig {
                 tracing::warn!("invalid review settings, using default review settings");
                 ReviewSettings::default()
             });
+        settings.path_instructions = self.path_rules();
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
                 tracing::warn!(
@@ -420,6 +520,7 @@ impl Default for RepoConfig {
             ignored_paths: Vec::new(),
             pr_metadata_check: PrMetadataCheck::default(),
             override_approvers: Vec::new(),
+            path_instructions: empty_path_instructions(),
             review: serde_yaml::Value::Null,
         }
     }
@@ -589,6 +690,11 @@ where
     T::deserialize(decoder).map(Some)
 }
 
+/// Missing path guidance selects no rules. Explicit null is invalid.
+fn empty_path_instructions() -> serde_yaml::Value {
+    serde_yaml::Value::Sequence(Vec::new())
+}
+
 /// Parse a `.auto_review.yaml` body into a [`RepoConfig`], surfacing
 /// errors verbatim. Used by the `auto_review validate-config` CLI
 /// subcommand; the runtime loader
@@ -611,6 +717,20 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     config.approval()?;
     config.decode_review()?;
     config.guideline_files()?;
+    let entries = config
+        .path_instructions
+        .as_sequence()
+        .ok_or_else(|| serde_yaml::Error::custom("path_instructions must be a list"))?;
+    if entries.len() > MAX_PATH_INSTRUCTIONS {
+        return Err(serde_yaml::Error::custom(
+            "path_instructions allows at most 50 entries",
+        ));
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        PathInstruction::decode(entry).map_err(|error| {
+            serde_yaml::Error::custom(format!("path_instructions[{index}]: {error}"))
+        })?;
+    }
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)
@@ -931,6 +1051,18 @@ ignored_paths:
             serialised, allowed,
             "RepoConfig fields and KNOWN_KEYS allow-list have drifted"
         );
+        let instruction = serde_yaml::to_value(PathInstruction {
+            path: "**".into(),
+            instructions: "Check".into(),
+        })
+        .unwrap();
+        let keys: alloc::collections::BTreeSet<_> = instruction
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(keys, KNOWN_PATH_INSTRUCTION_KEYS.iter().copied().collect());
     }
 
     #[test]

@@ -78,6 +78,12 @@ guidelines: |
   Forbid `unwrap()` and `expect()` outside `#[cfg(test)]` modules.
   Reach for `thiserror` for library errors and `anyhow` for binaries.
 
+# Add each matching rule once, after guidelines and before REVIEW.md.
+# Up to 50 repository-relative globs, each with up to 4 KiB of instructions.
+path_instructions:
+  - path: "services/billing/**/*.rs"
+    instructions: "Check that retries cannot charge the customer twice."
+
 # Gitignore-style globs. Matching files are stripped from the diff sent
 # to the LLM AND from the changed-files list. Useful for vendored code,
 # generated output, and large data fixtures the bot has nothing useful

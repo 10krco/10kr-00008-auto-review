@@ -209,6 +209,18 @@ impl GuidelineBlocks {
         self.push_block(&[("path", path)], body, nonce, review_only)
     }
 
+    /// Include a matched YAML rule before file-based guidance.
+    #[inline]
+    #[must_use = "record the rule disposition"]
+    pub fn push_path_instruction(
+        &mut self,
+        glob: &str,
+        body: &str,
+        nonce: &str,
+    ) -> GuidelineStatus {
+        self.push_block(&[("glob", glob)], body, nonce, false)
+    }
+
     /// Include one explicitly headed AGENTS.md section in review and verification.
     #[inline]
     #[must_use = "record the section disposition"]

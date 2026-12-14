@@ -1484,11 +1484,15 @@ fn approval_flags(
 async fn guideline_blocks(
     workspace: Option<&PreparedWorkspace>,
     files: &[String],
-    yaml: &str,
+    args: &ReviewArgs<'_>,
     nonce: &str,
 ) -> GuidelineBlocks {
-    let (mut blocks, yaml_status) = GuidelineBlocks::new(yaml, nonce);
+    let (mut blocks, yaml_status) = GuidelineBlocks::new(args.guidelines, nonce);
     tracing::debug!(?yaml_status, "repository guidelines");
+    for (pattern, body) in args.review.matching_instructions(files) {
+        let status = blocks.push_path_instruction(pattern, body, nonce);
+        tracing::debug!(?status, "repository path instruction");
+    }
     if let Some(prepared) = workspace {
         prepared.append_guidelines(files, &mut blocks, nonce).await;
     }
@@ -1590,7 +1594,7 @@ async fn review_with_walkthrough(
         &args,
         &llm,
         (&repo_full, &diff, &paths),
-        guideline_blocks(workspace, &paths, args.guidelines, &fence_nonce).await,
+        guideline_blocks(workspace, &paths, &args, &fence_nonce).await,
         (walkthrough_base, &prior_discussion, &fence_nonce),
     );
     let draft = run_review_core_with_increment(core, pruned_increment.as_deref()).await?;
