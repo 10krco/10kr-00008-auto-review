@@ -49,6 +49,30 @@ pub enum WalkError {
 /// example an unreadable directory under `repo_dir`).
 #[inline]
 pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError> {
+    let mut out = Vec::new();
+    visit_workspace(repo_dir, |rel, content| {
+        match extract_symbols_for_path(rel, content) {
+            Ok(symbols) => out.extend(symbols.into_iter().map(|symbol| IndexedSymbol {
+                path: rel.to_owned(),
+                symbol,
+            })),
+            Err(error) => tracing::debug!(path = %rel, error = %error, "extraction failed; skip"),
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// Visit each UTF-8 file eligible for indexing, stopping when the visitor returns false.
+///
+/// # Errors
+///
+/// Returns a walk error if directory traversal fails.
+#[inline]
+pub fn visit_workspace(
+    repo_dir: &Path,
+    mut visit: impl FnMut(&str, &str) -> bool,
+) -> Result<(), WalkError> {
     // Cap recursion depth. A PR can commit deeply-nested directory
     // trees; without a max_depth, walkdir would happily descend
     // through them. 64 covers any realistic repo and matches
@@ -56,7 +80,6 @@ pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError>
     // consistency.
     const MAX_DEPTH: usize = 64;
 
-    let mut out = Vec::new();
     let walker = WalkDir::new(repo_dir)
         .follow_links(false)
         .max_depth(MAX_DEPTH)
@@ -75,23 +98,17 @@ pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError>
                     .is_some_and(|relative| !is_credential_path(relative)))
     }) {
         let entry = walked?;
-        let Some((rel, symbols)) = extract_entry_symbols(repo_dir, &entry) else {
-            continue;
-        };
-        for symbol in symbols {
-            out.push(IndexedSymbol {
-                path: rel.clone(),
-                symbol,
-            });
+        if let Some((rel, content)) = read_entry(repo_dir, &entry) {
+            if !visit(&rel, &content) {
+                break;
+            }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Repo-relative path and extracted symbols for one walked entry, or
-/// `None` when the entry is skipped: not a regular file, too large,
-/// unreadable, not UTF-8, or failing extraction.
-fn extract_entry_symbols(repo_dir: &Path, entry: &DirEntry) -> Option<(String, Vec<Symbol>)> {
+/// Read eligible regular files only.
+fn read_entry(repo_dir: &Path, entry: &DirEntry) -> Option<(String, String)> {
     const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
     if !entry.file_type().is_file() {
@@ -112,13 +129,7 @@ fn extract_entry_symbols(repo_dir: &Path, entry: &DirEntry) -> Option<(String, V
     let relative = entry.path().strip_prefix(repo_dir).ok()?.to_str()?;
     let rel = relative.replace(MAIN_SEPARATOR, "/");
     let content = read_utf8_source(entry)?;
-    match extract_symbols_for_path(&rel, &content) {
-        Ok(symbols) => Some((rel, symbols)),
-        Err(error) => {
-            tracing::debug!(path = %rel, error = %error, "extraction failed; skip");
-            None
-        }
-    }
+    Some((rel, content))
 }
 
 /// Contents of `entry` as UTF-8 text, or `None` (logged at debug level

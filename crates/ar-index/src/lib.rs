@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod calls;
 pub mod dynamodb_findings;
 mod dynamodb_findings_aws;
 pub mod dynamodb_learnings;
@@ -33,6 +34,7 @@ pub mod walker;
               ar_index::embed_symbols_with_config); dropping the re-exports breaks them"
 )]
 pub use crate::{
+    calls::{extract_call_sites_for_path, CallSite},
     dynamodb_findings::{DynamoDbFindingStore, DynamoDbFindingStoreClient},
     dynamodb_learnings::{
         AwsDynamoDbLearningsClient, DynamoDbLearningsClient, DynamoDbLearningsStore,

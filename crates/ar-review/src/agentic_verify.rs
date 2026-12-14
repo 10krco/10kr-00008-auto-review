@@ -13,7 +13,7 @@
 //! 1. Render system + initial-user prompt with the finding +
 //!    surrounding diff + tool catalog.
 //! 2. Call cheap-tier LLM with a strict JSON-schema constraint over
-//!    `{tool: "read_file" | "search" | "list_dir" | "find_symbol" | "verdict", ...}`.
+//!    `{tool: "read_file" | "search" | "list_dir" | "find_symbol" | "find_callers" | "find_references" | "verdict", ...}`.
 //! 3. Execute the tool against [`crate::workspace_tools`] (read-only,
 //!    workspace-bounded).
 //! 4. Append the fenced tool result as the next user message and loop until
@@ -64,6 +64,14 @@ You can issue these tool calls (one per turn):
   Locate up to 30 definitions, exact then prefix matches. Omit kind for
   all definitions or use a kind such as function, struct or type_alias.
 
+- {"tool":"find_callers","name":"<identifier>"}
+  Locate up to 40 syntactic calls by bare name and enclosing symbol.
+  No type resolution. Rust macro names omit the exclamation mark.
+
+- {"tool":"find_references","name":"<identifier>"}
+  Find up to 64 lexical whole-name matches outside definition lines.
+  Comments and strings can match. Both lookup tools take literal names.
+
 - {"tool":"verdict","keep":<bool>,"reason":"<short rationale>"}
   Final answer. The loop ends here.
 
@@ -91,7 +99,7 @@ fn agent_action_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "properties": {
-            "tool": {"type": "string", "enum": ["read_file", "search", "list_dir", "find_symbol", "verdict"]},
+            "tool": {"type": "string", "enum": ["read_file", "search", "list_dir", "find_symbol", "find_callers", "find_references", "verdict"]},
             "path": {"type": "string"},
             "depth": {"type":"integer","minimum":1,"maximum":2},
             "name": {"type":"string","minLength":1},
@@ -764,6 +772,63 @@ mod tests {
                 .content
                 .contains(&format!("UNTRUSTED_DATA label=\"{tool}\""))
                 && message.content.contains(expected)));
+        }
+        assert_eq!(result.findings.len(), 0);
+    }
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture and transcript failures need context"
+    )]
+    async fn verifier_traces_callers_and_lexical_references() {
+        let dir = tempfile::tempdir().expect("workspace");
+        write(
+            dir.path(),
+            "lib.rs",
+            "fn target() {}
+fn caller() { target(); }
+const F: fn() = target;",
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"tool":"find_callers","name":"target"}"#,
+            r#"{"tool":"find_references","name":"target"}"#,
+            r#"{"tool":"verdict","keep":false}"#,
+        ]));
+        let router =
+            Router::new().with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider));
+        let result = verify_findings_agentic(
+            &router,
+            output(vec![finding(1, "unsupported", "lib.rs")]),
+            dir.path(),
+            "diff",
+        )
+        .await
+        .expect("verification");
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "both lookups must reach the model before verdict"
+        );
+        let last = requests.last().expect("verdict request");
+        let instructions = last.system.as_deref().expect("instructions");
+        assert!(instructions.contains("lexical"));
+        let schema = agent_action_schema();
+        let tools = schema
+            .pointer("/properties/tool/enum")
+            .and_then(Value::as_array)
+            .expect("allowed tools");
+        for (tool, expected) in [
+            ("find_callers", "lib.rs:2 in caller"),
+            ("find_references", "lib.rs:3"),
+        ] {
+            assert!(instructions.contains(tool));
+            assert!(tools.iter().any(|entry| entry == tool));
+            assert!(last.messages.iter().any(|message| message
+                .content
+                .contains(&format!("UNTRUSTED_DATA label=\"{tool}\""))
+                && message.content.contains(expected)
+                && !message.content.contains("lib.rs:1")));
         }
         assert_eq!(result.findings.len(), 0);
     }

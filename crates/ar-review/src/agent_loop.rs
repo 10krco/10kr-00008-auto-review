@@ -23,10 +23,15 @@ use crate::workspace_tools::{
     list_dir, read_file, search, ReadResult, SearchHit, WorkspaceToolError,
 };
 use alloc::sync::Arc;
-use ar_index::{index_workspace, IndexedSymbol};
+use ar_index::{
+    extract_call_sites_for_path, extract_symbols_for_path, index_workspace,
+    symbols::definition_lines, walker::visit_workspace, CallSite, IndexedSymbol, Symbol,
+    SymbolKind,
+};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{fence_nonce, fence_untrusted, process_nonce_salt};
 use core::fmt::Write as _;
+use regex::Regex;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -128,6 +133,8 @@ pub struct LoopOutcome<T> {
 /// Read-only tools the loop can run, bounded to one workspace root.
 #[derive(Debug, Clone)]
 pub struct Toolbox {
+    /// Shared lazily across all findings in the review.
+    calls: Arc<OnceLock<Option<Vec<FileCalls>>>>,
     /// One unpredictable marker per review.
     nonce: String,
     /// Workspace shared by all tools.
@@ -137,6 +144,83 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
+    /// Return up to 40 syntactic callers, using the narrowest enclosing symbol.
+    #[inline]
+    #[must_use = "the formatted locations are the only output"]
+    pub fn find_callers(&self, name: &str) -> String {
+        if name.is_empty() {
+            return "Tool error: find_callers requires a name.".into();
+        }
+        let Some(files) = self.calls.get_or_init(|| index_calls(&self.root)).as_ref() else {
+            return "Tool error: workspace indexing failed.".into();
+        };
+        files
+            .iter()
+            .flat_map(|file| {
+                file.calls
+                    .iter()
+                    .filter(|call| call.callee == name)
+                    .map(|call| {
+                        let enclosing = file
+                            .symbols
+                            .iter()
+                            .filter(|symbol| {
+                                (symbol.line_start..=symbol.line_end).contains(&call.line)
+                            })
+                            .min_by_key(|symbol| {
+                                (
+                                    symbol.line_end.saturating_sub(symbol.line_start),
+                                    symbol.kind != SymbolKind::Function,
+                                )
+                            })
+                            .map_or("<module>", |symbol| symbol.name.as_str());
+                        format!("{}:{} in {enclosing}", file.path, call.line)
+                    })
+            })
+            .take(40)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Return up to 64 lexical matches, excluding lines defining this name.
+    #[inline]
+    #[must_use = "the formatted locations are the only output"]
+    pub fn find_references(&self, name: &str) -> String {
+        if name.is_empty() {
+            return "Tool error: find_references requires a name.".into();
+        }
+        // Half boundaries also work for literal names starting or ending in punctuation.
+        let Ok(pattern) = Regex::new(&format!(
+            r"\b{{start-half}}{}\b{{end-half}}",
+            regex::escape(name)
+        )) else {
+            return "Tool error: invalid reference name.".into();
+        };
+        let mut hits = Vec::new();
+        let result = visit_workspace(&self.root, |path, source| {
+            if !pattern.is_match(source) {
+                return true;
+            }
+            let Ok(definitions) = definition_lines(path, source, name) else {
+                return true;
+            };
+            for (row, line) in source.lines().enumerate() {
+                let number = row.saturating_add(1);
+                if !definitions.contains(&number) && pattern.is_match(line) {
+                    hits.push(format!("{path}:{number}"));
+                    if hits.len() == SEARCH_MAX_HITS {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if result.is_err() {
+            return "Tool error: workspace search failed.".into();
+        }
+        hits.join("\n")
+    }
+
     /// Return up to 30 definition locations, exact names before prefixes.
     /// Build the workspace index only on first use, including failed walks.
     #[inline]
@@ -214,6 +298,10 @@ impl Toolbox {
     /// Execute a single synchronous workspace operation.
     fn run_blocking(&self, action: &AgentAction) -> Option<String> {
         match action.tool.as_str() {
+            "find_callers" => Some(self.find_callers(action.name.as_deref().unwrap_or_default())),
+            "find_references" => {
+                Some(self.find_references(action.name.as_deref().unwrap_or_default()))
+            }
             "find_symbol" => Some(self.find_symbol(
                 action.name.as_deref().unwrap_or_default(),
                 action.kind.as_deref(),
@@ -259,11 +347,43 @@ impl Toolbox {
     /// Use the same marker as the review prompt for all tool results.
     pub(super) fn with_nonce(root: impl Into<PathBuf>, nonce: String) -> Self {
         Self {
+            calls: Arc::new(OnceLock::new()),
             nonce,
             root: root.into(),
             symbols: Arc::new(OnceLock::new()),
         }
     }
+}
+
+/// Store each path and its definition ranges only once, even in call-heavy files.
+#[derive(Debug)]
+struct FileCalls {
+    /// Named calls ordered by line.
+    calls: Vec<CallSite>,
+    /// Workspace-relative source path.
+    path: String,
+    /// Candidate enclosing definitions in the same source snapshot.
+    symbols: Vec<Symbol>,
+}
+
+/// Walk once per review, including files with only module-level calls.
+fn index_calls(root: &Path) -> Option<Vec<FileCalls>> {
+    let mut files = Vec::new();
+    visit_workspace(root, |path, source| {
+        if let Ok(calls) = extract_call_sites_for_path(path, source) {
+            if !calls.is_empty() {
+                files.push(FileCalls {
+                    calls,
+                    path: path.to_owned(),
+                    symbols: extract_symbols_for_path(path, source).unwrap_or_default(),
+                });
+            }
+        }
+        true
+    })
+    .ok()?;
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Some(files)
 }
 
 /// Run a bounded JSON-action tool loop.

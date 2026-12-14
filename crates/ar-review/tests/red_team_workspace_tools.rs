@@ -1,7 +1,7 @@
 //! Red-team integration tests for the workspace-inspection tools.
 //!
 //! The cloned PR working tree is attacker-controlled. The agentic
-//! verifier hands the cheap-tier LLM `read_file`, `list_dir` and `search` over
+//! verifier hands the cheap-tier LLM `read_file`, `list_dir`, `search` and identifier lookups over
 //! that tree; all must refuse to escape the workspace, even when
 //! the attacker arranges the filesystem to encourage escape.
 //!
@@ -879,5 +879,67 @@ mod directory_listing {
                 .map(|number| format!("{number:04}"))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod identifier_lookups {
+    use super::*;
+    use ar_review::agent_loop::Toolbox;
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_bound_hits_and_reuse_calls_across_clones() {
+        let dir = tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        let path = dir.path().join("a.rs");
+        fs::write(
+            &path,
+            format!(
+                "impl Example {{\nfn nested() {{\n{} }} }}",
+                "target();\n".repeat(70)
+            ),
+        )
+        .expect("calls");
+        let callers = toolbox.find_callers("target");
+        assert_eq!(callers.lines().count(), 40);
+        assert!(callers.starts_with("a.rs:3 in nested\n"));
+        assert_eq!(toolbox.find_references("target").lines().count(), 64);
+        fs::remove_file(path).expect("remove fixture");
+        assert_eq!(toolbox.clone().find_callers("target"), callers);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_treat_names_literally_and_skip_sensitive_or_large_files() {
+        let dir = tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        fs::write(
+            dir.path().join("a.py"),
+            "def target(): pass\ntarget_more()\ntarget()\n# ../target and t.*t",
+        )
+        .expect("source");
+        fs::write(dir.path().join("id_rsa.py"), "target()").expect("credential");
+        fs::write(
+            dir.path().join("big.py"),
+            format!("target()\n{}", " ".repeat(1024 * 1024)),
+        )
+        .expect("large");
+        symlink(dir.path().join("id_rsa.py"), dir.path().join("alias.py")).expect("link");
+        assert_eq!(toolbox.find_callers("target"), "a.py:3 in <module>");
+        assert_eq!(toolbox.find_references("target"), "a.py:3\na.py:4");
+        for name in ["../target", "t.*t"] {
+            assert_eq!(toolbox.find_callers(name), "");
+            assert_eq!(toolbox.find_references(name), "a.py:4");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_skip_only_the_line_naming_the_definition() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("lib.rs"), "fn\n target() {\n target();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(toolbox.find_references("target"), "lib.rs:3");
     }
 }

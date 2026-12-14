@@ -343,6 +343,11 @@ outside the root are rejected. Directory listings skip links, credential
 paths and excluded directories, returning at most 200 entries two levels
 deep. `find_symbol` queries the lazy per-review workspace index, which
 skips symlinks and credential paths, for up to 30 definition locations.
+`find_callers` uses a lazy per-review call index for up to 40 syntactic
+call sites. `find_references` escapes the name for a lexical word-boundary
+search and skips definition lines, returning up to 64 locations. Both use
+the same walker exclusions and 1 MiB file limit. Names are literal data
+and never select filesystem paths. Results are fenced as untrusted data.
 There is no LLM-callable tool that runs arbitrary shell. The verifier
 does not run subprocesses. The chat agent's `autofix`/`tests`
 commands fetch Forgejo diffs and post inline suggestions or test

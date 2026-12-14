@@ -5,9 +5,9 @@
 //! Used by Milestone 2 RAG indexing as the first step before embedding
 //! and storing in `LanceDB`.
 //!
-//! Currently Rust-only. Other languages (Python, TypeScript, Go) will
-//! land as separate modules as their grammars get wired in.
+//! Supports Rust, Python, TypeScript/TSX and Go.
 
+use alloc::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator as _};
@@ -52,6 +52,9 @@ const TS_QUERY_SOURCE: &str = "
 (type_alias_declaration name: (type_identifier) @name)      @type_alias
 (method_definition     name: (property_identifier) @name)   @function
 ";
+
+/// Load the symbol query only for callers that need definitions.
+type SymbolQuery = fn() -> Result<&'static Query, ExtractError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +102,38 @@ pub enum ExtractError {
     Parse,
     #[error("tree-sitter query failed: {0}")]
     Query(String),
+}
+
+/// Lines containing a definition's name, which may follow a decorator
+/// or the first line of a multiline declaration.
+///
+/// # Errors
+///
+/// Returns an error when the grammar, query or parser fails.
+#[inline]
+pub fn definition_lines(
+    path: &str,
+    source: &str,
+    name: &str,
+) -> Result<BTreeSet<usize>, ExtractError> {
+    let mut lines = BTreeSet::new();
+    if let Some((language, load_query)) = grammar_for_path(path) {
+        let query = load_query()?;
+        let tree = parse(source, &language)?;
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+        let name_index = query.capture_index_for_name("name");
+        while let Some(found) = matches.next() {
+            for capture in found.captures() {
+                if Some(capture.index) == name_index
+                    && capture.node.utf8_text(source.as_bytes()) == Ok(name)
+                {
+                    lines.insert(capture.node.start_position().row.saturating_add(1));
+                }
+            }
+        }
+    }
+    Ok(lines)
 }
 
 /// Extract top-level symbols from a Go source file. Method definitions
@@ -164,21 +199,33 @@ pub fn extract_rust_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
 ///
 /// Returns an [`ExtractError`] when the chosen extractor fails.
 #[inline]
+pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>, ExtractError> {
+    let Some((language, query)) = grammar_for_path(path) else {
+        return Ok(Vec::new());
+    };
+    extract_with(source, &language, query()?)
+}
+
+/// Keep extension handling common to symbol and call extraction.
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
     reason = "the path is lowercased into `lower` first, so these suffix checks already match \
               extensions case-insensitively"
 )]
-pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>, ExtractError> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "the opposite pub_without_shorthand lint also applies, keep crate visibility consistent"
+)]
+pub(crate) fn grammar_for_path(path: &str) -> Option<(Language, SymbolQuery)> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
-        extract_rust_symbols(source)
+        Some((tree_sitter_rust::LANGUAGE.into(), rust_query))
     } else if lower.ends_with(".py") {
-        extract_python_symbols(source)
+        Some((tree_sitter_python::LANGUAGE.into(), python_query))
     } else if lower.ends_with(".go") {
-        extract_go_symbols(source)
+        Some((tree_sitter_go::LANGUAGE.into(), go_query))
     } else if lower.ends_with(".tsx") {
-        extract_tsx_symbols(source)
+        Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
     } else if lower.ends_with(".ts")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
@@ -186,9 +233,9 @@ pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>,
         || lower.ends_with(".mjs")
     {
         // tree-sitter-typescript also parses JS sources (TS is a superset).
-        extract_typescript_symbols(source)
+        Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
     } else {
-        Ok(Vec::new())
+        None
     }
 }
 
@@ -237,11 +284,6 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
 /// Parse `source` with `lang` and turn every `query` match that has both
 /// a `@name` capture and a kind capture into a [`Symbol`].
 #[expect(
-    clippy::map_err_ignore,
-    reason = "ExtractError::Language carries no payload and its Display text is fixed; the \
-              grammar version mismatch detail is dropped to keep that error variant unchanged"
-)]
-#[expect(
     clippy::indexing_slicing,
     reason = "tree-sitter capture indices always index the capture_names of the query that \
               produced them"
@@ -258,11 +300,7 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
               overflow usize"
 )]
 fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symbol>, ExtractError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(lang)
-        .map_err(|_| ExtractError::Language)?;
-    let tree = parser.parse(source, None).ok_or(ExtractError::Parse)?;
+    let tree = parse(source, lang)?;
     let root = tree.root_node();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, source.as_bytes());
@@ -299,6 +337,24 @@ fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symb
         }
     }
     Ok(out)
+}
+
+/// Parse with the selected grammar.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "ExtractError::Language carries no payload and its Display text is fixed; the \
+              grammar version mismatch detail is dropped to keep that error variant unchanged"
+)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "the opposite pub_without_shorthand lint also applies, keep crate visibility consistent"
+)]
+pub(crate) fn parse(source: &str, lang: &Language) -> Result<tree_sitter::Tree, ExtractError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(lang)
+        .map_err(|_| ExtractError::Language)?;
+    parser.parse(source, None).ok_or(ExtractError::Parse)
 }
 
 /// Lazily compiled [`GO_QUERY_SOURCE`], shared by every Go extraction.
