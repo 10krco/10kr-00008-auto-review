@@ -113,6 +113,21 @@ const TS_QUERY_SOURCE: &str = "
 (method_definition     name: (property_identifier) @name)   @function
 ";
 
+/// Local definitions common to JavaScript, TypeScript and JSX.
+const SCRIPT_VERIFIER: &str = "
+(catch_clause parameter: (identifier) @binding)
+(for_in_statement kind: _ left: (identifier) @binding)
+(function_expression name: (identifier) @name) @function
+(generator_function name: (identifier) @name) @function
+(import_clause (identifier) @binding)
+(namespace_import (identifier) @binding)
+(import_specifier alias: (identifier) @binding)
+(import_specifier name: (identifier) @binding !alias)
+(arrow_function parameter: (identifier) @binding)
+(variable_declarator name: (identifier) @binding)
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
+";
+
 /// Verifier lookup patterns, kept separate from embedding inputs.
 const TS_VERIFIER: &str = "
 (class name: (type_identifier) @name) @struct
@@ -124,21 +139,14 @@ const TS_VERIFIER: &str = "
 (enum_body name: (property_identifier) @binding)
 (enum_assignment name: (property_identifier) @binding)
 (required_parameter pattern: (identifier) @binding)
+(required_parameter (rest_pattern (identifier) @binding))
+(type_parameter name: (type_identifier) @binding)
 (optional_parameter pattern: (identifier) @binding)
-(function_expression name: (identifier) @name) @function
-(generator_function name: (identifier) @name) @function
-(import_clause (identifier) @binding)
-(namespace_import (identifier) @binding)
-(import_specifier alias: (identifier) @binding)
-(import_specifier name: (identifier) @binding !alias)
-(arrow_function parameter: (identifier) @binding)
 (public_field_definition name: (property_identifier) @binding)
-(variable_declarator name: (identifier) @binding)
 (function_signature name: (identifier) @binding)
 (method_signature name: (property_identifier) @binding)
 (method_definition name: (private_property_identifier) @name) @function
 (public_field_definition name: (private_property_identifier) @binding)
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
 ";
 
 /// Load the symbol query only for callers that need definitions.
@@ -447,22 +455,13 @@ fn javascript_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractErro
 (formal_parameters (identifier) @binding)
 (formal_parameters (assignment_pattern left: (identifier) @binding))
 (formal_parameters (rest_pattern (identifier) @binding))
-(function_expression name: (identifier) @name) @function
-(generator_function name: (identifier) @name) @function
-(import_clause (identifier) @binding)
-(namespace_import (identifier) @binding)
-(import_specifier alias: (identifier) @binding)
-(import_specifier name: (identifier) @binding !alias)
-(arrow_function parameter: (identifier) @binding)
-(variable_declarator name: (identifier) @binding)
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
 ";
     static QUERIES: Queries = Queries::new();
     QUERIES.load(
         purpose,
         &tree_sitter_javascript::LANGUAGE.into(),
         SOURCE,
-        || SOURCE.to_owned(),
+        || format!("{SOURCE}{SCRIPT_VERIFIER}"),
     )
 }
 
@@ -713,7 +712,7 @@ fn ts_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
         purpose,
         &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         TS_QUERY_SOURCE,
-        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}"),
+        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}{SCRIPT_VERIFIER}"),
     )
 }
 
@@ -724,7 +723,7 @@ fn tsx_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
         purpose,
         &tree_sitter_typescript::LANGUAGE_TSX.into(),
         TS_QUERY_SOURCE,
-        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}"),
+        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}{SCRIPT_VERIFIER}"),
     )
 }
 

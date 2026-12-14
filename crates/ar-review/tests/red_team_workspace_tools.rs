@@ -1105,6 +1105,35 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_local_bindings_are_distinct_from_uses() {
+        for path in ["app.js", "app.ts", "app.tsx"] {
+            for source in [
+                "try {} catch (target) {\n report(target);\n}",
+                "for (const target of items) {\n report(target);\n}",
+                "for (let target in items) {\n report(target);\n}",
+                "function run(...target) {\n report(target);\n}",
+                "let target;\nfor (target of items) {}",
+            ] {
+                let dir = tempdir().expect("workspace");
+                fs::write(dir.path().join(path), source).expect("source");
+                assert_eq!(
+                    Toolbox::new(dir.path()).find_references("target"),
+                    format!("{path}:2"),
+                    "{source}"
+                );
+            }
+        }
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("types.ts"),
+            "function run<T>(\n values: T[]) {}",
+        )
+        .expect("source");
+        assert_eq!(Toolbox::new(dir.path()).find_references("T"), "types.ts:2");
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn imported_local_names_are_definitions() {
         for (path, source) in [
             ("a.ts", "import { original as target } from './dep';"),
