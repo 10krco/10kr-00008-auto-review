@@ -5550,12 +5550,25 @@ async fn t9_approval_requires_deterministic_ready_on_escaped_branch() {
     );
 }
 
+fn aggregate_files() -> Vec<ar_forge::ChangedFile> {
+    vec![ar_forge::ChangedFile {
+        filename: "src/lib.rs".to_owned(),
+        status: "modified".to_owned(),
+        additions: Some(10),
+        deletions: Some(1),
+        changes: 11,
+        patch: None,
+        previous_filename: None,
+    }]
+}
+
 #[expect(
     clippy::absolute_paths,
     clippy::expect_used,
     reason = "set up a recheck through the public boundary"
 )]
 async fn recheck_receipt(
+    files: Vec<ar_forge::ChangedFile>,
     prior: &'static str,
     body: String,
     name: &str,
@@ -5564,6 +5577,7 @@ async fn recheck_receipt(
 ) -> Vec<ar_forge::CreateReviewRequest> {
     let config: ar_review::RepoConfig = serde_yaml::from_str(RECHECK_POLICY).expect("policy");
     let host = RecordingHost {
+        files,
         prior_event: Some(prior),
         prior_head: Some("head".to_owned()),
         prior_body: body,
@@ -5632,12 +5646,14 @@ async fn metadata_recheck_after_clean_standalone_approval() {
     let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
     let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
     assert_eq!(previous.event, ar_forge::ReviewEvent::Approved);
-    let failed = recheck_receipt("APPROVED", previous.body, "main", "base", false).await;
+    let failed =
+        recheck_receipt(Vec::new(), "APPROVED", previous.body, "main", "base", false).await;
     let blocked = failed
         .first()
         .expect("standalone approval must allow a failing recheck");
     assert_eq!(blocked.event, ar_forge::ReviewEvent::RequestChanges);
     let fixed = recheck_receipt(
+        Vec::new(),
         "REQUEST_CHANGES",
         blocked.body.clone(),
         "main",
@@ -5668,13 +5684,22 @@ async fn metadata_recheck_preserves_increment_eligibility() {
             title: Some("x".repeat(90)),
             previous: Some("previous"),
             delta_truncated: truncated,
+            files: aggregate_files(),
             delta: Some("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"),
             ..Default::default()
         };
         let (full, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
         let previous = full.posted_reviews.into_inner().expect("reviews").remove(0);
         assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
-        let mut reviews = recheck_receipt("REQUEST_CHANGES", previous.body, name, sha, true).await;
+        let mut reviews = recheck_receipt(
+            aggregate_files(),
+            "REQUEST_CHANGES",
+            previous.body,
+            name,
+            sha,
+            true,
+        )
+        .await;
         if name != "main" || sha != "base" {
             assert!(
                 reviews.is_empty(),

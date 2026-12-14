@@ -575,6 +575,11 @@ pub(super) fn decision_line(
     }
     if code_ready {
         line.push_str(CODE_READY);
+        if let Some(count) = inputs.increment_lines() {
+            line.push_str(" Increment lines: ");
+            line.push_str(&count.to_string());
+            line.push('.');
+        }
     }
     if metadata {
         line.push_str(FAILED_METADATA);

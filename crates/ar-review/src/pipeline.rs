@@ -19,8 +19,8 @@ use crate::mapping::{
 use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
     base_marker, bot_review_state, decision_receipt, effective_bot_review, latest_bot_review,
-    ready_verdict, recommendation_paragraph, submission_baseline, try_dismiss, Cleared,
-    DismissFailure, FAILED_METADATA,
+    live_chat_approval, ready_verdict, recommendation_paragraph, submission_baseline, try_dismiss,
+    BotReviewState, Cleared, DismissFailure, FAILED_METADATA,
 };
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -1377,7 +1377,12 @@ pub async fn review_pull_request_with_increment(
 
 /// Active change requests take precedence. A newer comment can follow an
 /// approval on a previous head, for example after a change to shadow mode.
-fn metadata_baseline(reviews: &mut Vec<PullReviewSummary>, bot: &str) -> Option<PullReviewSummary> {
+fn metadata_baseline(
+    reviews: &mut Vec<PullReviewSummary>,
+    bot: &str,
+    head: &str,
+) -> Option<PullReviewSummary> {
+    reviews.retain(|review| !live_chat_approval(review, head));
     // Chat also submits COMMENT reviews, for example autofix suggestions.
     // Only a policy verdict can supersede the evidence from a full review.
     reviews.retain(|review| {
@@ -1448,6 +1453,17 @@ fn reviewed_revision(args: &ReviewArgs<'_>, review: &PullReviewSummary) -> bool 
         && receipt.contains(&base_marker(&args.base_ref.name, &args.base_ref.sha))
 }
 
+/// Keep the original finding counts and approval limits on a metadata edit.
+fn restore_review_evidence(inputs: &mut ApprovalInputs<'_>, state: &BotReviewState) {
+    // A refreshed file inventory cannot prove completeness of a prior increment.
+    if !state.code_ready {
+        inputs.flags.push("full review eligibility unconfirmed");
+    }
+    inputs.reviewed_delta_lines = state.reviewed_delta_lines;
+    inputs.notes = state.notes;
+    inputs.warnings = state.advisory.saturating_sub(state.notes);
+}
+
 /// Publish only transitions into or out of a metadata-only block.
 ///
 /// # Errors
@@ -1462,8 +1478,8 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     let bot = host.bot_login().await?;
     let (owner, repo, pr) = (args.owner, args.repo, args.pr_number);
     let mut reviews = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    let Some(prior) =
-        metadata_baseline(&mut reviews, &bot).filter(|review| reviewed_revision(&args, review))
+    let Some(prior) = metadata_baseline(&mut reviews, &bot, args.head_sha)
+        .filter(|review| reviewed_revision(&args, review))
     else {
         return Ok(None);
     };
@@ -1498,7 +1514,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     }
     let guard = publication_lock(&args).lock_owned().await;
     let mut current = host.list_pull_reviews_for_update(owner, repo, pr).await?;
-    if metadata_baseline(&mut current, &bot).is_none_or(|review| {
+    if metadata_baseline(&mut current, &bot, args.head_sha).is_none_or(|review| {
         review.id != prior.id
             || review.state != prior.state
             || review.dismissed != prior.dismissed
@@ -1521,12 +1537,7 @@ pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, 
     }
     let files = review_files(&args).await?;
     let (mut inputs, _) = evidence(&args, &files, &bot, None, policy).await;
-    // A refreshed file inventory cannot prove completeness of a prior increment.
-    if !state.code_ready {
-        inputs.flags.push("full review eligibility unconfirmed");
-    }
-    inputs.notes = state.notes;
-    inputs.warnings = state.advisory.saturating_sub(state.notes);
+    restore_review_evidence(&mut inputs, &state);
     let (event, label) = if failed {
         inputs.flags.push("PR metadata requires changes");
         (ReviewEvent::RequestChanges, "Changes requested")

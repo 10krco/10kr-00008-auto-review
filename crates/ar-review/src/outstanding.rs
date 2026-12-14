@@ -40,6 +40,8 @@ pub struct BotReviewState {
     pub notes: usize,
     /// Host review identifier.
     pub review_id: u64,
+    /// Line count for a previously reviewed increment, if applicable.
+    pub reviewed_delta_lines: Option<u64>,
 }
 
 /// Whether the host accepted a dismissal.
@@ -278,6 +280,19 @@ pub fn latest_bot_recommendation(
     }
 }
 
+/// This acknowledgement restates the policy result without replacing
+/// the full review's evidence. A dismissal still withdraws consent.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared with the metadata recheck"
+)]
+pub(super) fn live_chat_approval(review: &PullReviewSummary, head: &str) -> bool {
+    review.body.trim() == CHAT_APPROVAL_RECEIPT
+        && review.commit_id.as_deref() == Some(head)
+        && !review.dismissed
+        && review.state.eq_ignore_ascii_case("APPROVED")
+}
+
 /// Chat ignores its own approval receipts, but honors later withdrawals.
 fn recommendation_review<'reviews>(
     reviews: &'reviews [PullReviewSummary],
@@ -288,12 +303,8 @@ fn recommendation_review<'reviews>(
         .iter()
         .filter(|review| {
             // A dismissed approval withdraws consent until a new review.
-            let live_receipt = review.body.trim() == CHAT_APPROVAL_RECEIPT
-                && review.commit_id.as_deref() == Some(head)
-                && !review.dismissed
-                && review.state.eq_ignore_ascii_case("APPROVED");
             review.user.login.eq_ignore_ascii_case(bot_login)
-                && !live_receipt
+                && !live_chat_approval(review, head)
                 && review
                     .commit_id
                     .as_deref()
@@ -498,6 +509,9 @@ pub(super) async fn bot_review_state(
     BotReviewState {
         advisory,
         code_ready: receipt.contains(CODE_READY),
+        reviewed_delta_lines: receipt
+            .split_once(" Increment lines: ")
+            .and_then(|(_, value)| value.split_once('.')?.0.parse().ok()),
         notes: count(" Notes: ")
             .filter(|notes| *notes <= advisory)
             .unwrap_or_default(),

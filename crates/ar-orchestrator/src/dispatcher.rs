@@ -1934,6 +1934,7 @@ mod tests {
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
+    use ar_review::outstanding::CHAT_APPROVAL_RECEIPT;
     use ar_review::parse_repo_config_strict;
 
     use crate::sqlite_history::SqliteReviewHistory;
@@ -2530,6 +2531,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 },
             };
             let mut reviews = Vec::new();
+            if prior.state == "APPROVED" && self.prior_metadata.is_some() {
+                reviews.push(ar_forge::PullReviewSummary {
+                    body: CHAT_APPROVAL_RECEIPT.to_owned(),
+                    id: 23,
+                    ..prior.clone()
+                });
+            }
             if prior.body.starts_with("**Comment**") {
                 reviews.push(ar_forge::PullReviewSummary {
                     body: "Autofix posted 1 suggested change.".to_owned(),
