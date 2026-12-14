@@ -285,14 +285,16 @@ fn collect_owned_roots(
             Some(id) => {
                 let members = once(&root).chain(ordered.as_slice());
                 root.user.id == actor
-                    && members
-                        .clone()
-                        .any(|row| row.id == id && row.user.id == actor)
+                    && members.clone().any(|row| {
+                        row.id == id
+                            && row.user.id == actor
+                            && OwnedReviewThread::addressed_finding(&row.body).is_some()
+                    })
                     && members
                         .filter(|row| row.user.id == actor && row.id != id)
                         .all(|row| {
                             row.body.starts_with("\u{2705} Addressed in ")
-                                || row.body.starts_with("\u{2705} **Addressed in ")
+                                || OwnedReviewThread::addressed_finding(&row.body).is_some()
                         })
             }
         };

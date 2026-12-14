@@ -21,6 +21,8 @@ mod tests {
     async fn addressed_advisory_requires_every_finding_on_a_shared_bot_thread() {
         let edited = "\u{2705} **Addressed in deadbeef**\n\nadvisory";
         for (id, author, first, second, allowed) in [
+            (10, 42, "advisory", edited, false),
+            (11, 42, edited, "advisory", false),
             (10, 42, edited, "advisory", false),
             (11, 42, "advisory", edited, false),
             (11, 51, edited, edited, false),
@@ -93,11 +95,10 @@ mod tests {
         let mut reply = comment(1, 11, 42, 8, "2026-11-20T00:00:01Z");
         reply["body"] = json!(body);
         review_comments(&server, 1, json!([note, reply])).await;
-        note["resolver"] = json!({"id":42});
         Mock::given(method("POST"))
             .and(path(RESOLVE))
-            .respond_with(ResponseTemplate::new(200).set_body_json(note))
-            .expect(1)
+            .respond_with(ResponseTemplate::new(403))
+            .expect(0)
             .mount(&server)
             .await;
         client
@@ -107,7 +108,7 @@ mod tests {
         client
             .resolve_review_thread("acme", "demo", 7, 10, Some(1))
             .await
-            .expect("resolve");
+            .expect_err("target no longer has the addressed edit");
     }
 
     #[tokio::test]

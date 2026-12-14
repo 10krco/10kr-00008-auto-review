@@ -203,6 +203,18 @@ pub struct OwnedReviewThread {
 }
 
 impl OwnedReviewThread {
+    /// Recover the original finding only from the bot's addressed edit, never a reply.
+    #[inline]
+    #[must_use = "only an edited finding is eligible for addressed thread resolution"]
+    pub fn addressed_finding(body: &str) -> Option<&str> {
+        body.strip_prefix("\u{2705} **Addressed in ")
+            .and_then(|tail| tail.split_once("**\n\n"))
+            .filter(|&(sha, _)| {
+                !sha.is_empty() && sha.len() <= 8 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
+            })
+            .map(|(_, original)| original)
+    }
+
     /// Iterate over every blocker in the native conversation.
     #[inline]
     pub fn findings(&self) -> impl Iterator<Item = &str> {
@@ -214,13 +226,7 @@ impl OwnedReviewThread {
     #[inline]
     #[must_use = "the result determines which owned conversations block approval"]
     pub fn is_blocker(body: &str) -> bool {
-        let original = body
-            .strip_prefix("\u{2705} **Addressed in ")
-            .and_then(|tail| tail.split_once("**\n\n"))
-            .filter(|&(sha, _)| {
-                !sha.is_empty() && sha.len() <= 8 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
-            })
-            .map_or(body, |(_, original)| original);
+        let original = Self::addressed_finding(body).unwrap_or(body);
         original.starts_with("\u{1f534} **Error:** ")
     }
 

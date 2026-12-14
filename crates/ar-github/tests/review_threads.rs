@@ -686,6 +686,20 @@ async fn both_hosts_list_finding_reactions_across_pages() -> TestResult {
     Ok(())
 }
 
+async fn resolution_token(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .and(body_partial_json(
+            json!({"permissions":{"contents":"write"}}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "token":"resolution-token", "expires_at":"2099-01-01T00:00:00Z"
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 #[expect(
     clippy::tests_outside_test_module,
     clippy::indexing_slicing,
@@ -697,17 +711,7 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
     for per_repository in [false, true] {
         let server = MockServer::start().await;
         if per_repository {
-            Mock::given(method("POST"))
-                .and(path("/app/installations/42/access_tokens"))
-                .and(body_partial_json(
-                    json!({"permissions":{"contents":"write"}}),
-                ))
-                .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                    "token":"resolution-token", "expires_at":"2099-01-01T00:00:00Z"
-                })))
-                .with_priority(1)
-                .mount(&server)
-                .await;
+            resolution_token(&server).await;
         }
         let host = review_host(&server, per_repository).await?;
         let body = "\u{2705} Addressed in deadbeef";
@@ -727,9 +731,15 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             (10, "Bot", 77, false, false, None),
             (11, "Bot", 77, true, true, None),
             (13, "Bot", 77, true, false, Some("other")),
+            (14, "Bot", 77, true, false, None),
             (12, "Bot", 77, true, false, None),
         ] {
-            let mut root = comment("root", kind, account, "advisory", parent);
+            let finding = if id == 14 {
+                "advisory"
+            } else {
+                "\u{2705} **Addressed in deadbeef**\n\nadvisory"
+            };
+            let mut root = comment("root", kind, account, finding, parent);
             root["databaseId"] = if id == 12 && per_repository {
                 json!("4904597513")
             } else {
@@ -759,7 +769,7 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             }
             rows.push(row);
         }
-        inventory(&server, None, threads(rows, 6, None), 6).await;
+        inventory(&server, None, threads(rows, 7, None), 7).await;
         let auth = if per_repository {
             "Bearer resolution-token"
         } else {
@@ -783,7 +793,7 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             .expect(0)
             .mount(&server)
             .await;
-        for id in [8, 9, 10, 11, 13] {
+        for id in [8, 9, 10, 11, 13, 14] {
             host.resolve_review_thread("o", "r", 5, id, None)
                 .await
                 .err()

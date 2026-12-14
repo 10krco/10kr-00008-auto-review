@@ -389,6 +389,7 @@ impl<'client> ThreadClient<'client> {
                 thread.comments.nodes.first().is_some_and(|root| {
                     root.reply_to.is_none()
                         && root.comment_id() == Some(comment_id)
+                        && OwnedReviewThread::addressed_finding(&root.body).is_some()
                         && root.author.as_ref().is_some_and(|author| {
                             author.kind == "Bot" && author.database_id == Some(bot_id)
                         })
