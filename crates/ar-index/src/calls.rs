@@ -37,7 +37,7 @@ pub fn extract_call_sites_for_path(
     path: &str,
     source: &str,
 ) -> Result<Vec<CallSite>, ExtractError> {
-    let Some((language, load_query)) = grammar_for_path(path) else {
+    let Some((language, load_query)) = grammar_for_path(path, QueryPurpose::Verifier) else {
         return Ok(Vec::new());
     };
     let tree = parse(source, &language)?;
@@ -125,11 +125,15 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
             "member_expression" => target.child_by_field_name("property")?,
             "scoped_identifier" => target.child_by_field_name("name")?,
             "generic_function" => target.child_by_field_name("function")?,
-            "parenthesized_expression" => {
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
                 let mut cursor = target.walk();
                 let expression = target
                     .named_children(&mut cursor)
-                    .find(|child| !child.is_extra())?;
+                    .find(|child| !child.is_extra() && child.kind() != "type_arguments")?;
                 expression
             }
             _ => return None,

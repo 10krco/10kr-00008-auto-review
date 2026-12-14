@@ -195,7 +195,7 @@ pub fn definition_lines(
     name: &str,
 ) -> Result<BTreeSet<usize>, ExtractError> {
     let mut lines = BTreeSet::new();
-    if let Some((language, load_query)) = grammar_for_path(path) {
+    if let Some((language, load_query)) = grammar_for_path(path, QueryPurpose::Verifier) {
         let query = load_query(QueryPurpose::Verifier)?;
         let tree = parse(source, &language)?;
         let mut cursor = QueryCursor::new();
@@ -287,7 +287,7 @@ pub fn extract_rust_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
 /// Returns an [`ExtractError`] when the chosen extractor fails.
 #[inline]
 pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>, ExtractError> {
-    let Some((language, query)) = grammar_for_path(path) else {
+    let Some((language, query)) = grammar_for_path(path, QueryPurpose::Index) else {
         return Ok(Vec::new());
     };
     extract_with(source, &language, query(QueryPurpose::Index)?)
@@ -303,7 +303,10 @@ pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>,
     clippy::pub_with_shorthand,
     reason = "the opposite pub_without_shorthand lint also applies, keep crate visibility consistent"
 )]
-pub(crate) fn grammar_for_path(path: &str) -> Option<(Language, SymbolQuery)> {
+pub(crate) fn grammar_for_path(
+    path: &str,
+    purpose: QueryPurpose,
+) -> Option<(Language, SymbolQuery)> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
         Some((tree_sitter_rust::LANGUAGE.into(), rust_query))
@@ -318,6 +321,8 @@ pub(crate) fn grammar_for_path(path: &str) -> Option<(Language, SymbolQuery)> {
         || lower.ends_with(".jsx")
         || lower.ends_with(".cjs")
         || lower.ends_with(".mjs")
+        || (matches!(purpose, QueryPurpose::Verifier)
+            && (lower.ends_with(".mts") || lower.ends_with(".cts")))
     {
         // tree-sitter-typescript also parses JS sources (TS is a superset).
         Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))

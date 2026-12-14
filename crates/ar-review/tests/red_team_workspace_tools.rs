@@ -888,6 +888,37 @@ mod identifier_lookups {
     use ar_review::agent_loop::Toolbox;
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn module_suffixes_use_typescript_lookups() {
+        for path in ["module.mts", "module.cts"] {
+            let dir = tempdir().expect("workspace");
+            fs::write(
+                dir.path().join(path),
+                "export function target() {}\ntarget()",
+            )
+            .expect("source");
+            let toolbox = Toolbox::new(dir.path());
+            assert_eq!(toolbox.find_references("target"), format!("{path}:2"));
+            assert_eq!(
+                toolbox.find_callers("target"),
+                format!("{path}:2 in <module>")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn transparent_typescript_callees() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("a.ts"), "function run() {\ntarget!();\n(obj.target as Fn)();\n(target satisfies Fn)();\n(<Fn>target)();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("target"),
+            "a.ts:2 in run\na.ts:3 in run\na.ts:4 in run\na.ts:5 in run"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn references_keep_script_dollar_signs_in_names() {
         let dir = tempdir().expect("workspace");
         fs::write(
