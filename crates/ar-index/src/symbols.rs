@@ -34,6 +34,9 @@ const GO_VERIFIER: &str = "
 (var_spec name: (identifier) @binding)
 (const_spec name: (identifier) @binding)
 [(var_spec value: (expression_list)) (const_spec value: (expression_list))] @initializer
+(range_clause left: (expression_list (identifier) @binding) \":=\")
+(receive_statement left: (expression_list (identifier) @binding) \":=\")
+(type_switch_statement alias: (expression_list (identifier) @binding))
 ; Multi-name short declarations may reassign existing variables.
 (short_var_declaration left: (expression_list . (identifier) @binding .))
 (function_declaration name: (identifier) @name)              @function

@@ -1124,6 +1124,31 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn go_clause_bindings_exclude_declarations_and_retain_writes() {
+        for (header, expected) in [
+            ("for target := range items {", "a.go:4"),
+            ("for _, target := range items {", "a.go:4"),
+            ("for target = range items {", "a.go:3\na.go:4"),
+            ("select { case target := <-ch:", "a.go:4"),
+            ("select { case target = <-ch:", "a.go:3\na.go:4"),
+            ("switch target := v.(type) { case int:", "a.go:4"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(
+                dir.path().join("a.go"),
+                format!("package p\nfunc run() {{\n{header}\n report(target)\n}}\n}}"),
+            )
+            .expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn script_local_bindings_are_distinct_from_uses() {
         for path in ["app.js", "app.ts", "app.tsx"] {
             for source in [
