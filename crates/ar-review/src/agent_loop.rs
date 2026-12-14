@@ -9,8 +9,8 @@
 //!
 //! The loop never panics. Every abnormal end is reported as a value so
 //! the caller decides its own fail-open policy:
-//! - [`LoopEnd::BudgetExhausted`] after `budget` LLM calls with no
-//!   terminal action;
+//! - [`LoopEnd::BudgetExhausted`] when the turn or tool output limit
+//!   stops the loop without a terminal action;
 //! - [`LoopEnd::Failed`] on an LLM error, a reply that does not parse
 //!   as an action, or an unknown tool name.
 //!
@@ -22,6 +22,7 @@ use crate::diff::char_boundary_prefix;
 use crate::workspace_tools::{
     list_dir, read_file, search, ReadResult, SearchHit, WorkspaceToolError,
 };
+use alloc::sync::Arc;
 use ar_index::{index_workspace, IndexedSymbol};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{fence_nonce, fence_untrusted, process_nonce_salt};
@@ -29,6 +30,7 @@ use core::fmt::Write as _;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use tokio::task;
 
 /// Cap on the bytes returned to the model from a single `read_file`
 /// call. Tunes how aggressively long files get truncated.
@@ -94,7 +96,7 @@ impl From<usize> for LoopBudget {
 /// How a loop run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopEnd<T> {
-    /// `budget` LLM calls ran without a terminal action.
+    /// The turn or tool output limit stopped the loop without a terminal action.
     BudgetExhausted,
     /// The LLM call failed, the reply was not a valid action, or the
     /// action named an unknown tool. The message is length-capped.
@@ -131,7 +133,7 @@ pub struct Toolbox {
     /// Workspace shared by all tools.
     root: PathBuf,
     /// Cache failed walks as well as successful indexes.
-    symbols: OnceLock<Option<Vec<IndexedSymbol>>>,
+    symbols: Arc<OnceLock<Option<Vec<IndexedSymbol>>>>,
 }
 
 impl Toolbox {
@@ -184,11 +186,7 @@ impl Toolbox {
     /// Tools bounded to the workspace at `root`.
     #[inline]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            nonce: fence_nonce("agentic", process_nonce_salt()),
-            root: root.into(),
-            symbols: OnceLock::new(),
-        }
+        Self::with_nonce(root, fence_nonce("agentic", process_nonce_salt()))
     }
 
     /// Workspace root every tool call is confined to.
@@ -200,12 +198,19 @@ impl Toolbox {
 
     /// Run the tool `action.tool` names and format its result for the
     /// model. `None` means the tool is unknown.
-    fn run(&self, action: &AgentAction) -> Option<String> {
+    async fn run(&self, action: &AgentAction) -> Option<String> {
         match action.tool.as_str() {
-            "find_symbol" => Some(self.find_symbol(
-                action.name.as_deref().unwrap_or_default(),
-                action.kind.as_deref(),
-            )),
+            "find_symbol" => {
+                // Parsing a whole checkout must not block the async worker.
+                let toolbox = self.clone();
+                let name = action.name.clone().unwrap_or_default();
+                let kind = action.kind.clone();
+                Some(
+                    task::spawn_blocking(move || toolbox.find_symbol(&name, kind.as_deref()))
+                        .await
+                        .unwrap_or_else(|_| "Tool error: symbol lookup failed.".into()),
+                )
+            }
             "list_dir" => Some(
                 list_dir(
                     &self.root,
@@ -241,6 +246,15 @@ impl Toolbox {
                 ))
             }
             _ => None,
+        }
+    }
+
+    /// Use the same marker as the review prompt for all tool results.
+    pub(super) fn with_nonce(root: impl Into<PathBuf>, nonce: String) -> Self {
+        Self {
+            nonce,
+            root: root.into(),
+            symbols: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -323,7 +337,7 @@ where
         if remaining == 0 {
             break;
         }
-        let Some(result) = toolbox.run(&action) else {
+        let Some(result) = toolbox.run(&action).await else {
             return failed(&format!("unknown tool: {}", action.tool), messages, stats);
         };
         stats.tool_calls = stats.tool_calls.saturating_add(1);
@@ -433,7 +447,6 @@ fn format_search_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
     use ar_llm::testing::ScriptedProvider;
     use ar_llm::Role;
     use serde_json::json;

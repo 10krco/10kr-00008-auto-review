@@ -6,6 +6,7 @@
 //! it after fetching the diff and prior discussion; the bench and local
 //! review surfaces can call it directly.
 
+use crate::agent_loop::Toolbox;
 use crate::agentic_verify::verify_agentic_with_evidence;
 use crate::config::ReviewSettings;
 use crate::error::ReviewError;
@@ -214,7 +215,8 @@ async fn run_stages(
     let rules = args.guidelines.rules_digest();
     let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {
-            verify_agentic_with_evidence(&llm, output, workspace, diff, rules).await
+            let toolbox = Toolbox::with_nonce(workspace, args.fence_nonce.to_owned());
+            verify_agentic_with_evidence(&llm, output, &toolbox, diff, rules).await
         }
         _ => verify_with_evidence(&llm, output, diff, rules).await,
     };

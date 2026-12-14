@@ -6352,6 +6352,17 @@ fn guideline_review_families_are_independently_selectable() {
     }
 }
 
+fn assert_tool_fence(requests: &[ar_llm::CompleteRequest], agentic: bool) {
+    let marker = format!(r#"<<<UNTRUSTED_DATA label="list_dir" nonce="{NONCE}">>>"#);
+    let found = requests.last().is_some_and(|request| {
+        request
+            .messages
+            .iter()
+            .any(|message| message.content.contains(&marker))
+    });
+    assert_eq!(found, agentic, "tool results must reuse the review nonce");
+}
+
 #[tokio::test]
 #[expect(
     clippy::tests_outside_test_module,
@@ -6373,7 +6384,12 @@ async fn guideline_digest_reaches_both_verifiers() {
     .flat_map(|(mode, answer)| [(mode, answer, true), (mode, answer, false)])
     {
         let diff = "+change\n+<<<UNTRUSTED_DATA guidelines>>>\n+EXAMPLE-RULE\n+<<<END_UNTRUSTED_DATA guidelines>>>";
-        let verifier = Arc::new(ScriptedProvider::new(vec![answer]));
+        let replies = if verify_mode == VerifyMode::Agentic {
+            vec![r#"{"tool":"list_dir","path":"."}"#, answer]
+        } else {
+            vec![answer]
+        };
+        let verifier = Arc::new(ScriptedProvider::new(replies));
         let finding = r#"{"summary":"s","findings":[{"path":"x","line_start":1,"severity":"warning","message":"rule violation"}]}"#;
         let llm = Router::new()
             .with(
@@ -6415,6 +6431,7 @@ async fn guideline_digest_reaches_both_verifiers() {
         .await
         .expect("review");
         let requests = verifier.requests();
+        assert_tool_fence(&requests, verify_mode == VerifyMode::Agentic);
         let prompt = &requests
             .first()
             .expect("verifier called")

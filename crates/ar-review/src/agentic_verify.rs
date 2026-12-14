@@ -126,7 +126,7 @@ pub async fn verify_findings_agentic(
     diff: &str,
 ) -> Result<ReviewOutput, ReviewError> {
     Ok(
-        verify_agentic_with_evidence(router, output, workspace_path, diff, "")
+        verify_agentic_with_evidence(router, output, &Toolbox::new(workspace_path), diff, "")
             .await
             .output,
     )
@@ -140,7 +140,7 @@ pub async fn verify_findings_agentic(
 pub(super) async fn verify_agentic_with_evidence(
     router: &Router,
     output: ReviewOutput,
-    workspace_path: &Path,
+    toolbox: &Toolbox,
     diff: &str,
     rules_digest: &str,
 ) -> Verification {
@@ -154,12 +154,11 @@ pub(super) async fn verify_agentic_with_evidence(
     let mut dropped: usize = 0;
     let mut uncertain = Vec::new();
     let mut complete = true;
-    let toolbox = Toolbox::new(workspace_path);
     for finding in findings {
         match verify_one(
             router,
             &finding,
-            &toolbox,
+            toolbox,
             diff,
             rules_digest,
             DEFAULT_MAX_TURNS,
@@ -228,7 +227,8 @@ async fn verify_one(
             tracing::info!(
                 path = finding.path,
                 line = finding.line_start,
-                "agentic verifier exhausted turn budget; keeping finding"
+                turns = outcome.stats.turns,
+                "agentic verifier exhausted its budget; keeping finding"
             );
             Verdict::Uncertain
         }
