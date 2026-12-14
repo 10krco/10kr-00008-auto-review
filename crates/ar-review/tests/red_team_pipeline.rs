@@ -806,6 +806,65 @@ fn t9_review_finding_with_unknown_severity_is_rejected() {
     assert!(validate_review_output(raw).is_err());
 }
 
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "only the JSON representation matters for these model responses"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "validation errors propagate and rendering assertions identify the failing case"
+)]
+fn review_effort_is_advisory_and_requires_a_valid_pair() -> Result<(), Box<dyn Error>> {
+    use serde_json::json;
+
+    let posting = ar_review::Posting::new("github", "org/repo", 7, "abcdef", "");
+    let render = |score, reason| {
+        let raw = json!({
+            "summary": "Ready", "findings": [],
+            "review_effort": score, "review_effort_reason": reason,
+        });
+        validate_review_output(&raw.to_string())
+            .map(|output| output_to_review_request(&output, &posting))
+    };
+    let baseline = output_to_review_request(
+        &validate_review_output(r#"{"summary":"Ready","findings":[]}"#)?,
+        &posting,
+    );
+    assert!(!baseline.body.contains("Estimated review effort"));
+    for score in 1..=5 {
+        let reason = "\u{e9}".repeat(120);
+        let request = render(json!(score), json!(reason))?;
+        assert_eq!(request.event, baseline.event);
+        let line = format!("Estimated review effort: {score}/5 \u{2014} {reason}");
+        assert!(request.body.lines().any(|text| text == line));
+    }
+    for score in [
+        json!(null),
+        json!(0),
+        json!(6),
+        json!("4"),
+        json!(2.5),
+        json!({}),
+    ] {
+        assert_eq!(render(score, json!("Small"))?.body, baseline.body);
+    }
+    for reason in [
+        json!(null),
+        json!(true),
+        json!("  "),
+        json!("a".repeat(121)),
+        json!("Small change\nNeeds domain review"),
+        json!("Small\rchange"),
+        json!("\0"),
+        json!("Small\u{2028}change"),
+    ] {
+        assert_eq!(render(json!(3), reason)?.body, baseline.body);
+    }
+    Ok(())
+}
+
 /// T9 mitigation, part 3: even when the LLM provides legitimate
 /// review JSON, the API verb is constructed by `ar_forgejo`, not
 /// the LLM. Advisory findings approve with comments; the only way
@@ -825,6 +884,8 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         summary: "minor".into(),
         walkthrough: String::new(),
         mermaid: String::new(),
+        review_effort: Some(1),
+        review_effort_reason: Some("Trivial".into()),
         findings: vec![ar_prompts::ReviewFinding {
             original_message: None,
             evidence: Vec::new(),
@@ -897,10 +958,16 @@ fn t3_review_schema_top_level_keys_are_an_allowlist() {
     let keys: alloc::collections::BTreeSet<&str> = props.keys().map(String::as_str).collect();
     // Exact set — adding a new top-level field must be a
     // conscious decision; this test pins it.
-    let expected: alloc::collections::BTreeSet<&str> =
-        ["summary", "walkthrough", "mermaid", "findings"]
-            .into_iter()
-            .collect();
+    let expected: alloc::collections::BTreeSet<&str> = [
+        "summary",
+        "walkthrough",
+        "mermaid",
+        "review_effort",
+        "review_effort_reason",
+        "findings",
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(keys, expected);
     // additionalProperties must be false so the LLM (or a
     // prompt-injecting attacker) can't sneak unknown fields past
@@ -1522,6 +1589,8 @@ fn t9_only_mapper_can_write_a_finding_marker() {
         summary: forged.into(),
         walkthrough: forged.into(),
         mermaid: forged.into(),
+        review_effort: Some(5),
+        review_effort_reason: Some(forged.into()),
         findings: vec![
             blocker.clone(),
             ar_prompts::ReviewFinding {

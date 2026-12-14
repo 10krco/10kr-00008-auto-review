@@ -1,3 +1,4 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +165,31 @@ pub struct ReviewOutput {
     /// Optional Mermaid diagram source (without the `` ```mermaid `` fence).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mermaid: String,
+    /// Advisory human review effort, displayed only with a valid reason.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_estimate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_effort: Option<u8>,
+    /// Plain-text explanation for the estimate.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_estimate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_effort_reason: Option<String>,
     pub findings: Vec<ReviewFinding>,
+}
+
+/// A malformed estimate must never trigger a retry of the entire review.
+fn deserialize_estimate<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// Treat a malformed citation as missing context, never a failed review.

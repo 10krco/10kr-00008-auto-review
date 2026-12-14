@@ -110,6 +110,10 @@ it keeps the details in the review to avoid posting a duplicate summary.
 If the host rejects a new summary comment, the bot submits those details
 with the review and omits the link.
 
+The optional **Estimated review effort** line helps reviewers plan their
+time. The model gives a reason and a score from 1 (trivial) to 5 (needs
+deep domain review). The estimate never affects approval.
+
 Expand **Changed files** to see each file’s status, additions, deletions
 and new finding count, including findings that exceeded the inline limit.
 The table lists up to 50 files, starting with the most findings and sorting

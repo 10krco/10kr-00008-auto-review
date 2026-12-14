@@ -134,12 +134,7 @@ pub(super) async fn verify_agentic_with_evidence(
         return Verification::unavailable(output);
     }
 
-    let ReviewOutput {
-        summary,
-        walkthrough,
-        mermaid,
-        findings,
-    } = output;
+    let findings = output.findings;
 
     let mut kept: Vec<ReviewFinding> = Vec::with_capacity(findings.len());
     let mut dropped: usize = 0;
@@ -168,10 +163,8 @@ pub(super) async fn verify_agentic_with_evidence(
 
     Verification {
         output: ReviewOutput {
-            summary,
-            walkthrough,
-            mermaid,
             findings: kept,
+            ..output
         },
         uncertain,
         complete,
@@ -296,6 +289,8 @@ mod tests {
             summary: "s".into(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings,
         }
     }

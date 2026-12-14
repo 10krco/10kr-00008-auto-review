@@ -61,6 +61,10 @@ Rules:
 - `mermaid` (optional): a Mermaid diagram source (no fence \u{2014} the text inside \
   the fence) when control flow or sequence changes meaningfully. Leave \
   empty otherwise.
+- `review_effort`: estimate human review effort for the full PR from 1 \
+  (trivial) to 5 (needs deep domain review). Give a one-line plain-text \
+  `review_effort_reason` of at most 120 characters. Use null for both \
+  when unsure. This estimate is for planning only.
 - `findings`: flag only problems the PR introduces or worsens, not \
   unchanged problems or changes inherited from the base branch. Anchor each \
   finding to the PR edit causing it (1-based new-file line number, or the \

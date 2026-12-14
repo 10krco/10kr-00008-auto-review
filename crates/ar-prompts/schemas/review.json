@@ -3,7 +3,7 @@
   "title": "Review",
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "walkthrough", "mermaid", "findings"],
+  "required": ["summary", "walkthrough", "mermaid", "review_effort", "review_effort_reason", "findings"],
   "properties": {
     "summary": {
       "type": "string",
@@ -16,6 +16,16 @@
     "mermaid": {
       "type": "string",
       "description": "Optional Mermaid diagram source describing changed control flow. The text inside (without the ```mermaid fence). Empty string if not applicable."
+    },
+    "review_effort": {
+      "type": ["integer", "null"],
+      "enum": [1, 2, 3, 4, 5, null],
+      "description": "Estimated human review effort from 1 (trivial) to 5 (deep domain review), or null."
+    },
+    "review_effort_reason": {
+      "type": ["string", "null"],
+      "maxLength": 120,
+      "description": "Brief plain-text reason for the estimate, or null when there is no estimate."
     },
     "findings": {
       "type": "array",

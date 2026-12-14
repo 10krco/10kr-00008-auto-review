@@ -2530,6 +2530,8 @@ mod tests {
         let host = FakeReviewHost::default();
         let response = json!({
             "summary": "Credential fixture review",
+            "review_effort": Some::<u8>(4),
+            "review_effort_reason": "Many fixtures",
             "walkthrough": "Synthetic walkthrough.",
             "mermaid": format!("graph TD\n{}", "A-->B\n".repeat(5_000)),
             "findings": []
@@ -2582,6 +2584,7 @@ mod tests {
         );
         assert!(summary.contains("[review body truncated]"));
         assert!(summary.contains("profile: standard"));
+        assert!(summary.contains("Estimated review effort: 4/5 \u{2014} Many fixtures"));
         let (before_walkthrough, _) = summary
             .split_once("## Walkthrough")
             .expect("posted walkthrough");
@@ -2762,6 +2765,8 @@ mod tests {
             summary: String::new(),
             walkthrough: String::new(),
             mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
             findings: paths.iter().map(|path| finding(path)).collect(),
         }
     }
