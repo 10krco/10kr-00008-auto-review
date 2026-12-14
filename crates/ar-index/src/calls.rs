@@ -1,6 +1,9 @@
 //! Syntactic calls, without type inference or dynamic dispatch resolution.
 
-use crate::symbols::{grammar_for_path, parse, ExtractError};
+use crate::symbols::{grammar_for_path, parse, visit_symbols, ExtractError};
+use alloc::sync::Arc;
+use core::cmp::Reverse;
+use core::ops::RangeInclusive;
 use tree_sitter::Node;
 
 /// A bare callee name and the one-based line of that identifier.
@@ -8,7 +11,19 @@ use tree_sitter::Node;
 #[non_exhaustive]
 pub struct CallSite {
     pub callee: String,
+    /// Innermost named symbol containing the call, if any.
+    pub enclosing: Option<Arc<str>>,
     pub line: u32,
+}
+
+/// Keep only symbols whose ranges can still contain the next call.
+struct Enclosing {
+    /// Byte offset immediately after the definition.
+    end: usize,
+    /// Inclusive symbol line range.
+    lines: RangeInclusive<u32>,
+    /// Name shared by calls inside this definition.
+    name: Arc<str>,
 }
 
 /// Extract named calls in source order, including Rust macros.
@@ -22,35 +37,68 @@ pub fn extract_call_sites_for_path(
     path: &str,
     source: &str,
 ) -> Result<Vec<CallSite>, ExtractError> {
-    let Some((language, _)) = grammar_for_path(path) else {
+    let Some((language, load_query)) = grammar_for_path(path) else {
         return Ok(Vec::new());
     };
     let tree = parse(source, &language)?;
     let mut cursor = tree.walk();
-    let mut calls = Vec::new();
+    let mut identifiers = Vec::new();
     // Use a cursor instead of recursion for deeply nested expressions.
-    loop {
+    'walk: loop {
         let node = cursor.node();
         if let Some(identifier) = callee(node) {
-            if let Ok(name) = identifier.utf8_text(source.as_bytes()) {
-                calls.push(CallSite {
-                    callee: name.to_owned(),
-                    line: u32::try_from(identifier.start_position().row)
-                        .unwrap_or(u32::MAX)
-                        .saturating_add(1),
-                });
-            }
+            identifiers.push(identifier);
         }
         if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                calls.sort_by_key(|call| call.line);
-                return Ok(calls);
+                break 'walk;
             }
         }
     }
+
+    // A chain's outer method is visited before its receiver. Order by
+    // identifier and sweep nested symbol ranges once, outermost first.
+    identifiers.sort_unstable_by_key(Node::start_byte);
+    let mut ranges = Vec::new();
+    visit_symbols(source, tree.root_node(), load_query()?, |symbol, span| {
+        ranges.push((span, symbol));
+    });
+    ranges.sort_unstable_by_key(|entry| (entry.0.start, Reverse(entry.0.end)));
+    let mut remaining = ranges.into_iter().peekable();
+    let mut active = Vec::<Enclosing>::new();
+    let mut calls = Vec::new();
+    for identifier in identifiers {
+        let pos = identifier.start_byte();
+        let line = u32::try_from(identifier.start_position().row)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        while active.last().is_some_and(|symbol| symbol.end <= pos) {
+            active.pop();
+        }
+        while let Some((span, symbol)) = remaining.next_if(|entry| entry.0.start <= pos) {
+            if span.end > pos {
+                active.push(Enclosing {
+                    end: span.end,
+                    lines: symbol.line_start..=symbol.line_end,
+                    name: Arc::from(symbol.name),
+                });
+            }
+        }
+        if let Ok(name) = identifier.utf8_text(source.as_bytes()) {
+            calls.push(CallSite {
+                callee: name.to_owned(),
+                enclosing: active
+                    .last()
+                    .filter(|symbol| symbol.lines.contains(&line))
+                    .map(|symbol| Arc::clone(&symbol.name)),
+                line,
+            });
+        }
+    }
+    Ok(calls)
 }
 
 /// Follow only the fields naming a call. An arbitrary expression such as
@@ -81,6 +129,10 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chained_calls_preserve_source_order() {
+        check("a.py", "factory().run()", &[("factory", 1), ("run", 1)]);
+    }
 
     #[test]
     fn go_calls() {

@@ -22,11 +22,11 @@ use crate::diff::char_boundary_prefix;
 use crate::workspace_tools::{
     list_dir, read_file, search, ReadResult, SearchHit, WorkspaceToolError,
 };
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use ar_index::{
-    extract_call_sites_for_path, extract_symbols_for_path, index_workspace,
-    symbols::definition_lines, walker::visit_workspace, CallSite, IndexedSymbol, Symbol,
-    SymbolKind,
+    extract_call_sites_for_path, index_workspace, symbols::definition_lines,
+    walker::visit_workspace, IndexedSymbol,
 };
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{fence_nonce, fence_untrusted, process_nonce_salt};
@@ -134,7 +134,7 @@ pub struct LoopOutcome<T> {
 #[derive(Debug, Clone)]
 pub struct Toolbox {
     /// Shared lazily across all findings in the review.
-    calls: Arc<OnceLock<Option<Vec<FileCalls>>>>,
+    calls: Arc<OnceLock<Option<CallIndex>>>,
     /// One unpredictable marker per review.
     nonce: String,
     /// Workspace shared by all tools.
@@ -151,33 +151,17 @@ impl Toolbox {
         if name.is_empty() {
             return "Tool error: find_callers requires a name.".into();
         }
-        let Some(files) = self.calls.get_or_init(|| index_calls(&self.root)).as_ref() else {
+        let Some(index) = self.calls.get_or_init(|| index_calls(&self.root)).as_ref() else {
             return "Tool error: workspace indexing failed.".into();
         };
-        files
-            .iter()
-            .flat_map(|file| {
-                file.calls
-                    .iter()
-                    .filter(|call| call.callee == name)
-                    .map(|call| {
-                        let enclosing = file
-                            .symbols
-                            .iter()
-                            .filter(|symbol| {
-                                (symbol.line_start..=symbol.line_end).contains(&call.line)
-                            })
-                            .min_by_key(|symbol| {
-                                (
-                                    symbol.line_end.saturating_sub(symbol.line_start),
-                                    symbol.kind != SymbolKind::Function,
-                                )
-                            })
-                            .map_or("<module>", |symbol| symbol.name.as_str());
-                        format!("{}:{} in {enclosing}", file.path, call.line)
-                    })
+        index
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|location| {
+                let enclosing = location.enclosing.as_deref().unwrap_or("<module>");
+                format!("{}:{} in {enclosing}", location.path, location.line)
             })
-            .take(40)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -355,35 +339,47 @@ impl Toolbox {
     }
 }
 
-/// Store each path and its definition ranges only once, even in call-heavy files.
+/// One location in a source-ordered list of calls.
 #[derive(Debug)]
-struct FileCalls {
-    /// Named calls ordered by line.
-    calls: Vec<CallSite>,
-    /// Workspace-relative source path.
-    path: String,
-    /// Candidate enclosing definitions in the same source snapshot.
-    symbols: Vec<Symbol>,
+struct Location {
+    /// Name from the narrowest enclosing symbol.
+    enclosing: Option<Arc<str>>,
+    /// One-based identifier line.
+    line: u32,
+    /// Workspace-relative source path shared across locations.
+    path: Arc<str>,
 }
 
+/// Keep only locations that a lookup can return.
+type CallIndex = BTreeMap<String, Vec<Location>>;
+
 /// Walk once per review, including files with only module-level calls.
-fn index_calls(root: &Path) -> Option<Vec<FileCalls>> {
-    let mut files = Vec::new();
+fn index_calls(root: &Path) -> Option<CallIndex> {
+    let mut index = CallIndex::new();
     visit_workspace(root, |path, source| {
         if let Ok(calls) = extract_call_sites_for_path(path, source) {
-            if !calls.is_empty() {
-                files.push(FileCalls {
-                    calls,
-                    path: path.to_owned(),
-                    symbols: extract_symbols_for_path(path, source).unwrap_or_default(),
-                });
+            let file = Arc::<str>::from(path);
+            for call in calls {
+                let hits = index.entry(call.callee).or_default();
+                // Calls from the same file already arrive in source order.
+                let position = hits.partition_point(|hit| hit.path <= file);
+                if position < 40 {
+                    hits.insert(
+                        position,
+                        Location {
+                            enclosing: call.enclosing,
+                            line: call.line,
+                            path: Arc::clone(&file),
+                        },
+                    );
+                    hits.truncate(40);
+                }
             }
         }
         true
     })
     .ok()?;
-    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    Some(files)
+    Some(index)
 }
 
 /// Run a bounded JSON-action tool loop.

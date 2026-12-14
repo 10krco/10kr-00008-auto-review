@@ -8,6 +8,7 @@
 //! Supports Rust, Python, TypeScript/TSX and Go.
 
 use alloc::collections::BTreeSet;
+use core::ops::Range;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator as _};
@@ -45,6 +46,7 @@ const RUST_QUERY_SOURCE: &str = "
 
 /// Tree-sitter query capturing TypeScript/TSX definitions and their names.
 const TS_QUERY_SOURCE: &str = "
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @function
 (function_declaration  name: (identifier) @name)            @function
 (class_declaration     name: (type_identifier) @name)       @struct
 (interface_declaration name: (type_identifier) @name)       @trait
@@ -283,6 +285,17 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
 
 /// Parse `source` with `lang` and turn every `query` match that has both
 /// a `@name` capture and a kind capture into a [`Symbol`].
+fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symbol>, ExtractError> {
+    let tree = parse(source, lang)?;
+    let mut symbols = Vec::new();
+    visit_symbols(source, tree.root_node(), query, |symbol, _| {
+        symbols.push(symbol);
+    });
+    Ok(symbols)
+}
+
+/// Preserve exact containment when multiple symbols share the same line.
+#[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
 #[expect(
     clippy::indexing_slicing,
     reason = "tree-sitter capture indices always index the capture_names of the query that \
@@ -299,14 +312,16 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
     reason = "a tree-sitter row is a 0-based line index of an in-memory source, so row + 1 cannot \
               overflow usize"
 )]
-fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symbol>, ExtractError> {
-    let tree = parse(source, lang)?;
-    let root = tree.root_node();
+pub(crate) fn visit_symbols(
+    source: &str,
+    root: Node<'_>,
+    query: &Query,
+    mut visit: impl FnMut(Symbol, Range<usize>),
+) {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, source.as_bytes());
     let capture_names = query.capture_names();
 
-    let mut out = Vec::new();
     while let Some(query_match) = matches.next() {
         let mut kind: Option<SymbolKind> = None;
         let mut name: Option<String> = None;
@@ -328,15 +343,17 @@ fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symb
             }
         }
         if let (Some(found_kind), Some(found_name), Some(node)) = (kind, name, node_for_range) {
-            out.push(Symbol {
-                kind: found_kind,
-                name: found_name,
-                line_start: (node.start_position().row + 1) as u32,
-                line_end: (node.end_position().row + 1) as u32,
-            });
+            visit(
+                Symbol {
+                    kind: found_kind,
+                    name: found_name,
+                    line_start: (node.start_position().row + 1) as u32,
+                    line_end: (node.end_position().row + 1) as u32,
+                },
+                node.byte_range(),
+            );
         }
     }
-    Ok(out)
 }
 
 /// Parse with the selected grammar.

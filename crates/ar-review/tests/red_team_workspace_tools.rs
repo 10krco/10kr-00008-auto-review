@@ -886,6 +886,30 @@ mod directory_listing {
 mod identifier_lookups {
     use super::*;
     use ar_review::agent_loop::Toolbox;
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("lib.rs"),
+            "fn first() {} fn second() { target(); }",
+        )
+        .expect("source");
+        fs::write(
+            dir.path().join("ui.ts"),
+            "const target = () => 1;\nconst wrap = () => target();",
+        )
+        .expect("typescript");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("target"),
+            "lib.rs:1 in second\nui.ts:2 in wrap"
+        );
+        let references = toolbox.find_references("target");
+        let mut hits = references.lines().collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(hits, ["lib.rs:1", "ui.ts:2"]);
+    }
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
