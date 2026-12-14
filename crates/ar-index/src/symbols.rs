@@ -64,6 +64,8 @@ const PYTHON_VERIFIER: &str = "
 (parameters (default_parameter name: (identifier) @parameter))
 (parameters (typed_default_parameter name: (identifier) @parameter))
 (parameters (typed_parameter (identifier) @parameter))
+(parameters (typed_parameter (list_splat_pattern (identifier) @parameter)))
+(parameters (typed_parameter (dictionary_splat_pattern (identifier) @parameter)))
 (parameters (list_splat_pattern (identifier) @parameter))
 (parameters (dictionary_splat_pattern (identifier) @parameter))
 (aliased_import alias: (identifier) @binding)

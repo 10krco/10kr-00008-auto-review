@@ -1012,6 +1012,21 @@ mod identifier_lookups {
 
     #[test]
     #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_typed_variadic_parameters_precede_writes() {
+        let dir = tempdir().expect("workspace");
+        for parameter in ["*target: int", "**target: int"] {
+            let source = format!("def f({parameter}):\n    target = normalize(target)");
+            fs::write(dir.path().join("app.py"), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                "app.py:2",
+                "{parameter}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn script_private_names_are_distinct() {
         let dir = tempdir().expect("workspace");
         let source = "class C {\n  #target() {}\n  target() {}\n  run() {\n    this.target();\n    this.#target();\n  }\n}";
