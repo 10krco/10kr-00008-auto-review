@@ -5,9 +5,10 @@
 //! Used by Milestone 2 RAG indexing as the first step before embedding
 //! and storing in `LanceDB`.
 //!
-//! Currently Rust-only. Other languages (Python, TypeScript, Go) will
-//! land as separate modules as their grammars get wired in.
+//! Supports Rust, Python, TypeScript/TSX and Go.
 
+use alloc::collections::BTreeSet;
+use core::ops::Range;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator as _};
@@ -21,6 +22,28 @@ const GO_QUERY_SOURCE: &str = "
 (var_declaration   (var_spec   name: (identifier) @name))    @static
 ";
 
+/// Verifier lookup patterns, kept separate from embedding inputs.
+const GO_VERIFIER: &str = "
+(import_spec name: (package_identifier) @binding)
+(method_elem name: (field_identifier) @binding)
+(type_alias name: (type_identifier) @binding)
+(parameter_declaration name: (identifier) @binding)
+(variadic_parameter_declaration name: (identifier) @binding)
+(type_parameter_declaration name: (identifier) @binding)
+(field_declaration name: (field_identifier) @binding)
+(var_spec name: (identifier) @binding)
+(const_spec name: (identifier) @binding)
+[(var_spec value: (expression_list)) (const_spec value: (expression_list))] @initializer
+(range_clause left: (expression_list (identifier) @binding) \":=\")
+(receive_statement left: (expression_list (identifier) @binding) \":=\")
+(type_switch_statement alias: (expression_list (identifier) @binding))
+; Multi-name short declarations may reassign existing variables.
+(short_var_declaration left: (expression_list . (identifier) @binding .))
+(function_declaration name: (identifier) @name)              @function
+(method_declaration   name: (field_identifier) @name)        @function
+(type_spec name: (type_identifier) @name) @struct
+";
+
 /// Tree-sitter query capturing Python definitions and their names.
 const PYTHON_QUERY_SOURCE: &str = "
 (function_definition  name: (identifier) @name)         @function
@@ -28,6 +51,36 @@ const PYTHON_QUERY_SOURCE: &str = "
 (decorated_definition (function_definition name: (identifier) @name)) @function
 (decorated_definition (class_definition    name: (identifier) @name)) @struct
 ";
+
+/// Verifier lookup patterns, kept separate from embedding inputs.
+const PYTHON_VERIFIER: &str = "
+(assignment left: (identifier) @assignment)
+(for_statement left: (identifier) @assignment)
+(assignment left: [(pattern_list (identifier) @assignment)
+                   (tuple_pattern (identifier) @assignment)
+                   (list_pattern (identifier) @assignment)])
+(for_statement left: [(pattern_list (identifier) @assignment)
+                   (tuple_pattern (identifier) @assignment)
+                   (list_pattern (identifier) @assignment)])
+(named_expression name: (identifier) @assignment)
+(as_pattern alias: (as_pattern_target) @assignment)
+(global_statement (identifier) @existing)
+(nonlocal_statement (identifier) @existing)
+(lambda_parameters (identifier) @parameter)
+(lambda_parameters (default_parameter name: (identifier) @parameter))
+(lambda_parameters (list_splat_pattern (identifier) @parameter))
+(lambda_parameters (dictionary_splat_pattern (identifier) @parameter))
+(parameters (identifier) @parameter)
+(parameters (default_parameter name: (identifier) @parameter))
+(parameters (typed_default_parameter name: (identifier) @parameter))
+(parameters (typed_parameter (identifier) @parameter))
+(parameters (typed_parameter (list_splat_pattern (identifier) @parameter)))
+(parameters (typed_parameter (dictionary_splat_pattern (identifier) @parameter)))
+(parameters (list_splat_pattern (identifier) @parameter))
+(parameters (dictionary_splat_pattern (identifier) @parameter))
+(aliased_import alias: (identifier) @binding)
+(import_statement name: (dotted_name . (identifier) @binding))
+(import_from_statement name: (dotted_name . (identifier) @binding))";
 
 /// Tree-sitter query capturing Rust definitions and their names.
 const RUST_QUERY_SOURCE: &str = "
@@ -43,6 +96,16 @@ const RUST_QUERY_SOURCE: &str = "
 (macro_definition    name: (identifier) @name)             @macro
 ";
 
+/// Verifier lookup patterns, kept separate from embedding inputs.
+const RUST_VERIFIER: &str = "
+(use_as_clause alias: (identifier) @binding)
+(associated_type name: (type_identifier) @binding)
+(enum_variant name: (identifier) @binding)
+(field_declaration name: (field_identifier) @binding)
+(parameter pattern: (identifier) @binding)
+(let_declaration pattern: (identifier) @binding)
+(function_signature_item name: (identifier) @binding)";
+
 /// Tree-sitter query capturing TypeScript/TSX definitions and their names.
 const TS_QUERY_SOURCE: &str = "
 (function_declaration  name: (identifier) @name)            @function
@@ -52,6 +115,92 @@ const TS_QUERY_SOURCE: &str = "
 (type_alias_declaration name: (type_identifier) @name)      @type_alias
 (method_definition     name: (property_identifier) @name)   @function
 ";
+
+/// Local definitions common to JavaScript, TypeScript and JSX.
+const SCRIPT_VERIFIER: &str = "
+(catch_clause parameter: (identifier) @binding)
+(for_in_statement kind: _ left: (identifier) @binding)
+(function_expression name: (identifier) @name) @function
+(generator_function name: (identifier) @name) @function
+(import_clause (identifier) @binding)
+(namespace_import (identifier) @binding)
+(import_specifier alias: (identifier) @binding)
+(import_specifier name: (identifier) @binding !alias)
+(arrow_function parameter: (identifier) @binding)
+(variable_declarator name: (identifier) @binding)
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function) (parenthesized_expression [(arrow_function) (function_expression) (generator_function)])]) @function
+";
+
+/// Verifier lookup patterns, kept separate from embedding inputs.
+const TS_VERIFIER: &str = "
+(class name: (type_identifier) @name) @struct
+(generator_function_declaration name: (identifier) @name) @function
+(import_require_clause (identifier) @binding)
+(import_alias . (identifier) @binding)
+(abstract_method_signature name: (property_identifier) @binding)
+(property_signature name: (property_identifier) @binding)
+(enum_body name: (property_identifier) @binding)
+(enum_assignment name: (property_identifier) @binding)
+(required_parameter pattern: (identifier) @binding)
+(required_parameter (rest_pattern (identifier) @binding))
+(type_parameter name: (type_identifier) @binding)
+(optional_parameter pattern: (identifier) @binding)
+(public_field_definition name: (property_identifier) @binding)
+(function_signature name: (identifier) @binding)
+(method_signature name: (property_identifier) @binding)
+(method_definition name: (private_property_identifier) @name) @function
+(public_field_definition name: (private_property_identifier) @binding)
+";
+
+/// Load the symbol query only for callers that need definitions.
+type SymbolQuery = fn(QueryPurpose) -> Result<&'static Query, ExtractError>;
+
+/// Independent caches keep embedding and verifier grammar patterns separate.
+struct Queries {
+    /// Shared workspace symbols.
+    index: OnceLock<Result<Query, String>>,
+    /// Verifier definitions, including local bindings.
+    verifier: OnceLock<Result<Query, String>>,
+}
+
+impl Queries {
+    /// Compile the requested pattern set once per language.
+    fn load(
+        &'static self,
+        purpose: QueryPurpose,
+        language: &Language,
+        index: &str,
+        verifier: impl FnOnce() -> String,
+    ) -> Result<&'static Query, ExtractError> {
+        let compile =
+            |source: &str| Query::new(language, source).map_err(|error| error.to_string());
+        let entry = match purpose {
+            QueryPurpose::Index => self.index.get_or_init(|| compile(index)),
+            QueryPurpose::Verifier => self.verifier.get_or_init(|| compile(&verifier())),
+        };
+        entry
+            .as_ref()
+            .map_err(|message| ExtractError::Query(message.clone()))
+    }
+
+    /// Start with two empty caches.
+    const fn new() -> Self {
+        Self {
+            index: OnceLock::new(),
+            verifier: OnceLock::new(),
+        }
+    }
+}
+
+/// The verifier needs additional local definitions and finer spans.
+#[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
+#[derive(Clone, Copy)]
+pub(crate) enum QueryPurpose {
+    /// Symbol extraction for workspace embeddings.
+    Index,
+    /// Call and reference lookups.
+    Verifier,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +250,84 @@ pub enum ExtractError {
     Query(String),
 }
 
+/// Follow lexical bodies, keeping names and default expressions in
+/// the outer scope. Parameter names belong to the function itself.
+fn python_scope(identifier: Node<'_>, parameter: bool) -> Option<usize> {
+    let mut node = identifier;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "module" => return Some(parent.id()),
+            "class_definition" | "function_definition" | "lambda"
+                if parameter || parent.child_by_field_name("body") == Some(node) =>
+            {
+                return Some(parent.id());
+            }
+            _ => node = parent,
+        }
+    }
+    None
+}
+
+/// Lines containing a definition's name, which may follow a decorator
+/// or the first line of a multiline declaration. Queries also mark
+/// simple local bindings with `@binding` so these definitions are
+/// excluded without adding them to the symbol index.
+///
+/// # Errors
+///
+/// Returns an error when the grammar, query or parser fails.
+#[inline]
+pub fn definition_lines(
+    path: &str,
+    source: &str,
+    name: &str,
+) -> Result<BTreeSet<usize>, ExtractError> {
+    let mut lines = BTreeSet::new();
+    if let Some((language, load_query)) = grammar_for_path(path, QueryPurpose::Verifier) {
+        let query = load_query(QueryPurpose::Verifier)?;
+        let tree = parse(source, &language)?;
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+        let name_index = query.capture_index_for_name("name");
+        let binding_index = query.capture_index_for_name("binding");
+        let assignment = query.capture_index_for_name("assignment");
+        let existing = query.capture_index_for_name("existing");
+        let parameter = query.capture_index_for_name("parameter");
+        let mut bound_scopes = BTreeSet::new();
+        while let Some(found) = matches.next() {
+            for capture in found.captures() {
+                let index = Some(capture.index);
+                if ![name_index, binding_index, assignment, existing, parameter].contains(&index)
+                    || !capture
+                        .node
+                        .utf8_text(source.as_bytes())
+                        .is_ok_and(|text| text == name || text.strip_prefix("r#") == Some(name))
+                {
+                    continue;
+                }
+                // An impl uses its type as a label for caller attribution.
+                if capture
+                    .node
+                    .parent()
+                    .is_some_and(|node| node.kind() == "impl_item")
+                {
+                    continue;
+                }
+                // Python binds a bare name on its first assignment in a
+                // scope. A global or nonlocal declaration redirects writes.
+                if assignment.is_some() {
+                    let first = bound_scopes.insert(python_scope(capture.node, index == parameter));
+                    if index == existing || (index == assignment && !first) {
+                        continue;
+                    }
+                }
+                lines.insert(capture.node.start_position().row.saturating_add(1));
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// Extract top-level symbols from a Go source file. Method definitions
 /// map to [`SymbolKind::Function`]; `type` declarations (whether
 /// struct, interface, or alias) all map to [`SymbolKind::Struct`] for
@@ -117,7 +344,11 @@ pub enum ExtractError {
               its sibling per-language extractors; renaming one would break that family"
 )]
 pub fn extract_go_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
-    extract_with(source, &tree_sitter_go::LANGUAGE.into(), go_query()?)
+    extract_with(
+        source,
+        &tree_sitter_go::LANGUAGE.into(),
+        go_query(QueryPurpose::Index)?,
+    )
 }
 
 /// Extract top-level symbols from a Python source file. `class` defs map
@@ -137,7 +368,7 @@ pub fn extract_python_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError>
     extract_with(
         source,
         &tree_sitter_python::LANGUAGE.into(),
-        python_query()?,
+        python_query(QueryPurpose::Index)?,
     )
 }
 
@@ -153,7 +384,11 @@ pub fn extract_python_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError>
               its sibling per-language extractors; renaming one would break that family"
 )]
 pub fn extract_rust_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
-    extract_with(source, &tree_sitter_rust::LANGUAGE.into(), rust_query()?)
+    extract_with(
+        source,
+        &tree_sitter_rust::LANGUAGE.into(),
+        rust_query(QueryPurpose::Index)?,
+    )
 }
 
 /// Pick the right extractor for a path's extension and run it.
@@ -164,32 +399,85 @@ pub fn extract_rust_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
 ///
 /// Returns an [`ExtractError`] when the chosen extractor fails.
 #[inline]
+pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>, ExtractError> {
+    let Some((language, query)) = grammar_for_path(path, QueryPurpose::Index) else {
+        return Ok(Vec::new());
+    };
+    extract_with(source, &language, query(QueryPurpose::Index)?)
+}
+
+/// Keep extension handling common to symbol and call extraction.
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
     reason = "the path is lowercased into `lower` first, so these suffix checks already match \
               extensions case-insensitively"
 )]
-pub fn extract_symbols_for_path(path: &str, source: &str) -> Result<Vec<Symbol>, ExtractError> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "the opposite pub_without_shorthand lint also applies, keep crate visibility consistent"
+)]
+pub(crate) fn grammar_for_path(
+    path: &str,
+    purpose: QueryPurpose,
+) -> Option<(Language, SymbolQuery)> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
-        extract_rust_symbols(source)
+        Some((tree_sitter_rust::LANGUAGE.into(), rust_query))
     } else if lower.ends_with(".py") {
-        extract_python_symbols(source)
+        Some((tree_sitter_python::LANGUAGE.into(), python_query))
     } else if lower.ends_with(".go") {
-        extract_go_symbols(source)
+        Some((tree_sitter_go::LANGUAGE.into(), go_query))
+    } else if is_javascript(path) {
+        // JavaScript may contain JSX. Preserve the historical embedding grammar.
+        match purpose {
+            QueryPurpose::Verifier => {
+                Some((tree_sitter_javascript::LANGUAGE.into(), javascript_query))
+            }
+            QueryPurpose::Index => {
+                Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
+            }
+        }
     } else if lower.ends_with(".tsx") {
-        extract_tsx_symbols(source)
+        Some((tree_sitter_typescript::LANGUAGE_TSX.into(), tsx_query))
     } else if lower.ends_with(".ts")
-        || lower.ends_with(".js")
-        || lower.ends_with(".jsx")
-        || lower.ends_with(".cjs")
-        || lower.ends_with(".mjs")
+        || (matches!(purpose, QueryPurpose::Verifier)
+            && (lower.ends_with(".mts") || lower.ends_with(".cts")))
     {
-        // tree-sitter-typescript also parses JS sources (TS is a superset).
-        extract_typescript_symbols(source)
+        Some((tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query))
     } else {
-        Ok(Vec::new())
+        None
     }
+}
+
+/// JavaScript accepts JSX and compares values where TSX can parse generics.
+fn javascript_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    const SOURCE: &str = "
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(class_declaration name: (identifier) @name) @struct
+(class name: (identifier) @name) @struct
+(method_definition name: [(property_identifier) (private_property_identifier)] @name) @function
+(field_definition property: [(property_identifier) (private_property_identifier)] @binding)
+(formal_parameters (identifier) @binding)
+(formal_parameters (assignment_pattern left: (identifier) @binding))
+(formal_parameters (rest_pattern (identifier) @binding))
+";
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_javascript::LANGUAGE.into(),
+        SOURCE,
+        || format!("{SOURCE}{SCRIPT_VERIFIER}"),
+    )
+}
+
+/// JavaScript files may contain JSX.
+fn is_javascript(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["js", "jsx", "mjs", "cjs"]
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+    })
 }
 
 /// Extract top-level symbols from a TSX (`.tsx`) source file. Same
@@ -209,7 +497,7 @@ pub fn extract_tsx_symbols(source: &str) -> Result<Vec<Symbol>, ExtractError> {
     extract_with(
         source,
         &tree_sitter_typescript::LANGUAGE_TSX.into(),
-        tsx_query()?,
+        tsx_query(QueryPurpose::Index)?,
     )
 }
 
@@ -230,17 +518,66 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
     extract_with(
         source,
         &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        ts_query()?,
+        ts_query(QueryPurpose::Index)?,
     )
 }
 
 /// Parse `source` with `lang` and turn every `query` match that has both
 /// a `@name` capture and a kind capture into a [`Symbol`].
-#[expect(
-    clippy::map_err_ignore,
-    reason = "ExtractError::Language carries no payload and its Display text is fixed; the \
-              grammar version mismatch detail is dropped to keep that error variant unchanged"
-)]
+fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symbol>, ExtractError> {
+    let tree = parse(source, lang)?;
+    let mut symbols = Vec::new();
+    visit_symbols(source, tree.root_node(), query, |symbol, _| {
+        symbols.push(symbol);
+    });
+    Ok(symbols)
+}
+
+/// Go declares several names in a single spec. Only assign ownership
+/// when every name has a distinct expression. A multi-result call with
+/// several destinations belongs to the surrounding function or module.
+fn go_initializers(spec: Node<'_>, source: &str, visit: &mut impl FnMut(Symbol, Range<usize>)) {
+    let Some(values) = spec.child_by_field_name("value") else {
+        return;
+    };
+    let mut cursor = spec.walk();
+    let names: Vec<_> = spec
+        .children_by_field_name("name", &mut cursor)
+        .filter(|node| node.kind() == "identifier")
+        .collect();
+    let expressions: Vec<_> = values
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra())
+        .collect();
+    if names.len() != expressions.len() {
+        return;
+    }
+    for (name, value) in names.into_iter().zip(expressions) {
+        let Ok(identifier) = name.utf8_text(source.as_bytes()) else {
+            continue;
+        };
+        if identifier == "_" {
+            continue;
+        }
+        let line = |row: usize| u32::try_from(row.saturating_add(1)).unwrap_or(u32::MAX);
+        visit(
+            Symbol {
+                kind: if spec.kind() == "const_spec" {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Static
+                },
+                name: identifier.to_owned(),
+                line_start: line(value.start_position().row),
+                line_end: line(value.end_position().row),
+            },
+            value.byte_range(),
+        );
+    }
+}
+
+/// Preserve exact containment when multiple symbols share the same line.
+#[expect(clippy::pub_with_shorthand, reason = "consistent crate visibility")]
 #[expect(
     clippy::indexing_slicing,
     reason = "tree-sitter capture indices always index the capture_names of the query that \
@@ -257,24 +594,26 @@ pub fn extract_typescript_symbols(source: &str) -> Result<Vec<Symbol>, ExtractEr
     reason = "a tree-sitter row is a 0-based line index of an in-memory source, so row + 1 cannot \
               overflow usize"
 )]
-fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symbol>, ExtractError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(lang)
-        .map_err(|_| ExtractError::Language)?;
-    let tree = parser.parse(source, None).ok_or(ExtractError::Parse)?;
-    let root = tree.root_node();
+pub(crate) fn visit_symbols(
+    source: &str,
+    root: Node<'_>,
+    query: &Query,
+    mut visit: impl FnMut(Symbol, Range<usize>),
+) {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, source.as_bytes());
     let capture_names = query.capture_names();
 
-    let mut out = Vec::new();
     while let Some(query_match) = matches.next() {
         let mut kind: Option<SymbolKind> = None;
         let mut name: Option<String> = None;
         let mut node_for_range: Option<Node> = None;
         for cap in query_match.captures() {
             let cap_name = capture_names[cap.index as usize];
+            if cap_name == "initializer" {
+                go_initializers(cap.node, source, &mut visit);
+                continue;
+            }
             if cap_name == "name" {
                 name = Some(
                     cap.node
@@ -290,27 +629,46 @@ fn extract_with(source: &str, lang: &Language, query: &Query) -> Result<Vec<Symb
             }
         }
         if let (Some(found_kind), Some(found_name), Some(node)) = (kind, name, node_for_range) {
-            out.push(Symbol {
-                kind: found_kind,
-                name: found_name,
-                line_start: (node.start_position().row + 1) as u32,
-                line_end: (node.end_position().row + 1) as u32,
-            });
+            visit(
+                Symbol {
+                    kind: found_kind,
+                    name: found_name,
+                    line_start: (node.start_position().row + 1) as u32,
+                    line_end: (node.end_position().row + 1) as u32,
+                },
+                node.byte_range(),
+            );
         }
     }
-    Ok(out)
+}
+
+/// Parse with the selected grammar.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "ExtractError::Language carries no payload and its Display text is fixed; the \
+              grammar version mismatch detail is dropped to keep that error variant unchanged"
+)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "the opposite pub_without_shorthand lint also applies, keep crate visibility consistent"
+)]
+pub(crate) fn parse(source: &str, lang: &Language) -> Result<tree_sitter::Tree, ExtractError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(lang)
+        .map_err(|_| ExtractError::Language)?;
+    parser.parse(source, None).ok_or(ExtractError::Parse)
 }
 
 /// Lazily compiled [`GO_QUERY_SOURCE`], shared by every Go extraction.
-fn go_query() -> Result<&'static Query, ExtractError> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    let entry = QUERY.get_or_init(|| {
-        let lang: Language = tree_sitter_go::LANGUAGE.into();
-        Query::new(&lang, GO_QUERY_SOURCE).map_err(|error| error.to_string())
-    });
-    entry
-        .as_ref()
-        .map_err(|message| ExtractError::Query(message.clone()))
+fn go_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_go::LANGUAGE.into(),
+        GO_QUERY_SOURCE,
+        || GO_VERIFIER.to_owned(),
+    )
 }
 
 /// Symbol kind named by a query capture, or `None` for captures (such as
@@ -332,51 +690,47 @@ fn kind_from_capture(cap_name: &str) -> Option<SymbolKind> {
 }
 
 /// Lazily compiled [`PYTHON_QUERY_SOURCE`], shared by every Python extraction.
-fn python_query() -> Result<&'static Query, ExtractError> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    let entry = QUERY.get_or_init(|| {
-        let lang: Language = tree_sitter_python::LANGUAGE.into();
-        Query::new(&lang, PYTHON_QUERY_SOURCE).map_err(|error| error.to_string())
-    });
-    entry
-        .as_ref()
-        .map_err(|message| ExtractError::Query(message.clone()))
+fn python_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_python::LANGUAGE.into(),
+        PYTHON_QUERY_SOURCE,
+        || format!("{PYTHON_QUERY_SOURCE}{PYTHON_VERIFIER}"),
+    )
 }
 
 /// Lazily compiled [`RUST_QUERY_SOURCE`], shared by every Rust extraction.
-fn rust_query() -> Result<&'static Query, ExtractError> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    let entry = QUERY.get_or_init(|| {
-        let lang: Language = tree_sitter_rust::LANGUAGE.into();
-        Query::new(&lang, RUST_QUERY_SOURCE).map_err(|error| error.to_string())
-    });
-    entry
-        .as_ref()
-        .map_err(|message| ExtractError::Query(message.clone()))
+fn rust_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_rust::LANGUAGE.into(),
+        RUST_QUERY_SOURCE,
+        || format!("{RUST_QUERY_SOURCE}{RUST_VERIFIER}"),
+    )
 }
 
 /// [`TS_QUERY_SOURCE`] compiled for the TypeScript grammar.
-fn ts_query() -> Result<&'static Query, ExtractError> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    let entry = QUERY.get_or_init(|| {
-        let lang: Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
-        Query::new(&lang, TS_QUERY_SOURCE).map_err(|error| error.to_string())
-    });
-    entry
-        .as_ref()
-        .map_err(|message| ExtractError::Query(message.clone()))
+fn ts_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        TS_QUERY_SOURCE,
+        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}{SCRIPT_VERIFIER}"),
+    )
 }
 
 /// [`TS_QUERY_SOURCE`] compiled for the TSX grammar.
-fn tsx_query() -> Result<&'static Query, ExtractError> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    let entry = QUERY.get_or_init(|| {
-        let lang: Language = tree_sitter_typescript::LANGUAGE_TSX.into();
-        Query::new(&lang, TS_QUERY_SOURCE).map_err(|error| error.to_string())
-    });
-    entry
-        .as_ref()
-        .map_err(|message| ExtractError::Query(message.clone()))
+fn tsx_query(purpose: QueryPurpose) -> Result<&'static Query, ExtractError> {
+    static QUERIES: Queries = Queries::new();
+    QUERIES.load(
+        purpose,
+        &tree_sitter_typescript::LANGUAGE_TSX.into(),
+        TS_QUERY_SOURCE,
+        || format!("{TS_QUERY_SOURCE}{TS_VERIFIER}{SCRIPT_VERIFIER}"),
+    )
 }
 
 #[cfg(test)]

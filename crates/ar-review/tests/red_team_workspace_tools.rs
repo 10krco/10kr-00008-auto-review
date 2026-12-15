@@ -1,7 +1,7 @@
 //! Red-team integration tests for the workspace-inspection tools.
 //!
 //! The cloned PR working tree is attacker-controlled. The agentic
-//! verifier hands the cheap-tier LLM `read_file`, `list_dir` and `search` over
+//! verifier hands the cheap-tier LLM `read_file`, `list_dir`, `search` and identifier lookups over
 //! that tree; all must refuse to escape the workspace, even when
 //! the attacker arranges the filesystem to encourage escape.
 //!
@@ -879,5 +879,604 @@ mod directory_listing {
                 .map(|number| format!("{number:04}"))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod identifier_lookups {
+    use super::*;
+    use ar_review::agent_loop::Toolbox;
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn module_suffixes_use_typescript_lookups() {
+        for path in ["module.mts", "module.cts"] {
+            let dir = tempdir().expect("workspace");
+            fs::write(
+                dir.path().join(path),
+                "export function target() {}\ntarget()",
+            )
+            .expect("source");
+            let toolbox = Toolbox::new(dir.path());
+            assert_eq!(toolbox.find_references("target"), format!("{path}:2"));
+            assert_eq!(
+                toolbox.find_callers("target"),
+                format!("{path}:2 in <module>")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn transparent_typescript_callees() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("a.ts"), "function run() {\ntarget!();\n(obj.target as Fn)();\n(target satisfies Fn)();\n(<Fn>target)();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("target"),
+            "a.ts:2 in run\na.ts:3 in run\na.ts:4 in run\na.ts:5 in run"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_keep_script_dollar_signs_in_names() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("ui.tsx"),
+            "$target()\ntarget$more()\ntarget()",
+        )
+        .expect("source");
+        fs::write(dir.path().join("lib.js"), "$target()\ntarget$more()").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(toolbox.find_references("target"), "ui.tsx:3");
+        for (name, row) in [("$target", "1"), ("target$more", "2")] {
+            let references = toolbox.find_references(name);
+            let mut hits = references.lines().collect::<Vec<_>>();
+            hits.sort_unstable();
+            assert_eq!(hits, [format!("lib.js:{row}"), format!("ui.tsx:{row}")]);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_mixed_go_assignments() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("main.go"), "package main\nfunc f() {\nvar err error\nvalue, err := load()\nerr, next := again()\n}").expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("err"),
+            "main.go:4\nmain.go:5"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_writes_after_python_targets() {
+        for header in [
+            "for target in items:",
+            "for key, target in items:",
+            "for (target, value) in items:",
+            "with resource() as target:",
+            "if target := read():",
+            "target, other = pair\nif ready:",
+            "try:\n    run()\nexcept Error as target:",
+        ] {
+            let dir = tempdir().expect("workspace");
+            let source = format!("{header}\n    target = normalize(target)");
+            fs::write(dir.path().join("app.py"), &source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                format!("app.py:{}", source.lines().count()),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_defaults_bind_in_enclosing_scope() {
+        let dir = tempdir().expect("workspace");
+        let source = "def f(x=(target := 1)): pass\ntarget = normalize(target)";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:2"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_lambda_body_does_not_bind_in_enclosing_scope() {
+        let dir = tempdir().expect("workspace");
+        let source = "f = lambda: (target := 1)\ntarget = 2\nprint(target)";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:3"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_lambda_parameters_precede_writes() {
+        let dir = tempdir().expect("workspace");
+        for parameter in ["target", "target=None", "*target", "**target"] {
+            let source = format!("f = lambda {parameter}: (\n    target := normalize(target)\n)");
+            fs::write(dir.path().join("app.py"), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                "app.py:2",
+                "{parameter}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn python_typed_variadic_parameters_precede_writes() {
+        let dir = tempdir().expect("workspace");
+        for parameter in ["*target: int", "**target: int"] {
+            let source = format!("def f({parameter}):\n    target = normalize(target)");
+            fs::write(dir.path().join("app.py"), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                "app.py:2",
+                "{parameter}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_private_names_are_distinct() {
+        let dir = tempdir().expect("workspace");
+        let source = "class C {\n  #target() {}\n  target() {}\n  run() {\n    this.target();\n    this.#target();\n  }\n}";
+        fs::write(dir.path().join("app.js"), source).expect("source");
+        let tools = Toolbox::new(dir.path());
+        assert_eq!(tools.find_references("target"), "app.js:5");
+        assert_eq!(tools.find_references("#target"), "app.js:6");
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_named_constructors_have_callers() {
+        for path in ["app.js", "app.ts", "app.tsx"] {
+            let dir = tempdir().expect("workspace");
+            let source =
+                "function build() {\n  new Target();\n  new ns.Target();\n  new Target;\n}";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_callers("Target"),
+                format!("{path}:2 in build\n{path}:3 in build\n{path}:4 in build")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn generic_instantiation_preserves_callers() {
+        for path in ["app.ts", "app.tsx"] {
+            let dir = tempdir().expect("workspace");
+            let source = "function build() {\n target<number>();\n (target<number>)();\n (obj.target<number>)();\n}";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:2 in build\n{path}:3 in build\n{path}:4 in build")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn jsx_text_is_not_a_call() {
+        for path in ["app.jsx", "app.js", "app.mjs", "app.cjs"] {
+            let dir = tempdir().expect("workspace");
+            let source = "const text = <p>target()</p>;\nconst view = <p>{target()}</p>;";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:2 in <module>")
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_comparisons_are_not_calls_in_javascript() {
+        for path in [
+            "app.js", "app.jsx", "app.mjs", "app.cjs", "app.ts", "app.tsx",
+        ] {
+            let dir = tempdir().expect("workspace");
+            let source = "const result = lower < middle > (upper);\nlower(upper);\nlower < middle > (upper)();";
+            fs::write(dir.path().join(path), source).expect("source");
+            let expected = if matches!(path, "app.ts" | "app.tsx") {
+                format!("{path}:1 in <module>\n{path}:2 in <module>\n{path}:3 in <module>")
+            } else {
+                format!("{path}:2 in <module>")
+            };
+            if path.contains(".js") || path.ends_with("mjs") || path.ends_with("cjs") {
+                assert_eq!(
+                    Toolbox::new(dir.path()).find_callers("upper"),
+                    format!("{path}:3 in <module>")
+                );
+            }
+            assert_eq!(Toolbox::new(dir.path()).find_callers("lower"), expected);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn raw_rust_callers_share_a_name_with_ordinary_calls() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("a.rs"), "fn r#target() {}\nfn run() {\nr#target();\ntarget();\nobj.r#target();\nr#target!();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        let expected = "a.rs:3 in run\na.rs:4 in run\na.rs:5 in run\na.rs:6 in run";
+        assert_eq!(toolbox.find_callers("target"), expected);
+        assert_eq!(toolbox.find_callers("r#target"), expected);
+        assert_eq!(
+            toolbox.find_references("target"),
+            "a.rs:3\na.rs:4\na.rs:5\na.rs:6"
+        );
+        assert_eq!(
+            toolbox.find_references("r#target"),
+            "a.rs:3\na.rs:5\na.rs:6"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn go_clause_bindings_exclude_declarations_and_retain_writes() {
+        for (header, expected) in [
+            ("for target := range items {", "a.go:4"),
+            ("for _, target := range items {", "a.go:4"),
+            ("for target = range items {", "a.go:3\na.go:4"),
+            ("select { case target := <-ch:", "a.go:4"),
+            ("select { case target = <-ch:", "a.go:3\na.go:4"),
+            ("switch target := v.(type) { case int:", "a.go:4"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(
+                dir.path().join("a.go"),
+                format!("package p\nfunc run() {{\n{header}\n report(target)\n}}\n}}"),
+            )
+            .expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("target"),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_local_bindings_are_distinct_from_uses() {
+        for path in ["app.js", "app.ts", "app.tsx"] {
+            for source in [
+                "try {} catch (target) {\n report(target);\n}",
+                "for (const target of items) {\n report(target);\n}",
+                "for (let target in items) {\n report(target);\n}",
+                "function run(...target) {\n report(target);\n}",
+                "let target;\nfor (target of items) {}",
+            ] {
+                let dir = tempdir().expect("workspace");
+                fs::write(dir.path().join(path), source).expect("source");
+                assert_eq!(
+                    Toolbox::new(dir.path()).find_references("target"),
+                    format!("{path}:2"),
+                    "{source}"
+                );
+            }
+        }
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("types.ts"),
+            "function run<T>(\n values: T[]) {}",
+        )
+        .expect("source");
+        assert_eq!(Toolbox::new(dir.path()).find_references("T"), "types.ts:2");
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn imported_local_names_are_definitions() {
+        for (path, source) in [
+            ("a.ts", "import { original as target } from './dep';"),
+            ("a.js", "import { original as target } from './dep';"),
+            ("a.tsx", "import * as target from './original';"),
+            ("a.jsx", "import target from './original';"),
+            ("b.js", "import { target } from './original';"),
+            ("b.ts", "import target = require('./original');"),
+            ("a.py", "from dep import original as target"),
+            ("a.rs", "use dep::original as target;"),
+            ("a.go", "import target \"original\""),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), format!("{source}\ntarget();")).expect("source");
+            let toolbox = Toolbox::new(dir.path());
+            assert_eq!(toolbox.find_references("target"), format!("{path}:2"));
+            assert_eq!(toolbox.find_references("original"), format!("{path}:1"));
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn script_function_expressions_prefer_the_innermost_name() {
+        for path in ["app.js", "app.ts", "app.tsx"] {
+            let dir = tempdir().expect("workspace");
+            let source = "const wrapper = function inner() { target(); };\n(function once(){ target(); })();\nconst fallback = function(){ target(); };\nconst it = function* gen(){ target(); };\nfunction* stream(){ target(); }\nconst outer = class Nested { value = target(); };";
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(Toolbox::new(dir.path()).find_callers("target"),
+                format!("{path}:1 in inner\n{path}:2 in once\n{path}:3 in fallback\n{path}:4 in gen\n{path}:5 in stream\n{path}:6 in Nested"));
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn rust_impl_headers_refer_to_existing_types() {
+        let dir = tempdir().expect("workspace");
+        let source = "struct Target;\nimpl Target {}\nimpl Trait for Target {}";
+        fs::write(dir.path().join("lib.rs"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("Target"),
+            "lib.rs:2\nlib.rs:3"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_preserve_python_writes() {
+        let dir = tempdir().expect("workspace");
+        let source = "target = 1
+target = 2
+def outer():
+    target = 3
+    target = 4
+    def inner():
+        nonlocal target
+        target = 5
+def update():
+    global target
+    target = 6
+def reset(target: int):
+    target = 7
+";
+        fs::write(dir.path().join("app.py"), source).expect("source");
+        assert_eq!(
+            Toolbox::new(dir.path()).find_references("target"),
+            "app.py:2\napp.py:5\napp.py:7\napp.py:8\napp.py:10\napp.py:11\napp.py:13"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_skip_simple_bindings() {
+        let dir = tempdir().expect("workspace");
+        for (path, source) in [
+            ("value.ts", "export const target = 1;\nconsole.log(target);"),
+            ("view.tsx", "const target = (() => 1);\ntarget();"),
+            ("value.rs", "fn f() { let target = 1;\nuse_it(target); }"),
+            (
+                "value.go",
+                "package main\nfunc f() { target := 1\nprintln(target) }",
+            ),
+            ("value.py", "target = 1\nprint(target)"),
+        ] {
+            fs::write(dir.path().join(path), source).expect("source");
+        }
+        let references = Toolbox::new(dir.path()).find_references("target");
+        let mut hits = references.lines().collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            [
+                "value.go:3",
+                "value.py:2",
+                "value.rs:2",
+                "value.ts:2",
+                "view.tsx:2"
+            ]
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn callers_distinguish_grouped_initializers() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("value.go"),
+            "package main\nvar (\nfirst = load()\nsecond = load()\n)\nconst (\nA = len(\"a\")\nB = len(\"bb\")\n)",
+        ).expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("load"),
+            "value.go:3 in first\nvalue.go:4 in second"
+        );
+        assert_eq!(
+            toolbox.find_callers("len"),
+            "value.go:7 in A\nvalue.go:8 in B"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn callers_pair_go_initializers_by_position() {
+        let dir = tempdir().expect("workspace");
+        let source = "package main\nvar (\nfirst, second = loadFirst(), /* next */ loadSecond()\n)\nvar a, b = pair()\nconst A, B = len(\"a\"), len(\"bb\")\nvar c, d = loadFirst(), loadSecond()\nvar _, handler = register(), load()\nfunc init() { var _ = register() }";
+        fs::write(dir.path().join("value.go"), source).expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("loadFirst"),
+            "value.go:3 in first\nvalue.go:7 in c"
+        );
+        assert_eq!(
+            toolbox.find_callers("loadSecond"),
+            "value.go:3 in second\nvalue.go:7 in d"
+        );
+        assert_eq!(
+            toolbox.find_callers("register"),
+            "value.go:8 in <module>\nvalue.go:9 in init"
+        );
+        assert_eq!(toolbox.find_callers("load"), "value.go:8 in handler");
+        assert_eq!(toolbox.find_callers("pair"), "value.go:5 in <module>");
+        assert_eq!(
+            toolbox.find_callers("len"),
+            "value.go:6 in A\nvalue.go:6 in B"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_exclude_named_declarations() {
+        for (path, source) in [
+            (
+                "app.go",
+                "package main\ntype Target = Original\nvar value Target",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f(Target int) {\n use(Target)\n}",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f(Target ...int) {\n use(Target)\n}",
+            ),
+            (
+                "app.go",
+                "package main\ntype S struct { Target int }\nvar value = s.Target",
+            ),
+            (
+                "app.go",
+                "package main\nfunc f[Target any]() {\n var value Target\n}",
+            ),
+            (
+                "app.rs",
+                "// source\nfn f(Target: i32) {\n use_value(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nfunction f(Target: number) {\n use(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nfunction f(Target?: number) {\n use(Target);\n}",
+            ),
+            (
+                "app.ts",
+                "// source\nclass C { Target = 42; }\nuse(c.Target);",
+            ),
+            ("app.ts", "// source\nconst f = Target =>\n use(Target);"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("Target"),
+                format!("{path}:3"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn type_member_declarations_are_not_references() {
+        for (path, source) in [
+            ("app.go", "package main\ntype Reader interface { Read() error }\nfunc f(r Reader) { r.Read() }"),
+            ("app.rs", "// source\ntrait Reader { type Read; }\nfn f<T: Reader>(r: T::Read) {}"),
+            ("app.rs", "// source\nenum Mode { Read }\nfn f() { let _ = Mode::Read; }"),
+            ("app.rs", "// source\nstruct Mode { Read: bool }\nfn f(m: Mode) { let _ = m.Read; }"),
+            ("app.ts", "// source\ninterface Reader { Read: () => void }\nr.Read();"),
+            ("app.ts", "// source\nabstract class Reader { abstract Read(): void }\nr.Read();"),
+            ("app.ts", "// source\nenum Mode { Read }\nuse(Mode.Read);"),
+            ("app.ts", "// source\nenum Mode { Read = 1 }\nuse(Mode.Read);"),
+        ] {
+            let dir = tempdir().expect("workspace");
+            fs::write(dir.path().join(path), source).expect("source");
+            assert_eq!(
+                Toolbox::new(dir.path()).find_references("Read"),
+                format!("{path}:3"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_distinguish_same_line_functions_and_skip_arrow_definitions() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join("lib.rs"),
+            "fn first() {} fn second() { target(); }",
+        )
+        .expect("source");
+        fs::write(
+            dir.path().join("ui.ts"),
+            "const target = () => 1;\nconst wrap = () => target();",
+        )
+        .expect("typescript");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(
+            toolbox.find_callers("target"),
+            "lib.rs:1 in second\nui.ts:2 in wrap"
+        );
+        let references = toolbox.find_references("target");
+        let mut hits = references.lines().collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(hits, ["lib.rs:1", "ui.ts:2"]);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_bound_hits_and_reuse_calls_across_clones() {
+        let dir = tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        let path = dir.path().join("a.rs");
+        fs::write(
+            &path,
+            format!(
+                "impl Example {{\nfn nested() {{\n{} }} }}",
+                "target();\n".repeat(70)
+            ),
+        )
+        .expect("calls");
+        let callers = toolbox.find_callers("target");
+        assert_eq!(callers.lines().count(), 40);
+        assert!(callers.starts_with("a.rs:3 in nested\n"));
+        assert_eq!(toolbox.find_references("target").lines().count(), 64);
+        fs::remove_file(path).expect("remove fixture");
+        assert_eq!(toolbox.clone().find_callers("target"), callers);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn lookups_treat_names_literally_and_skip_sensitive_or_large_files() {
+        let dir = tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        fs::write(
+            dir.path().join("a.py"),
+            "def target(): pass\ntarget_more()\ntarget()\n# ../target and t.*t",
+        )
+        .expect("source");
+        fs::write(dir.path().join("id_rsa.py"), "target()").expect("credential");
+        fs::write(
+            dir.path().join("big.py"),
+            format!("target()\n{}", " ".repeat(1024 * 1024)),
+        )
+        .expect("large");
+        symlink(dir.path().join("id_rsa.py"), dir.path().join("alias.py")).expect("link");
+        assert_eq!(toolbox.find_callers("target"), "a.py:3 in <module>");
+        assert_eq!(toolbox.find_references("target"), "a.py:3\na.py:4");
+        for name in ["../target", "t.*t"] {
+            assert_eq!(toolbox.find_callers(name), "");
+            assert_eq!(toolbox.find_references(name), "a.py:4");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn references_skip_only_the_line_naming_the_definition() {
+        let dir = tempdir().expect("workspace");
+        fs::write(dir.path().join("lib.rs"), "fn\n target() {\n target();\n}").expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        assert_eq!(toolbox.find_references("target"), "lib.rs:3");
     }
 }
