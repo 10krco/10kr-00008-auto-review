@@ -213,6 +213,14 @@ pub trait FindingStore: Send + Sync {
         head: &str,
         state: &str,
     ) -> Result<Vec<StoredFinding>, sqlx::Error>;
+    /// Load the newest repository postings once for comparison across a review.
+    async fn dismissal_history(
+        &self,
+        provider: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<DismissalHistory, sqlx::Error>;
+
     /// Rank addressed and explicitly dismissed postings in the newest 5,000
     /// repository findings. Age is measured from posting, in Unix seconds,
     /// with an exclusive upper bound. Return ID, PR, outcome and cosine score.
@@ -220,6 +228,7 @@ pub trait FindingStore: Send + Sync {
         clippy::too_many_arguments,
         reason = "explicit repository and similarity query parameters"
     )]
+    #[inline]
     async fn dismissal_neighbours(
         &self,
         provider: &str,
@@ -231,7 +240,10 @@ pub trait FindingStore: Send + Sync {
         max_age: i64,
         now: i64,
         limit: usize,
-    ) -> Result<Vec<(String, u64, String, f32)>, sqlx::Error>;
+    ) -> Result<Vec<(String, u64, String, f32)>, sqlx::Error> {
+        let history = self.dismissal_history(provider, owner, repo).await?;
+        Ok(history.rank(query, model, min_similarity, max_age, now, limit))
+    }
     /// Return only this provider and PR, in posting order.
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Remove runs and their findings and feedback strictly before the Unix cutoff.
@@ -312,52 +324,66 @@ pub trait FindingStore: Send + Sync {
     ) -> Result<(), sqlx::Error>;
 }
 
-/// Keep tied scores in newest-first storage order.
-#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
-pub(crate) fn rank(
-    candidates: impl IntoIterator<Item = Candidate>,
-    query: &[f32],
-    model: &str,
-    min_similarity: f32,
-    max_age: i64,
-    now: i64,
-    limit: usize,
-) -> Vec<(String, u64, String, f32)> {
-    if limit == 0 || !query.iter().any(|&component| component != 0.0) {
-        return Vec::new();
+/// Bounded provider and repository history for one or more similarity queries.
+pub struct DismissalHistory(Vec<Candidate>);
+
+impl DismissalHistory {
+    /// Wrap a newest-first repository window.
+    pub(crate) const fn new(rows: Vec<Candidate>) -> Self {
+        Self(rows)
     }
-    let mut matches: Vec<_> = candidates
-        .into_iter()
-        .filter_map(|row| {
-            if row.embedding_model.as_deref() != Some(model)
-                || !matches!(
-                    row.outcome.as_str(),
-                    "addressed" | "dismissed_wont_fix" | "dismissed_incorrect"
-                )
-                || !(0..max_age).contains(&now.saturating_sub(row.posted_at))
-            {
-                return None;
-            }
-            let bytes = row.embedding?;
-            if bytes.len() != size_of_val(query) {
-                return None;
-            }
-            let vector = bytes_to_vec_f32(&bytes);
-            if !vector.iter().any(|&component| component != 0.0) {
-                return None;
-            }
-            let score = cosine_similarity(query, &vector);
-            (score.is_finite() && score >= min_similarity).then_some((
-                row.finding_id,
-                row.pr_number,
-                row.outcome,
-                score,
-            ))
-        })
-        .collect();
-    matches.sort_by(|left, right| right.3.total_cmp(&left.3));
-    matches.truncate(limit);
-    matches
+
+    /// Rank explicit dismissals and addressed findings. Ties stay newest first.
+    #[inline]
+    #[must_use = "use the ranked matches for the decision"]
+    pub fn rank(
+        &self,
+        query: &[f32],
+        model: &str,
+        min_similarity: f32,
+        max_age: i64,
+        now: i64,
+        limit: usize,
+    ) -> Vec<(String, u64, String, f32)> {
+        if limit == 0 || !query.iter().any(|&component| component != 0.0) {
+            return Vec::new();
+        }
+        let mut matches: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|row| {
+                if row.embedding_model.as_deref() != Some(model)
+                    || !matches!(
+                        row.outcome.as_str(),
+                        "addressed" | "dismissed_wont_fix" | "dismissed_incorrect"
+                    )
+                    || !(0..max_age).contains(&now.saturating_sub(row.posted_at))
+                {
+                    return None;
+                }
+                let bytes = row.embedding.as_deref()?;
+                if bytes.len() != size_of_val(query) {
+                    return None;
+                }
+                let vector = bytes_to_vec_f32(bytes);
+                if !vector.iter().any(|&component| component != 0.0) {
+                    return None;
+                }
+                let score = cosine_similarity(query, &vector);
+                (score.is_finite() && score >= min_similarity).then(|| {
+                    (
+                        row.finding_id.clone(),
+                        row.pr_number,
+                        row.outcome.clone(),
+                        score,
+                    )
+                })
+            })
+            .collect();
+        matches.sort_by(|left, right| right.3.total_cmp(&left.3));
+        matches.truncate(limit);
+        matches
+    }
 }
 
 /// Reject incomplete batches before writing any part of a review.

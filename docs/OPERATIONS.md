@@ -938,8 +938,11 @@ posted findings. A repository can also disable comparisons with
 `feedback_suppression.enabled: false`.
 
 Start in shadow mode. Read the `feedback would suppress finding` log entries
-for the path, `top_similarity`, `dismissed`, `addressed` and `distinct_prs`.
-Compare the matching paths with actual reviews and earlier dismissals.
+for `top_similarity`, `dismissed`, `addressed` and `distinct_prs`. Use the
+provider, owner, repo, PR number, path and starting line to compare each
+match with the review and earlier dismissals. Verification may drop a
+match before publication. The history lookups share a five-second
+deadline. When it expires, only completed matches count.
 Choose a similarity threshold τ that excludes unrelated matches. Raise
 `AR_FEEDBACK_SIMILARITY` if distinct problems look alike, or lower it in
 shadow mode to inspect weaker matches. Restart and repeat after changing

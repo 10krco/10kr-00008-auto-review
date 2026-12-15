@@ -8,6 +8,7 @@ use ar_prompts::{FindingCategory, ReviewFinding, ReviewSeverity};
 use core::time::Duration;
 use std::collections::HashSet;
 use std::time::SystemTime;
+use tokio::task::yield_now;
 use tokio::time::timeout;
 
 /// Operator-only thresholds. The repository can opt out of the stage.
@@ -233,10 +234,12 @@ impl Batch {
     reason = "rustfmt normalizes crate visibility to pub(crate)"
 )]
 pub(crate) struct History<'run> {
-    /// Original router, before installing review footer collectors.
+    /// Budget-scoped router without review footer collectors.
     pub llm: &'run Router,
     /// Repository owner.
     pub owner: &'run str,
+    /// PR being reviewed.
+    pub pr_number: u64,
     /// Forge namespace.
     pub provider: &'run str,
     /// Repository name.
@@ -246,6 +249,63 @@ pub(crate) struct History<'run> {
 }
 
 impl History<'_> {
+    /// Share the lookup deadline across candidates and retain completed observations.
+    async fn calibrate(
+        &self,
+        candidates: &[ReviewFinding],
+        policy: Policy,
+        now: i64,
+        batch: &mut Batch,
+    ) {
+        if batch.vectors.is_empty() || candidates.iter().all(protected) {
+            return;
+        }
+        let Ok(history) = self
+            .store
+            .dismissal_history(self.provider, self.owner, self.repo)
+            .await
+        else {
+            tracing::warn!("feedback lookup failed, continuing without a decision");
+            return;
+        };
+        for (candidate, vector) in candidates.iter().zip(&batch.vectors) {
+            if protected(candidate) {
+                continue;
+            }
+            // Let the shared deadline interrupt scoring between candidates.
+            yield_now().await;
+            let neighbours = history.rank(
+                &vector.embedding,
+                &vector.embedding_model,
+                policy.similarity,
+                policy.max_age,
+                now,
+                usize::MAX,
+            );
+            if let Decision::Suppress {
+                addressed,
+                dismissed,
+                distinct_prs,
+            } = decide_suppression(candidate, &neighbours, policy)
+            {
+                batch.would_suppress = batch.would_suppress.saturating_add(1);
+                tracing::info!(
+                    provider = ?self.provider,
+                    owner = ?self.owner,
+                    repo = ?self.repo,
+                    pr_number = self.pr_number,
+                    path = ?candidate.path,
+                    line_start = candidate.line_start,
+                    top_similarity = neighbours.first().map(|item| item.3),
+                    addressed,
+                    dismissed,
+                    distinct_prs,
+                    "feedback would suppress finding"
+                );
+            }
+        }
+    }
+
     /// Observe qualifying candidates without modifying verifier input.
     pub(crate) async fn observe(
         &self,
@@ -264,37 +324,14 @@ impl History<'_> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs().cast_signed());
-        for (candidate, vector) in candidates.iter().zip(&batch.vectors) {
-            if protected(candidate) {
-                continue;
-            }
-            let Ok(neighbours) = self
-                .store
-                .dismissal_neighbours(
-                    self.provider,
-                    self.owner,
-                    self.repo,
-                    &vector.embedding,
-                    &vector.embedding_model,
-                    policy.similarity,
-                    policy.max_age,
-                    now,
-                    usize::MAX,
-                )
-                .await
-            else {
-                tracing::warn!("feedback lookup failed, continuing without a decision");
-                continue;
-            };
-            if let Decision::Suppress {
-                addressed,
-                dismissed,
-                distinct_prs,
-            } = decide_suppression(candidate, &neighbours, policy)
-            {
-                batch.would_suppress = batch.would_suppress.saturating_add(1);
-                tracing::info!(path = ?candidate.path, top_similarity = neighbours.first().map(|item| item.3), addressed, dismissed, distinct_prs, "feedback would suppress finding");
-            }
+        if timeout(
+            Duration::from_secs(5),
+            self.calibrate(candidates, policy, now, &mut batch),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("feedback lookup deadline reached, skipping remaining comparisons");
         }
         Some(batch)
     }

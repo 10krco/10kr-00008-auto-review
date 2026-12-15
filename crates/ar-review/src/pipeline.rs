@@ -1887,15 +1887,28 @@ pub async fn continue_review_with_history(
     review_with_walkthrough(args, increment, workspace, store, walkthrough_base, llm).await
 }
 
+/// Keep the scoped router's budget but omit the review footer collector.
+fn feedback_history<'run>(
+    input: &ReviewArgs<'run>,
+    router: &'run LlmRouter,
+    store: Option<&'run dyn ar_index::FindingStore>,
+) -> Option<FeedbackHistory<'run>> {
+    store.map(|findings| FeedbackHistory {
+        store: findings,
+        llm: router,
+        provider: input.provider,
+        owner: input.owner,
+        repo: input.repo,
+        pr_number: input.pr_number,
+    })
+}
+
 /// Generate and verify with the prepared repository and discussion.
 async fn generate_draft<'run>(
     args: &'run ReviewArgs<'_>,
     llm: &'run LlmRouter,
     (posting, paths): (&'run Posting<'_>, &'run [String]),
-    (store, workspace): (
-        Option<&dyn ar_index::FindingStore>,
-        Option<&PreparedWorkspace>,
-    ),
+    (feedback, workspace): (Option<FeedbackHistory<'_>>, Option<&PreparedWorkspace>),
     (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
     increment: Option<&str>,
 ) -> Result<(ReviewDraft, String), ReviewError> {
@@ -1925,13 +1938,7 @@ async fn generate_draft<'run>(
         core,
         increment,
         FindingInput::Generate,
-        store.map(|findings| FeedbackHistory {
-            store: findings,
-            llm: args.llm,
-            provider: args.provider,
-            owner: args.owner,
-            repo: args.repo,
-        }),
+        feedback,
     ))
     .await;
     if result.is_err() {
@@ -2053,7 +2060,7 @@ async fn review_with_walkthrough(
         &input,
         &llm,
         (&posting, &paths),
-        (store, workspace),
+        (feedback_history(&input, router, store), workspace),
         (walkthrough_base, &prior_discussion, &fence_nonce),
         pruned.as_deref(),
     )

@@ -2017,12 +2017,15 @@ mod tests {
 
     use super::*;
 
+    use alloc::collections::BTreeMap;
+    use ar_index::dynamodb_findings::{Change, Recent};
     use ar_llm::pricing::default_openai_price_table;
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
     use ar_review::outstanding::CHAT_APPROVAL_RECEIPT;
     use ar_review::parse_repo_config_strict;
+    use core::future::pending;
 
     use crate::sqlite_history::SqliteReviewHistory;
 
@@ -2155,6 +2158,51 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .map_err(|err| io::Error::other(err.to_string()))?
                 .extend_from_slice(buf);
             Ok(buf.len())
+        }
+    }
+
+    struct ShadowHistory {
+        calls: Mutex<usize>,
+        stall: bool,
+        started: Notify,
+    }
+
+    impl ShadowHistory {
+        fn record_call(&self) {
+            let mut calls = self.calls.lock().unwrap();
+            *calls = calls.saturating_add(1);
+        }
+    }
+
+    #[async_trait]
+    impl ar_index::DynamoDbFindingStoreClient for ShadowHistory {
+        async fn query(
+            &self,
+            _table: &str,
+            _pk: &str,
+            _prefix: &str,
+        ) -> Result<BTreeMap<String, String>, sqlx::Error> {
+            Ok(BTreeMap::new())
+        }
+
+        async fn recent(
+            &self,
+            _table: &str,
+            _pk: &str,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<(Vec<Recent>, Option<String>), sqlx::Error> {
+            self.record_call();
+            self.started.notify_one();
+            if self.stall {
+                pending().await
+            } else {
+                Ok((Vec::new(), None))
+            }
+        }
+
+        async fn write(&self, _table: &str, _changes: Vec<Change>) -> Result<bool, sqlx::Error> {
+            Ok(true)
         }
     }
 
@@ -5522,6 +5570,62 @@ path_instructions:
             ]
         );
     }
+    #[tokio::test]
+    async fn stalled_shadow_history_cannot_block_publication() {
+        dispatch_with_shadow_history(true).await;
+    }
+
+    #[tokio::test]
+    async fn shadow_history_is_read_once_across_candidates() {
+        dispatch_with_shadow_history(false).await;
+    }
+
+    async fn dispatch_with_shadow_history(stall: bool) {
+        use tokio::time::timeout;
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "fn run() {}\n")],
+            &[("src/lib.rs", "fn run() { work(); }\n")],
+            &[],
+        );
+        let recording = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Extra work","findings":[{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Slow."},{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Expensive."}]}"#,
+        ]));
+        let history = Arc::new(ShadowHistory {
+            calls: Mutex::default(),
+            stall,
+            started: Notify::new(),
+        });
+        let store = ar_index::DynamoDbFindingStore::from_parts(
+            Arc::<ShadowHistory>::clone(&history),
+            "findings",
+        );
+        let host = Arc::new(recording);
+        let dispatcher = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(provider).with(ModelTier::Embedding, Arc::new(ConstantEmbedder))),
+        )
+        .with_findings(Arc::new(store));
+        let dispatch = dispatcher.dispatch(job_at(&pr.head_sha));
+        tokio::pin!(dispatch);
+        if stall {
+            tokio::select! {
+                () = &mut dispatch => panic!("expected a shadow lookup"),
+                () = history.started.notified() => {}
+            }
+            timeout(Duration::from_secs(9), dispatch)
+                .await
+                .expect("a stalled history read must not block publication");
+        } else {
+            dispatch.await;
+        }
+        assert_eq!(*history.calls.lock().unwrap(), 1);
+        assert_eq!(host.review_requests.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn dispatcher_records_deletion_at_its_posted_head_position() {
         let pr = pr_repo_with(

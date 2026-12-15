@@ -193,6 +193,7 @@ struct RecordingHost {
     feedback: Policy,
     files: Vec<ar_forge::ChangedFile>,
     files_capped: bool,
+    generation_tokens: u32,
     history_failure: Option<&'static str>,
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
@@ -220,6 +221,7 @@ struct RecordingHost {
     thread_error: Option<ThreadFailure>,
     title: Option<String>,
     unavailable_on_head: Option<&'static str>,
+    verifier_reply: Option<&'static str>,
 }
 
 impl RecordingHost {
@@ -2183,6 +2185,40 @@ async fn finding_embeddings_stop_waiting_for_a_stalled_provider() {
     assert!(outcome.posted.iter().all(|item| item.embedding.is_none()));
 }
 
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "verify the public history entry point respects exhaustion before calibration"
+)]
+async fn exhausted_generation_skips_shadow_embeddings() {
+    const LINE: u32 = 1;
+    let store = dismissed_history().await;
+    let embedder = Arc::new(FindingEmbedder {
+        stall: false,
+        batches: Mutex::default(),
+        vectors: Some(vec![vec![0.0, 1.0]]),
+    });
+    let host = RecordingHost {
+        embedder: Some(Arc::clone(&embedder)),
+        generation_tokens: 500,
+        ..RecordingHost::default()
+    };
+    let candidates = vec![
+        serde_json::json!({"category":"performance","message":"slow","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+    ];
+    let (_, outcome, _, _) =
+        try_submit(host, "review: {token_cap: 500}", candidates, Some(&store)).await;
+    assert!(matches!(
+        outcome,
+        Err(ar_review::ReviewError::BudgetExhausted {
+            spent_usd: _spent,
+            cap_usd: None
+        })
+    ));
+    assert!(embedder.batches.lock().expect("batches").is_empty());
+}
+
 /// Three qualifying explicit dismissals, all from other PRs.
 #[expect(clippy::expect_used, reason = "fixture writes must succeed")]
 async fn dismissed_history() -> ar_index::InMemoryFindingStore {
@@ -2273,6 +2309,9 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
         });
         let host = RecordingHost {
             feedback,
+            verifier_reply: Some(
+                r#"{"verdicts":[{"finding_index":0,"keep":true},{"finding_index":1,"keep":false}]}"#,
+            ),
             embedder: Some(Arc::clone(&embedder)),
             ..RecordingHost::default()
         };
@@ -2280,6 +2319,11 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
         let (published, outcome, _, _) =
             submit_with_history(&yaml, candidates.clone(), host, Some(&store)).await;
         assert_eq!(*embedder.batches.lock().expect("batches"), vec![texts]);
+        assert_eq!(outcome.verifier_dropped, 1);
+        assert_eq!(
+            format!("{:.6}", outcome.estimated_total_cost_usd),
+            "0.000020"
+        );
         assert_eq!(outcome.feedback_would_suppress, count);
         assert_eq!(outcome.posted.len(), 1);
         let vector = outcome
@@ -2370,12 +2414,22 @@ async fn try_submit(
     let response = serde_json::json!({"summary":host.title.as_deref().unwrap_or("Review"),"findings": findings}).to_string();
     let mut replies = host.actions.clone();
     replies.push(&response);
-    let model = Arc::new(ScriptedProvider::new(replies));
-    let verifier = Arc::new(ScriptedProvider::new(vec![if host.previous.is_some() {
-        r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#
-    } else {
-        r#"{"verdicts":[]}"#
-    }]));
+    let model = Arc::new(ScriptedProvider::with_responses(replies.into_iter().map(
+        |content| ar_llm::CompleteResponse {
+            content: content.to_owned(),
+            input_tokens: host.generation_tokens,
+            output_tokens: 0,
+        },
+    )));
+    let verifier = Arc::new(ScriptedProvider::new(vec![
+        if let Some(reply) = host.verifier_reply {
+            reply
+        } else if host.previous.is_some() {
+            r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#
+        } else {
+            r#"{"verdicts":[]}"#
+        },
+    ]));
     let reasoning = ar_llm::Router::new().with(
         ar_llm::ModelTier::Reasoning,
         Arc::<ScriptedProvider>::clone(&model),

@@ -1,7 +1,7 @@
 //! Persistent review runs and per-comment state.
 use crate::findings::{
-    rank, validate_embeddings, Candidate, Evaluation, EvaluationSource, Feedback, Finding,
-    FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+    validate_embeddings, Candidate, DismissalHistory, Evaluation, EvaluationSource, Feedback,
+    Finding, FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
     FINDING_WINDOW,
 };
 use crate::sqlite_learnings::vec_f32_to_bytes;
@@ -218,18 +218,12 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
-    async fn dismissal_neighbours(
+    async fn dismissal_history(
         &self,
         provider: &str,
         owner: &str,
         repo: &str,
-        query: &[f32],
-        model: &str,
-        min_similarity: f32,
-        max_age: i64,
-        now: i64,
-        limit: usize,
-    ) -> Result<Vec<(String, u64, String, f32)>, sqlx::Error> {
+    ) -> Result<DismissalHistory, sqlx::Error> {
         let candidates = sqlx::query_as::<_, Candidate>(
             "SELECT finding_id,pr_number,outcome,posted_at,embedding_model,embedding
              FROM review_findings WHERE provider=? AND owner=? AND repo=?
@@ -241,15 +235,7 @@ impl<T: Database> FindingStore for T {
         .bind(i64::try_from(FINDING_WINDOW).unwrap_or(i64::MAX))
         .fetch_all(self.pool())
         .await?;
-        Ok(rank(
-            candidates,
-            query,
-            model,
-            min_similarity,
-            max_age,
-            now,
-            limit,
-        ))
+        Ok(DismissalHistory::new(candidates))
     }
 
     #[inline]
