@@ -8021,3 +8021,50 @@ async fn t9_only_configured_review_agents_can_label_inline_findings() {
             .replacen("**Error:**", "**Error:** [api-design]", 1)
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "exercise attributed history through public submission"
+)]
+async fn attributed_history_matches_the_exact_untitled_blocker() {
+    const POLICY: &str = "review_agents: {api-design: ['Check compatibility']}";
+    const LINE: u32 = 1;
+    let candidate = |message: &str| {
+        serde_json::json!({
+            "path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness",
+            "agent":"api-design","message":message
+        })
+    };
+    let (initial, _, _, _) = submit_candidates(POLICY, vec![candidate("Handle 1")]).await;
+    let prior = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments
+        .remove(0)
+        .body;
+    assert!(prior.contains("[api-design] (blocking) Handle 1"));
+    let (next, outcome, _, _) = submit_with_history(
+        POLICY,
+        vec![candidate("Handle -1"), candidate("Handle 1")],
+        with_inline("bot", prior, Some(1)),
+        None,
+    )
+    .await;
+    assert_eq!(outcome.deduplicated_count, 1);
+    let comments = next
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    assert_eq!(comments.len(), 1);
+    assert!(comments
+        .first()
+        .expect("new occurrence")
+        .body
+        .contains("Handle -1"));
+}

@@ -3,7 +3,7 @@
 #[path = "later.rs"]
 pub mod later;
 use crate::mapping::{
-    finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
+    blocker_text, finding_fingerprints, finding_to_comment, parse_marker, Marker, EVIDENCE_MARKER,
     REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
 };
 use crate::pipeline::ReviewArgs;
@@ -525,7 +525,8 @@ fn disposition(outcome: Option<&str>, content: &str) -> State {
 }
 
 /// Compare the rendered message without severity, title, or evidence.
-fn message_text(content: &str) -> &str {
+fn message_text(rendered: &str) -> &str {
+    let content = blocker_text(rendered);
     let text = content
         .split_once("** \u{2014} ")
         .map_or(content, |parts| parts.1);
