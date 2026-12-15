@@ -1335,21 +1335,6 @@ fn posting_context<'run>(
     }
 }
 
-/// Line-level blockers must point to an actual edit in the reviewed patch.
-fn retain_in_scope(output: &mut ReviewOutput, diff: &str) {
-    let scope = PrScope::from_diff(diff);
-    output.findings.retain(|finding| {
-        if finding.line_start == 0
-            || finding.severity == ReviewSeverity::Error
-            || finding.side == ar_prompts::FindingSide::Old
-        {
-            scope.contains_edit(finding)
-        } else {
-            scope.contains_path(&finding.path)
-        }
-    });
-}
-
 /// Reuse outstanding conversations and confirm resolution before allowing approval.
 async fn reconcile_findings(
     args: &ReviewArgs<'_>,
@@ -1936,18 +1921,22 @@ async fn generate_draft<'run>(
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
+    let scope = PrScope::from_diff(posting.diff);
     let result = Box::pin(run_stages(
         core,
         increment,
         FindingInput::Generate,
-        feedback,
+        feedback.map(|history| (history, &scope)),
     ))
     .await;
     if result.is_err() {
         check_budget(args, llm, None).await?;
     }
     let mut draft = result?;
-    retain_in_scope(&mut draft.output, posting.diff);
+    draft
+        .output
+        .findings
+        .retain(|finding| scope.contains_finding(finding));
     check_budget(args, llm, Some(&draft)).await?;
     Ok((draft, guidance))
 }

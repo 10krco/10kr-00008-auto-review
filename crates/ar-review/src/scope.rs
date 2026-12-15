@@ -2,7 +2,7 @@
 
 use crate::ignored::{extract_diff_path, has_file_delta, split_diff_sections};
 use alloc::borrow::Cow;
-use ar_prompts::{FindingSide, ReviewFinding};
+use ar_prompts::{FindingSide, ReviewFinding, ReviewSeverity};
 use std::collections::HashMap;
 
 /// Reviewable line and file-level edits in a file patch.
@@ -43,6 +43,18 @@ impl<'diff> PrScope<'diff> {
             };
             lines.binary_search(&finding.line_start).is_ok()
         })
+    }
+
+    /// Line-level blockers and old-side findings must identify actual edits.
+    pub fn contains_finding(&self, finding: &ReviewFinding) -> bool {
+        if finding.line_start == 0
+            || finding.severity == ReviewSeverity::Error
+            || finding.side == FindingSide::Old
+        {
+            self.contains_edit(finding)
+        } else {
+            self.contains_path(&finding.path)
+        }
     }
 
     /// Test whether the PR patch includes a file section for this path.

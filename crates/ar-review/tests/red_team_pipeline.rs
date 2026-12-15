@@ -2286,6 +2286,38 @@ fn enforcing_host(count: usize) -> RecordingHost {
 
 #[tokio::test]
 #[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise both path and patch filters through publication"
+)]
+async fn enforced_feedback_discloses_only_findings_in_review_scope() {
+    let store = dismissed_history(3).await;
+    let candidate = |path: &str, line: u32, message: &str| serde_json::json!({"category":"performance","message":message,"path":path,"line_start":line,"side":"old","severity":"warning"});
+    let candidates = vec![
+        candidate("src/b.rs", 1, "Ignored warning"),
+        candidate("src/lib.rs", 2, "Outside the hunk"),
+        candidate("src/lib.rs", 1, "Reviewed deletion"),
+    ];
+    let fixture = RecordingHost {
+        scenario: DiffScenario::TwoFiles,
+        ..enforcing_host(candidates.len())
+    };
+    let (host, outcome, _, _) = submit_with_history(
+        "ignored_paths: [src/b.rs]",
+        candidates,
+        fixture,
+        Some(&store),
+    )
+    .await;
+    assert_eq!(outcome.publication.suppressed_by_feedback, 1);
+    assert_eq!(outcome.warnings, 0);
+    let summary = host.summary();
+    assert!(summary.contains("Reviewed deletion"));
+    assert!(!summary.contains("Ignored warning"));
+    assert!(!summary.contains("Outside the hunk"));
+}
+
+#[tokio::test]
+#[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "inspect the fallback review"

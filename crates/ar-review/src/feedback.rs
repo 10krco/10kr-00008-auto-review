@@ -2,6 +2,7 @@
 use crate::mapping::{overflow_cell, PostedFinding};
 use crate::pipeline::router_with_usage_log;
 use crate::review_core::ReviewDraft;
+use crate::scope::PrScope;
 use ar_index::findings::{FindingEmbedding, FindingStore};
 use ar_llm::{ModelTier, Router};
 use ar_prompts::{FindingCategory, ReviewFinding, ReviewSeverity};
@@ -213,7 +214,12 @@ impl Batch {
 
     /// Remove only candidates with room for a complete disclosure. The 32 KiB
     /// body also needs space for the verdict, metadata checks and cost footer.
-    fn enforce(&mut self, candidates: &mut Vec<ReviewFinding>, decisions: Vec<Decision>) {
+    fn enforce(
+        &mut self,
+        candidates: &mut Vec<ReviewFinding>,
+        decisions: Vec<Decision>,
+        (scope, paths): (&PrScope<'_>, &[String]),
+    ) {
         const ROW_BUDGET: usize = 8 * 1024;
         let mut remaining = decisions.into_iter();
         let mut rows = String::new();
@@ -221,6 +227,13 @@ impl Batch {
             let Some(Decision::Suppress { addressed, dismissed, distinct_prs }) = remaining.next() else {
                 return true;
             };
+            // Disclosure is publication. Apply the same patch and changed-path
+            // checks as the final review, including the empty-list fallback.
+            if !scope.contains_finding(candidate)
+                || (!paths.is_empty() && !paths.contains(&candidate.path))
+            {
+                return true;
+            }
             let severity = match candidate.severity {
                 ReviewSeverity::Error => return true,
                 ReviewSeverity::Warning => "warning",
@@ -299,6 +312,7 @@ impl History<'_> {
         &self,
         candidates: &mut Vec<ReviewFinding>,
         policy: Policy,
+        scope: (&PrScope<'_>, &[String]),
     ) -> Option<Batch> {
         if policy.mode == "off" {
             return None;
@@ -323,7 +337,7 @@ impl History<'_> {
             tracing::warn!("feedback lookup deadline reached, skipping remaining comparisons");
         }
         if policy.mode == "enforce" {
-            batch.enforce(candidates, decisions);
+            batch.enforce(candidates, decisions, scope);
         }
         Some(batch)
     }
