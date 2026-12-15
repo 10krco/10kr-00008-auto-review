@@ -12,12 +12,14 @@ mod tests {
     use ar_forge::ReviewHost;
     use ar_github::{Client, InstallationReviewHost};
     use ar_llm::{testing::ScriptedProvider, ModelTier, Router};
-    use ar_orchestrator::{run_review_job, InMemoryReviewHistory, ReviewJob};
+    use ar_orchestrator::{
+        run_review_job, InMemoryReviewHistory, PrKey, ReviewHistory as _, ReviewJob,
+    };
     use serde_json::{json, Value};
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// The first status write fails. All subsequent writes must still happen.
+    /// All six mode and result combinations, plus a disabled policy.
     const POLICY: &str = "
 pr_metadata_check: false
 pre_merge_checks:
@@ -33,7 +35,7 @@ pre_merge_checks:
 
     /// Minimal repository endpoints shared by both adapters.
     #[expect(clippy::default_numeric_fallback, reason = "numbers in JSON fixtures")]
-    async fn mount_repo(server: &MockServer, repo: &str, config: &str) {
+    async fn mount_repo(server: &MockServer, repo: &str, config: &str, rejected: &str) {
         let pr = format!("{repo}/pulls/7");
         Mock::given(method("GET"))
             .and(path(&pr))
@@ -67,10 +69,12 @@ pre_merge_checks:
         Mock::given(method("POST"))
             .and(path(&statuses))
             .and(body_partial_json(
-                json!({"context":"auto_review/check/first"}),
+                json!({"context":format!("auto_review/check/{rejected}")}),
             ))
             .respond_with(ResponseTemplate::new(422))
+            .up_to_n_times(1)
             .with_priority(1)
+            .expect(1)
             .mount(server)
             .await;
         Mock::given(method("POST"))
@@ -81,7 +85,13 @@ pre_merge_checks:
     }
 
     /// Simple review and all six enabled combinations.
-    async fn review(server: &MockServer, host: &dyn ReviewHost, repo: &str, advisory: &str) {
+    async fn review(
+        server: &MockServer,
+        host: &dyn ReviewHost,
+        repo: &str,
+        advisory: &str,
+        fallback: Option<&str>,
+    ) {
         const PASS: &str = r#"{"status":"pass","explanation":"ok","evidence":[]}"#;
         const FAIL: &str = r#"{"status":"fail","explanation":"missing","evidence":[]}"#;
         const UNKNOWN: &str = r#"{"status":"inconclusive","explanation":"unknown","evidence":[]}"#;
@@ -96,12 +106,13 @@ pre_merge_checks:
                 ])),
             )
             .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&checks));
+        let history = InMemoryReviewHistory::new();
         run_review_job(
             host,
             &llm,
             "",
             "",
-            &InMemoryReviewHistory::new(),
+            &history,
             None,
             None,
             None,
@@ -118,6 +129,19 @@ pre_merge_checks:
             },
         )
         .await;
+        let key = PrKey {
+            owner: "o".to_owned(),
+            repo: "r".to_owned(),
+            pr_number: 7,
+        };
+        assert_eq!(
+            history
+                .last_reviewed(&key)
+                .await
+                .expect("saved history")
+                .as_deref(),
+            Some("deadbeef")
+        );
         assert_eq!(checks.call_count(), 6, "only enabled policies should run");
         let statuses: Vec<Value> = server
             .received_requests()
@@ -130,7 +154,27 @@ pre_merge_checks:
             })
             .map(|request| request.body_json().expect("status"))
             .collect();
-        assert_eq!(statuses.len(), 8, "{statuses:?}");
+        assert_statuses(&statuses, advisory, fallback);
+    }
+
+    /// Confirm each context and the ordering required on a rerun.
+    fn assert_statuses(statuses: &[Value], advisory: &str, fallback: Option<&str>) {
+        if let Some(name) = fallback {
+            let context = format!("auto_review/check/{name}");
+            let last = statuses
+                .iter()
+                .rfind(|status| status["context"] == context)
+                .expect("rejected check");
+            assert_eq!(
+                last["state"], "pending",
+                "invalidate stale success on {context}"
+            );
+        }
+        assert_eq!(
+            statuses.len(),
+            if fallback.is_some() { 9 } else { 8 },
+            "{statuses:?}"
+        );
         // On a same-head rerun the previous check results can still be green.
         // Keep the aggregate pending until all new results have been attempted.
         let pending = statuses.first().expect("initial status");
@@ -168,8 +212,8 @@ pre_merge_checks:
             .set_body_string("diff --git a/src/x.rs b/src/x.rs\n@@ -1 +1 @@\n-old\n+new\n")
     }
 
-    #[tokio::test]
-    async fn github_advisories_stay_green() {
+    /// Reject one chosen status on GitHub.
+    async fn github(rejected: &str, fallback: Option<&str>) {
         let server = MockServer::start().await;
         let repo = "/repos/o/r";
         Mock::given(method("GET"))
@@ -179,16 +223,16 @@ pre_merge_checks:
             .with_priority(1)
             .mount(&server)
             .await;
-        mount_repo(&server, repo, "contents").await;
+        mount_repo(&server, repo, "contents", rejected).await;
         let host = InstallationReviewHost::new(
             Client::new(&server.uri(), "jwt").expect("client"),
             "token",
         );
-        review(&server, &host, repo, "success").await;
+        review(&server, &host, repo, "success", fallback).await;
     }
 
-    #[tokio::test]
-    async fn forgejo_advisories_warn() {
+    /// Reject one chosen status on Forgejo.
+    async fn forgejo(rejected: &str, fallback: Option<&str>) {
         let server = MockServer::start().await;
         let repo = "/api/v1/repos/o/r";
         Mock::given(method("GET"))
@@ -196,8 +240,24 @@ pre_merge_checks:
             .respond_with(patch())
             .mount(&server)
             .await;
-        mount_repo(&server, repo, "raw").await;
+        mount_repo(&server, repo, "raw", rejected).await;
         let host = ar_forgejo::Client::new(&server.uri(), "token").expect("client");
-        review(&server, &host, repo, "warning").await;
+        review(&server, &host, repo, "warning", fallback).await;
+    }
+
+    #[tokio::test]
+    async fn github_advisories_stay_green() {
+        github("first", None).await;
+    }
+
+    #[tokio::test]
+    async fn forgejo_advisories_warn() {
+        forgejo("first", None).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_blocking_results_invalidate_prior_passes_without_losing_review() {
+        github("docs", Some("docs")).await;
+        forgejo("tests", Some("tests")).await;
     }
 }

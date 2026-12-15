@@ -550,17 +550,24 @@ description. A metadata-only edit cannot clear the previous verdict.
 ### Requiring checks in branch protection
 
 A completed review posts a commit status on the PR head for each evaluated
-custom check. To require the rollback policy above, use
-`auto_review/check/rollback`. The separate `auto_review` status still
-reports whether the review completed, even when a check failed.
+custom check. Statuses belong to the commit. When two PRs in a repository
+share a head commit, the latest result for a given check applies to both,
+even if their descriptions, base policies or diffs differ. Use separate
+head commits for PRs that need independent decisions.
+
+Require **both** `auto_review` and the named check. The aggregate stays
+pending while a rerun replaces the previous results on the same commit.
+It reports success when the review completes, even if a check failed.
+Follow these steps to enforce the rollback policy above.
 
 1. Set the check to `mode: error` on the base branch and let it pass on a PR.
 2. In the repository's branch protection settings, edit the rule for the
-   base branch and save the required status.
-   - **Forgejo** — Enable status checks and enter the exact context
-     `auto_review/check/rollback` as a status check pattern.
+   base branch and save both required statuses.
+   - **Forgejo** — Enable status checks and enter `auto_review` and
+     `auto_review/check/rollback` as separate status check patterns.
    - **GitHub** — Enable **Require status checks to pass before merging**,
-     search for `auto_review/check/rollback` and select it.
+     then search for and select both `auto_review` and
+     `auto_review/check/rollback`.
 
 An error-mode check reports failure when it fails and error when it cannot
 be evaluated. Both block a required check. For warning-mode failures and
@@ -571,9 +578,10 @@ or `inconclusive:`. Requiring it on GitHub cannot enforce that policy.
 Remove the requirement before renaming, disabling or deleting a check.
 Off and skipped checks publish no status, which can leave a required check
 waiting. If a status write fails, the review still completes and the
-service logs a warning. On a rerun of the same commit, a failed write can
-leave an earlier success visible. Check the latest review and rerun it
-once status updates work again.
+service logs a warning. If the host rejects a failure or error, the bot
+tries to mark the named check pending. If both writes fail, an earlier
+success can remain visible. Check the latest review and rerun it once
+status updates work again.
 
 ### Review profiles
 
