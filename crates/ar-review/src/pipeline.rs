@@ -14,7 +14,7 @@ use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::linked_issues;
 use crate::mapping::{
-    decision_line, finding_to_comment, map_review_with_evidence, render_body, PostedFinding,
+    decision_line, finding_to_comment, map_review_with_evidence, render_partial, PostedFinding,
     Posting, PublishedFindings,
 };
 use crate::noise::{effective_policy, NoisePolicy};
@@ -1909,7 +1909,7 @@ async fn generate_draft<'run>(
     }
     let mut draft = result?;
     retain_in_scope(&mut draft.output, posting.diff);
-    check_budget(args, llm, Some((&draft, posting))).await?;
+    check_budget(args, llm, Some(&draft)).await?;
     Ok((draft, guidance))
 }
 
@@ -1930,7 +1930,7 @@ async fn gate_metadata<'review>(
     input: ReviewArgs<'review>,
     llm: &LlmRouter,
     live: Option<&'review ar_forge::PullRequestSummary>,
-    partial: (&ReviewDraft, &Posting<'_>),
+    partial: &ReviewDraft,
 ) -> Result<(ReviewArgs<'review>, Option<PrMetadataValidation>), ReviewError> {
     let args = ReviewArgs {
         pr_title: live.map_or(input.pr_title, |pr| pr.title.as_str()),
@@ -1948,12 +1948,6 @@ async fn gate_metadata<'review>(
     Ok((args, metadata_blocker))
 }
 
-/// Include prior blockers in the body without reopening their threads.
-fn after_history(mut posting: Posting<'_>) -> Posting<'_> {
-    posting.max_inline_comments = 0;
-    posting
-}
-
 /// Identify the review in the forge history without relying on its event.
 fn budget_preamble() -> String {
     let recommendation = MergeRecommendation::NeedsHumanReview(vec!["budget exhausted".to_owned()]);
@@ -1965,7 +1959,7 @@ fn budget_preamble() -> String {
 async fn check_budget(
     args: &ReviewArgs<'_>,
     router: &LlmRouter,
-    partial: Option<(&ReviewDraft, &Posting<'_>)>,
+    partial: Option<&ReviewDraft>,
 ) -> Result<(), ReviewError> {
     let Some(ar_llm::Error::BudgetExceeded { spent_usd, cap_usd }) = router.budget_error() else {
         return Ok(());
@@ -1974,40 +1968,19 @@ async fn check_budget(
         Some(cap) => format!("${spent_usd:.4} of ${cap:.4}"),
         None => "token cap".to_owned(),
     };
-    let count = partial.map_or(0, |(draft, _)| draft.unverified.len());
+    let count = partial.map_or(0, |draft| draft.unverified.len());
     let preamble = budget_preamble();
     let note = format!("{preamble} ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
-    let request = if let Some((draft, posting)) = partial {
-        let output = draft.verified_only();
-        // Partial reviews have no persisted postings for feedback replies.
-        let partial_posting = Posting {
-            hint: false,
-            ..*posting
-        };
-        let (mut request, _, mapped) = map_review_with_evidence(
-            &output,
-            &partial_posting,
-            false,
-            &Annotations::default(),
-            &ThreadStatus::default(),
-            Vec::new(),
-            ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
-        );
-        let (body, published) = render_body(&output, &note, mapped, "", "", "");
-        request.body = body;
-        request.event = if published.errors > 0 {
-            ReviewEvent::RequestChanges
-        } else {
-            ReviewEvent::Comment
-        };
-        request
+    let (body, event) = if let Some(draft) = partial {
+        render_partial(&draft.verified_only(), &note)
     } else {
-        CreateReviewRequest {
-            body: note,
-            commit_id: args.head_sha.to_owned(),
-            event: ReviewEvent::Comment,
-            comments: Vec::new(),
-        }
+        (note, ReviewEvent::Comment)
+    };
+    let request = CreateReviewRequest {
+        body,
+        commit_id: args.head_sha.to_owned(),
+        event,
+        comments: Vec::new(),
     };
     let _guard = publication_lock(args).lock_owned().await;
     if let Err(error) = args
@@ -2057,8 +2030,7 @@ async fn review_with_walkthrough(
     )
     .await?;
     let live = metadata_snapshot(&input).await;
-    let (args, metadata_blocker) =
-        gate_metadata(input, &llm, live.as_ref(), (&draft, &posting)).await?;
+    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref(), &draft).await?;
     let labels = &mut Annotations::default();
     labels.uncertain = take(&mut draft.uncertain);
     let (reconciled, thread_status) = reconcile_findings(
@@ -2084,7 +2056,7 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
-    check_budget(&args, &llm, Some((&draft, &after_history(posting)))).await?;
+    check_budget(&args, &llm, Some(&draft)).await?;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
@@ -2775,6 +2747,45 @@ mod tests {
         posted[0].clone()
     }
 
+    fn budget_responses(severity: &str, mode: VerifyMode) -> [String; 2] {
+        const LINE: u32 = 1;
+        const LARGE_BATCH: usize = 60;
+        let mut findings = Vec::new();
+        if severity == "error" && matches!(mode, VerifyMode::Simple) {
+            for index in 0..LARGE_BATCH {
+                findings.push(json!({
+                    "path":"src/lib.rs","line_start":LINE,"severity":"warning",
+                    "message":format!("{index} {}", "x".repeat(560))
+                }));
+            }
+        }
+        findings.push(json!({
+            "path":"src/lib.rs","line_start":LINE,"severity":severity,"title":"confirmed title",
+            "message":"confirmed issue"
+        }));
+        let verdict = match mode {
+            VerifyMode::Agentic => {
+                r#"{"tool":"verdict","keep":true,"reason":"confirmed"}"#.to_owned()
+            }
+            VerifyMode::Simple => {
+                let verdicts = (0..findings.len())
+                    .map(|index| json!({"finding_index":index, "keep":true}))
+                    .collect::<Vec<_>>();
+                json!({"verdicts":verdicts}).to_string()
+            }
+        };
+        for hidden in ["error", "warning"] {
+            findings.push(json!({
+                "path":"src/lib.rs","line_start":LINE,"severity":hidden,
+                "message":format!("hidden {hidden}")
+            }));
+        }
+        [
+            json!({"summary":"hidden","walkthrough":"hidden","findings":findings}).to_string(),
+            verdict,
+        ]
+    }
+
     #[tokio::test]
     #[expect(
         clippy::expect_used,
@@ -2788,21 +2799,11 @@ mod tests {
             ("error", ReviewEvent::RequestChanges, VerifyMode::Agentic),
             ("warning", ReviewEvent::Comment, VerifyMode::Agentic),
             ("warning", ReviewEvent::Comment, VerifyMode::Simple),
+            ("error", ReviewEvent::RequestChanges, VerifyMode::Simple),
         ] {
             let host = FakeReviewHost::default();
-            let response = format!(
-                r#"{{"summary":"hidden","walkthrough":"hidden","findings":[
-            {{"path":"src/lib.rs","line_start":1,"severity":"{severity}","message":"confirmed issue"}},
-            {{"path":"src/lib.rs","line_start":1,"severity":"error","message":"hidden blocker"}},
-            {{"path":"src/lib.rs","line_start":1,"severity":"warning","message":"hidden warning"}}
-        ]}}"#
-            );
-            let verdict = match verify_mode {
-                VerifyMode::Agentic => r#"{"tool":"verdict","keep":true,"reason":"confirmed"}"#,
-                VerifyMode::Simple => r#"{"verdicts":[{"finding_index":0,"keep":true}]}"#,
-            };
             let provider = Arc::new(ScriptedProvider::with_responses(
-                [response, verdict.to_owned()].map(|content| CompleteResponse {
+                budget_responses(severity, verify_mode).map(|content| CompleteResponse {
                     content,
                     input_tokens: 1000,
                     output_tokens: 0,
@@ -2874,9 +2875,12 @@ mod tests {
             let visible = format!("{} {:?}", request.body, request.comments);
             assert!(visible.contains("confirmed issue"), "{visible}");
             assert!(!visible.contains("hidden"), "{visible}");
-            if expected == ReviewEvent::RequestChanges {
-                assert_eq!(request.comments.len(), 1);
-                assert!(!visible.contains("reply @auto-review"), "{visible}");
+            assert_eq!(request.comments.len(), 0);
+            assert!(!visible.contains("reply @auto-review"), "{visible}");
+            assert!(request.body.len() <= 32 * 1024);
+            if severity == "error" && matches!(verify_mode, VerifyMode::Simple) {
+                assert!(request.body.contains("Verified findings (61)"));
+                assert!(request.body.contains("[review body truncated]"));
             }
         }
     }
@@ -3237,17 +3241,19 @@ mod tests {
 
     #[tokio::test]
     async fn review_budget_keeps_verified_error_when_assessing_prior_threads() {
-        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
-        let posted = run_follow_up(Some(anchor), false, "", false, Some(3000)).await;
-        assert_eq!(posted.event, ReviewEvent::RequestChanges);
-        assert!(
-            posted.comments.is_empty(),
-            "do not duplicate an existing inline discussion"
-        );
-        assert!(posted.body.contains("Handle failure"), "{}", posted.body);
-        assert!(posted
-            .body
-            .contains("Budget exhausted (token cap): 1 findings"));
+        for token_cap in [2000, 3000] {
+            let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+            let posted = run_follow_up(Some(anchor), false, "", false, Some(token_cap)).await;
+            assert_eq!(posted.event, ReviewEvent::RequestChanges);
+            assert!(
+                posted.comments.is_empty(),
+                "do not duplicate an existing inline discussion"
+            );
+            assert!(posted.body.contains("Handle failure"), "{}", posted.body);
+            assert!(posted
+                .body
+                .contains("Budget exhausted (token cap): 1 findings"));
+        }
     }
 
     #[expect(

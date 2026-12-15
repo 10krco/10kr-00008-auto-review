@@ -52,6 +52,11 @@ reaching the limit. If generation stopped before it produced a valid review,
 the comment has no findings and the count is zero. A zero count does not
 mean the review finished.
 
+The bot lists verified findings in the review body, with Errors first.
+It does not open new inline threads for a partial review. If the list
+exceeds the review size limit, the bot shows the total and marks the
+body as truncated.
+
 A partial review requests changes only if it includes an Error. Otherwise
 it leaves a comment. It never approves the PR. Editing the title or
 description cannot turn a partial review into an approval. The bot needs

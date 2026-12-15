@@ -785,6 +785,8 @@ fn append_summary_findings(
         let line = finding.line_start;
         let location = if line == 0 {
             path
+        } else if finding.side == FindingSide::Old && finding.severity == ReviewSeverity::Error {
+            format!("{path}:{line} (old)")
         } else {
             format!("{path}:{line}")
         };
@@ -807,6 +809,32 @@ fn append_summary_findings(
             .ends
             .push((summary.len(), finding.severity, finding.category));
     }
+}
+
+/// A partial review cannot reconcile threads or persist new comment IDs.
+/// Keep complete messages in the body, with confirmed blockers first.
+#[expect(clippy::pub_with_shorthand, reason = "shared with the review pipeline")]
+pub(super) fn render_partial(out: &ReviewOutput, note: &str) -> (String, ReviewEvent) {
+    let findings: Vec<_> = unique_findings(&out.findings).collect();
+    let count = findings.len();
+    let (ranked, _) = rank_and_cap(findings, count, |_| false);
+    let mut mapped = MappedFindings {
+        duplicates: out.findings.len().saturating_sub(count),
+        ..Default::default()
+    };
+    append_summary_findings(
+        &mut mapped,
+        &format!("Verified findings ({count})"),
+        ranked,
+        &Annotations::default(),
+    );
+    let (body, published) = render_body(out, note, mapped, "", "", "");
+    let event = if published.errors > 0 {
+        ReviewEvent::RequestChanges
+    } else {
+        ReviewEvent::Comment
+    };
+    (body, event)
 }
 
 /// Render the top-level review body: summary, walkthrough and Mermaid
