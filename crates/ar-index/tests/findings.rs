@@ -1037,6 +1037,7 @@ async fn neighbours_rank_by_similarity_before_limiting() -> Result<(), Box<dyn E
         addressed(&*store).await?;
         let (mut run, findings) = fixture();
         run.pr.pr_number = 2;
+        run.review_id = Some(3);
         run.posted_at = 11;
         store
             .record_embedded_findings(&run, &findings, &[vector(vec![0.6, 0.8])])
@@ -1046,13 +1047,22 @@ async fn neighbours_rank_by_similarity_before_limiting() -> Result<(), Box<dyn E
                 &FindingKey {
                     pr: run.pr,
                     finding_id: "id".into(),
-                    review_id: 2,
+                    review_id: 3,
                 },
                 EvaluationSource::Deterministic,
                 11,
                 None,
             )
             .await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 2)
+                .await?,
+            [
+                ("id".into(), 1, "addressed".into(), 1.0),
+                ("id".into(), 2, "addressed".into(), 0.6),
+            ]
+        );
         assert_eq!(
             store
                 .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 1)
