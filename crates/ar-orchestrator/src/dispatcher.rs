@@ -1253,7 +1253,7 @@ async fn run_review_input(
         Err(err) => incomplete_review_status(&job, err, started_at.elapsed(), &observe),
     };
 
-    post_review_status(forgejo, &job, final_status.state, final_status.description).await;
+    post_status(forgejo, &job, &final_status).await;
 
     // Record the SHA only on successful review. Recording a SHA we
     // never successfully reviewed would mean the NEXT incremental
@@ -1267,6 +1267,9 @@ async fn run_review_input(
     // Best-effort: a record failure just means the next review
     // will be a full one (same effective behaviour).
     if let Ok(outcome) = result.as_ref() {
+        for status in &outcome.check_statuses {
+            post_status(forgejo, &job, status).await;
+        }
         if let Some(store) = findings {
             findings::record(
                 store,
@@ -1813,11 +1816,16 @@ async fn post_review_status(
         description,
         context: STATUS_CONTEXT.into(),
     };
+    post_status(host, job, &status).await;
+}
+
+/// A rejected status must not prevent other writes or discard review history.
+async fn post_status(host: &dyn ReviewHost, job: &ReviewJob, status: &CommitStatus) {
     if let Err(err) = host
-        .post_commit_status(&job.owner, &job.repo, &job.head_sha, &status)
+        .post_commit_status(&job.owner, &job.repo, &job.head_sha, status)
         .await
     {
-        tracing::warn!(error = %err, "failed to post commit status");
+        tracing::warn!(context = %status.context, error = %err, "failed to post commit status");
     }
 }
 
@@ -7021,6 +7029,7 @@ path_instructions:
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
             approval: (Mode::Shadow, Decision::NotEligible),
+            check_statuses: Vec::new(),
             deduplicated_count: 0,
             agent_tool_calls: 0,
             agent_turn_budget_exhausted: false,

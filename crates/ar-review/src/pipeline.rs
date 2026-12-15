@@ -36,7 +36,9 @@ use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
-use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
+use ar_forge::{
+    ChangedFile, CommitStatus, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent,
+};
 use ar_llm::pricing::PriceTable;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -104,6 +106,8 @@ struct Gates {
     labels: Vec<(&'static str, &'static str)>,
     /// Legacy metadata blocker, retained separately for edit handling.
     metadata: bool,
+    /// Per-check results to publish after a completed review.
+    statuses: Vec<CommitStatus>,
 }
 
 /// Policy and reconciliation counts for a successful publication.
@@ -142,6 +146,8 @@ pub struct ReviewOutcome {
     pub approval: (Mode, Decision),
     /// Unique inline and body findings in [`FindingCategory::ALL`] order.
     pub category_counts: [usize; FindingCategory::ALL.len()],
+    /// Final statuses for evaluated custom checks on this head.
+    pub check_statuses: Vec<CommitStatus>,
     /// Candidates matching open inline findings from prior reviews.
     pub deduplicated_count: usize,
     /// Per-severity breakdown of the findings actually posted.
@@ -2043,6 +2049,10 @@ async fn run_checks<'review>(
         metadata: matches!(metadata, MetadataVerdict::Failed(_)),
         body: check_section(metadata, args.pr_metadata_check.enabled, &outcomes, invalid),
         labels: outcomes.iter().map(CheckOutcome::labels).collect(),
+        statuses: outcomes
+            .iter()
+            .filter_map(CheckOutcome::commit_status)
+            .collect(),
         custom: if invalid {
             CheckResult::Inconclusive
         } else {
@@ -2206,7 +2216,7 @@ async fn review_with_walkthrough(
         (policy.mode, decision),
         thread_status.include_in(labels.deduplicated.len(), &mut publication),
         findings,
-        publication,
+        (publication, gates.statuses),
         &draft,
         cost_usd,
     ))
@@ -2286,13 +2296,14 @@ fn review_outcome(
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    mut publication: PublicationCounts,
+    (mut publication, check_statuses): (PublicationCounts, Vec<CommitStatus>),
     draft: &ReviewDraft,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     publication.suppressed_by_feedback = draft.feedback.as_ref().map_or(0, Batch::suppressed);
     ReviewOutcome {
         approval,
+        check_statuses,
         deduplicated_count,
         agent_tool_calls: draft.agent_tool_calls,
         agent_turn_budget_exhausted: draft.agent_turn_budget_exhausted,

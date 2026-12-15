@@ -855,7 +855,17 @@ impl Client {
         url: Url,
         status: &CommitStatus,
     ) -> Result<reqwest::Response, Error> {
-        let resp = self.http.post(url).json(status).send().await?;
+        let warning;
+        let wire = if status.state == ar_forge::CommitStatusState::Advisory {
+            warning = CommitStatus {
+                state: ar_forge::CommitStatusState::Warning,
+                ..status.clone()
+            };
+            &warning
+        } else {
+            status
+        };
+        let resp = self.http.post(url).json(wire).send().await?;
         let response_status = resp.status();
         if !response_status.is_success() {
             let body = resp.text().await.unwrap_or_default();

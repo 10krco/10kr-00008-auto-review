@@ -547,6 +547,32 @@ request changes by itself. A failure on another blocking check still stands.
 With active custom checks, rerun the review after editing the title or
 description. A metadata-only edit cannot clear the previous verdict.
 
+### Requiring checks in branch protection
+
+A completed review posts a commit status on the PR head for each evaluated
+custom check. To require the rollback policy above, use
+`auto_review/check/rollback`. The separate `auto_review` status still
+reports whether the review completed, even when a check failed.
+
+1. Set the check to `mode: error` on the base branch and let it pass on a PR.
+2. In the repository's branch protection settings, edit the rule for the
+   base branch and save the required status.
+   - **Forgejo** — Enable status checks and enter the exact context
+     `auto_review/check/rollback` as a status check pattern.
+   - **GitHub** — Enable **Require status checks to pass before merging**,
+     search for `auto_review/check/rollback` and select it.
+
+An error-mode check reports failure when it fails and error when it cannot
+be evaluated. Both block a required check. For warning-mode failures and
+inconclusive results, Forgejo shows a warning. GitHub has no warning state,
+so the status is **success** with a description starting with `warning:`
+or `inconclusive:`. Requiring it on GitHub cannot enforce that policy.
+
+Remove the requirement before renaming, disabling or deleting a check.
+Off and skipped checks publish no status, which can leave a required check
+waiting. If a status write fails, the review still completes and the
+service logs a warning.
+
 ### Review profiles
 
 Choose a profile in the base branch's `.auto_review.yaml`. The review summary
