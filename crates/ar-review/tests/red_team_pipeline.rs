@@ -7740,7 +7740,7 @@ pre_merge_checks:
     assert!(body.contains("Needs human review"), "{body}");
     assert!(body.contains("Invalid pre_merge_checks"), "{body}");
     assert!(
-        body.contains("`auto-review config validate --strict .auto_review.yaml`"),
+        body.contains("`auto-review config validate --strict .`"),
         "{body}"
     );
     assert_eq!(outcome.publication.pre_merge_checks.len(), 0);

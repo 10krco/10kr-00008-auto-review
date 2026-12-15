@@ -464,7 +464,7 @@ fn check_section(
         }
     }
     if invalid {
-        body.push_str("\n| Configuration | error | inconclusive | Invalid pre_merge_checks in the base configuration. Run `auto-review config validate --strict .auto_review.yaml` in a checkout of the base branch. |");
+        body.push_str("\n| Configuration | error | inconclusive | Invalid pre_merge_checks in the base configuration. Run `auto-review config validate --strict .` from the repository root on the base branch. |");
     }
     checks::append_rows(&mut body, outcomes);
     body
