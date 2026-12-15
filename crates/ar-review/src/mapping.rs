@@ -989,6 +989,20 @@ fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
     body.push_str(&notice);
 }
 
+/// Compare blocker prose independently of its optional checklist attribution.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn blocker_text(body: &str) -> &str {
+    let Some(text) = body.strip_prefix(severity_label(ReviewSeverity::Error)) else {
+        return body;
+    };
+    text.strip_prefix(" [")
+        .and_then(|label| label.split_once(']'))
+        .map_or(text, |(_, rest)| rest)
+}
+
 /// Render one finding as an inline review comment on its first line.
 #[expect(
     clippy::pub_with_shorthand,
