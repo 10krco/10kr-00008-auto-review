@@ -884,7 +884,8 @@ review:
 Use `review.token_cap` for the corresponding token override. Set
 `AR_REVIEW_COST_SOFT_FRACTION` between 0 and 1 (default 0.6) to choose
 when agentic verification stops exploring and requests a verdict.
-At the hard limit, the review stays pending without publishing findings.
+At the hard limit, the bot posts a [budget notice](./USER-GUIDE.md#when-the-review-budget-runs-out)
+with any verified findings. The commit status stays pending.
 Track `auto_review_reviews_budget_exhausted_total` and adjust limits or
 pricing before retrying. Each retry starts fresh. In-flight calls can
 overshoot the allowance, and estimates ignore prompt-cache discounts.

@@ -28,7 +28,7 @@ use crate::diff::{cap_for_prompt, CHEAP_TIER_DIFF_CAP};
 use crate::error::ReviewError;
 use crate::verify::{verifier_instructions, Verification};
 use ar_llm::{Message, ModelTier, Router};
-use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{ReviewFinding, ReviewOutput};
 use core::fmt::Write as _;
 use serde_json::json;
 use std::path::Path;
@@ -176,9 +176,7 @@ pub(super) async fn verify_agentic_with_evidence(
             Verdict::Keep => kept.push(finding),
             Verdict::Uncertain => {
                 complete = false;
-                if finding.severity == ReviewSeverity::Error {
-                    uncertain.push(finding.clone());
-                }
+                uncertain.push(finding.clone());
                 kept.push(finding);
             }
             Verdict::Drop => dropped = dropped.saturating_add(1),

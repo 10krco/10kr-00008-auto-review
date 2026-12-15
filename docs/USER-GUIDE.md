@@ -39,6 +39,22 @@ the bot couldn't complete the review (LLM unhealable, etc.),
 The bot **does not auto-merge or auto-close**. Repository branch protection
 controls whether its review is required for merge.
 
+## When the review budget runs out
+
+On GitHub and Forgejo, the commit status stays **pending** and the review
+says **Needs human review — budget exhausted**. For example, you might see
+
+> Budget exhausted ($0.5000 of $0.5000): 2 findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.
+
+The amounts show estimated spend and the configured limit. A token limit
+appears as “token cap”. The bot posts only findings it verified before
+reaching the limit. If generation stopped before it produced a valid review,
+the comment has no findings and the count is zero. A zero count does not
+mean the review finished.
+
+A partial review requests changes only if it includes an Error. Otherwise
+it leaves a comment. It never approves the PR.
+
 ## Merge recommendation
 
 Each review includes a recommendation alongside the verdict. Set

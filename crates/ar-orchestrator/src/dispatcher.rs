@@ -6217,6 +6217,14 @@ path_instructions:
             .dispatch(job_at(&pr.head_sha))
             .await;
 
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1, "post a note even before generation");
+        let request = &reviews[0].3;
+        assert_eq!(request.event, ar_forge::ReviewEvent::Comment);
+        assert_eq!(request.comments.len(), 0);
+        assert!(request
+            .body
+            .contains("Budget exhausted (token cap): 0 findings"));
         assert!(provider.seen.lock().unwrap().is_empty());
         let statuses = host.status_requests.lock().unwrap();
         let status = &statuses.last().unwrap().3;
@@ -6228,7 +6236,7 @@ path_instructions:
     }
 
     #[tokio::test]
-    async fn exhausted_review_stays_pending_without_publication_or_failure() {
+    async fn exhausted_review_posts_a_note_and_stays_pending_without_failure() {
         for (config, limit) in [
             ("", "$0.0050 of $0.0050"),
             (
@@ -6270,7 +6278,14 @@ path_instructions:
                 status.description,
                 format!("auto_review: budget exhausted ({limit})")
             );
-            assert!(host.review_requests.lock().unwrap().is_empty());
+            let reviews = host.review_requests.lock().unwrap();
+            assert_eq!(reviews.len(), 1, "post the budget note");
+            let request = &reviews[0].3;
+            assert_eq!(request.event, ar_forge::ReviewEvent::Comment);
+            assert_eq!(request.comments.len(), 0);
+            assert!(request
+                .body
+                .contains(&format!("Budget exhausted ({limit}): 0 findings")));
             assert_eq!(provider.seen.lock().unwrap().len(), 1);
             let seen = observer.seen.lock().unwrap();
             assert!(matches!(

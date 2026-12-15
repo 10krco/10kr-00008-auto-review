@@ -285,8 +285,11 @@ retrieval. Its router clones share one budget across embedding and completion
 calls. The agentic verifier requests a verdict at the soft limit. The router
 refuses new calls at the hard limit and the pipeline checks spend before
 posting, even when an optional verification step tolerates a provider error.
-The dispatcher reports exhaustion as pending and counts it separately.
-See [ADR-0033](./ADR-0033-review-budgets.md).
+On exhaustion, the pipeline submits a review with a notice and any
+verified findings. It requests changes only for a published Error and
+never approves. The dispatcher leaves the commit status pending and
+counts exhaustion separately. See [ADR-0033](./ADR-0033-review-budgets.md)
+and [ADR-0034](./ADR-0034-partial-reviews.md).
 
 ## Observability
 

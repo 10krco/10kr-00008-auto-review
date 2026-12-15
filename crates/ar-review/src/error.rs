@@ -10,7 +10,7 @@ use ar_prompts::ValidationError;
               ar_review::ReviewError; renaming it breaks those crates"
 )]
 pub enum ReviewError {
-    /// The review consumed its configured allowance before publication.
+    /// The review reached its limit and posted a partial result.
     #[error("review budget exhausted")]
     BudgetExhausted {
         /// Estimated spend on priced requests.

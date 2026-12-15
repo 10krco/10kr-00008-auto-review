@@ -288,7 +288,7 @@ async fn semantic_review_sends_posted_findings_to_the_configured_table(
     Ok(())
 }
 
-/// The one-shot command should report a withheld review without implying publication.
+/// Report exhaustion separately from success and leave the commit status pending.
 #[tokio::test]
 #[expect(
     clippy::panic_in_result_fn,
@@ -311,6 +311,28 @@ async fn exhausted_review_once_reports_pending_status() -> Result<(), Box<dyn Er
     assert!(
         stdout.contains("Review budget exhausted.") && !stdout.contains("posted review"),
         "{stdout}"
+    );
+    let requests = server.received_requests().await.ok_or("requests")?;
+    let posted = |suffix: &str| {
+        requests
+            .iter()
+            .rev()
+            .find(|request| {
+                request.method.as_str() == "POST" && request.url.path().ends_with(suffix)
+            })
+            .and_then(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+    };
+    let review = posted("/pulls/7/reviews").ok_or("missing exhaustion note")?;
+    assert_eq!(review.get("event"), Some(&json!("COMMENT")));
+    assert!(review
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|body| body.contains("Budget exhausted (token cap): 0 findings")));
+    let status = posted("/statuses/deadbeef").ok_or("missing pending status")?;
+    assert_eq!(status.get("state"), Some(&json!("pending")));
+    assert_eq!(
+        status.get("description"),
+        Some(&json!("auto_review: budget exhausted (token cap)"))
     );
     Ok(())
 }

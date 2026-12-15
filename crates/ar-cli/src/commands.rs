@@ -511,7 +511,7 @@ struct LlmProbeResult {
     model_ids: Vec<String>,
 }
 
-/// Remember a withheld review so the CLI does not promise a publication.
+/// Report an incomplete review separately from a completed review.
 #[derive(Default)]
 struct ReviewOnceBudget(OnceLock<()>);
 
