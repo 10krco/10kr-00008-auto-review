@@ -1380,6 +1380,7 @@ fn posting_context<'run>(
 ) -> Posting<'run> {
     Posting {
         agent_prompts: args.review.agent_prompts(),
+        review: None,
         comparison: workspace
             .filter(|_| args.changed_files_override.is_some() && args.diff_override.is_some())
             .and_then(PreparedWorkspace::comparison_base),
@@ -2132,7 +2133,7 @@ async fn review_with_walkthrough(
     let (prior_discussion, prior, history) = prior_discussion(&input, &bot_login, store).await;
     let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
     let noise = effective_policy(&input.review, input.min_severity);
-    let posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
+    let mut posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
     let paths = review_paths(&changed_files, input.ignored_paths);
     let (mut draft, guidance) = generate_draft(
         &input,
@@ -2161,6 +2162,7 @@ async fn review_with_walkthrough(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
+    posting.review = Some(&args.review);
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &reconciled,
         &posting,
@@ -3330,7 +3332,7 @@ mod tests {
         suffix: &str,
         deny_resolution: bool,
     ) -> CreateReviewRequest {
-        run_follow_up(anchor, addressed, suffix, deny_resolution, None, None).await
+        run_follow_up(anchor, addressed, suffix, deny_resolution, None, "", None).await
     }
 
     fn follow_up_router(addressed: bool, token_cap: Option<u64>, quote: Option<&str>) -> Router {
@@ -3372,7 +3374,8 @@ mod tests {
     async fn review_budget_keeps_verified_error_when_assessing_prior_threads() {
         for token_cap in [2000, 3000] {
             let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
-            let posted = run_follow_up(Some(anchor), false, "", false, Some(token_cap), None).await;
+            let posted =
+                run_follow_up(Some(anchor), false, "", false, Some(token_cap), "", None).await;
             assert_eq!(posted.event, ReviewEvent::RequestChanges);
             assert!(
                 posted.comments.is_empty(),
@@ -3383,6 +3386,15 @@ mod tests {
                 .body
                 .contains("Budget exhausted (token cap): 1 findings"));
         }
+    }
+
+    #[tokio::test]
+    async fn changed_attribution_reuses_existing_blocker_without_inline_history() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let posted =
+            run_follow_up(Some(anchor), false, "", false, None, " [api-design]", None).await;
+        assert_eq!(posted.event, ReviewEvent::RequestChanges);
+        assert!(posted.comments.is_empty(), "reuse the open discussion");
     }
 
     #[expect(
@@ -3396,11 +3408,11 @@ mod tests {
         suffix: &str,
         deny_resolution: bool,
         token_cap: Option<u64>,
+        attribution: &str,
         scope: Option<(ReviewSettings, &str)>,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
-        let concern =
-            "\u{1f534} **Error:** (blocking) **Handle failure** \u{2014} Handle the returned error.";
+        let concern = format!("\u{1f534} **Error:**{attribution} (blocking) **Handle failure** \u{2014} Handle the returned error.");
         let reply = "The first call now propagates the error to its caller.";
         let body = format!("{concern}{suffix}");
         let mut thread = ar_forge::OwnedReviewThread::new(
@@ -3507,7 +3519,7 @@ mod tests {
         ] {
             let settings = serde_yaml::from_str(&format!("profile: {profile}")).expect("profile");
             let _posted =
-                run_follow_up(None, resolved, "", false, None, Some((settings, quote))).await;
+                run_follow_up(None, resolved, "", false, None, "", Some((settings, quote))).await;
         }
     }
 
@@ -3578,6 +3590,7 @@ mod tests {
 
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

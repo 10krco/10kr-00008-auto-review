@@ -487,6 +487,7 @@ mod tests {
 
     fn candidate() -> ReviewFinding {
         ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

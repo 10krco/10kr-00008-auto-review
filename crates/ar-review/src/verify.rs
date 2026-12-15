@@ -246,6 +246,7 @@ mod tests {
 
     fn finding(i: u32) -> ReviewFinding {
         ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

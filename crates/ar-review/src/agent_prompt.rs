@@ -116,6 +116,7 @@ mod tests {
             line_end: None,
             line_start: 9,
             message: "Verify the input".into(),
+            agent: None,
             original_message: None,
             path: "lib.rs".into(),
             severity: ReviewSeverity::Error,

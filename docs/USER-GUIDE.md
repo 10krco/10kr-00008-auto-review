@@ -763,6 +763,10 @@ supplement the default review and cannot change its JSON output contract.
 There is no separate model call per agent. Omit `review_agents` to leave
 the prompt unchanged.
 
+When the reviewer credits a configured checklist, the inline comment shows
+its name after the severity, for example `**Error:** [api-design] (blocking)`.
+A missing, null or unrecognized name leaves the finding unlabelled.
+
 Use up to eight names of 1–50 lowercase ASCII letters or digits, with
 optional single hyphens between words. Each list needs 1–15 nonblank
 strings of up to 300 characters each. All item text together must fit

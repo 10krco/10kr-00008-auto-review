@@ -1,7 +1,9 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
 use crate::config::Profile;
-use crate::mapping::{parse_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER};
+use crate::mapping::{
+    blocker_text, parse_marker, EVIDENCE_MARKER, REPLACEMENT_MARKER, UNCERTAINTY_FOOTER,
+};
 use crate::noise::PROTOTYPE;
 use crate::pipeline::{PublicationCounts, ReviewArgs};
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
@@ -69,10 +71,10 @@ impl ThreadStatus {
                     let concern = prose
                         .split_once(EVIDENCE_MARKER)
                         .map_or(prose, |(prefix, _)| prefix);
-                    concern
+                    let blocker = concern
                         .split_once(REPLACEMENT_MARKER)
-                        .map_or(concern, |(prefix, _)| prefix)
-                        == comment.body
+                        .map_or(concern, |(prefix, _)| prefix);
+                    blocker_text(blocker) == blocker_text(&comment.body)
                 })
         });
         self.deduplicated = self.deduplicated.saturating_add(usize::from(repeated));

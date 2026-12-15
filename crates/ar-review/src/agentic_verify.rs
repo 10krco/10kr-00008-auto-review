@@ -308,6 +308,7 @@ mod tests {
 
     fn finding(i: u32, msg: &str, path: &str) -> ReviewFinding {
         ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

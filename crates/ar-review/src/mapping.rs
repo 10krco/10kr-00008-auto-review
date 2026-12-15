@@ -75,6 +75,8 @@ pub struct Posting<'review> {
     pub pr: u64,
     /// Host namespace.
     pub provider: &'review str,
+    /// Base policy for authenticating claimed checklist names.
+    pub review: Option<&'review ReviewSettings>,
     /// Fallback source for anchors outside the patch.
     pub workspace: Option<&'review Path>,
 }
@@ -92,6 +94,7 @@ impl<'review> Posting<'review> {
     ) -> Self {
         Self {
             agent_prompts: true,
+            review: None,
             provider,
             owner_repo,
             pr,
@@ -662,7 +665,7 @@ fn inline_comments<'finding>(
     }
     let mut comments = Vec::new();
     for finding in selected {
-        let mut comment = finding_to_comment(finding);
+        let mut comment = publication_comment(finding, posting.review);
         if labels.reappeared(finding) {
             comment.body.push_str("\n\n**reappeared**");
         }
@@ -835,7 +838,7 @@ fn append_summary_findings(
         } else {
             format!("{path}:{line}")
         };
-        let mut body = finding_body(finding).replace("<!--", r"<\!--");
+        let mut body = finding_body(finding, None).replace("<!--", r"<\!--");
         if labels.reappeared(finding) {
             body.push_str(" (reappeared)");
         }
@@ -986,15 +989,38 @@ fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
     body.push_str(&notice);
 }
 
-/// Render one finding as an inline review comment on its first line.
+/// Compare blocker prose independently of its optional checklist attribution.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn blocker_text(body: &str) -> &str {
+    let Some(text) = body.strip_prefix(severity_label(ReviewSeverity::Error)) else {
+        return body;
+    };
+    text.strip_prefix(" [")
+        .and_then(|label| label.split_once(']'))
+        .map_or(text, |(_, rest)| rest)
+}
+
+/// Match prior findings independently of the current checklist configuration.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+    publication_comment(finding, None)
+}
+
+/// Render the optional attribution only at publication.
+fn publication_comment(finding: &ReviewFinding, review: Option<&ReviewSettings>) -> ReviewComment {
+    let agent = finding
+        .agent
+        .as_deref()
+        .filter(|name| review.is_some_and(|policy| policy.has_agent(name)));
     ReviewComment {
         path: finding.path.clone(),
-        body: escape_fences(&finding_body(finding)).replace("<!--", r"<\!--"),
+        body: escape_fences(&finding_body(finding, agent)).replace("<!--", r"<\!--"),
         old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
         new_line_end: finding
             .line_end
@@ -1004,11 +1030,12 @@ pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
 }
 
 /// Render the content shared by inline and summary findings.
-fn finding_body(finding: &ReviewFinding) -> String {
+fn finding_body(finding: &ReviewFinding, agent: Option<&str>) -> String {
     let mut message = finding.message.clone();
     shorten_message(&mut message);
     message = message.replace("<!--", r"<\!--");
     let label = severity_label(finding.severity);
+    let attribution = agent.map_or_else(String::new, |name| format!(" [{name}]"));
     let title = sanitize_title(&finding.title);
     let disposition = if finding.severity == ReviewSeverity::Error {
         "blocking"
@@ -1016,9 +1043,9 @@ fn finding_body(finding: &ReviewFinding) -> String {
         "non-blocking"
     };
     let prefix = if title.is_empty() {
-        format!("{label} ({disposition})")
+        format!("{label}{attribution} ({disposition})")
     } else {
-        format!("{label} ({disposition}) **{title}** —")
+        format!("{label}{attribution} ({disposition}) **{title}** —")
     };
     match finding.line_end {
         Some(end) if finding.line_start > 0 && end > finding.line_start => {
@@ -1220,6 +1247,7 @@ mod tests {
         );
         let posting = Posting {
             agent_prompts: true,
+            review: None,
             comparison: None,
             diff: "diff --git a/src/x.rs b/src/x.rs\n@@ -1,0 +2,2 @@\n+x\n+y\n",
             head_sha: "abc",
@@ -1302,6 +1330,7 @@ mod tests {
 
     fn finding(severity: ReviewSeverity, line_start: u32, line_end: Option<u32>) -> ReviewFinding {
         ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,
@@ -1636,6 +1665,7 @@ mod tests {
     fn oversized_finding_message_is_truncated() {
         let huge = "x".repeat(20_000);
         let finding = ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

@@ -143,6 +143,9 @@ pub struct ReviewFinding {
     /// omitted.
     #[serde(default)]
     pub category: FindingCategory,
+    /// Checklist name claimed by the model, subject to repository validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
