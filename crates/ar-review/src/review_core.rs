@@ -103,12 +103,38 @@ pub struct ReviewDraft {
     pub truncated_count: usize,
     /// Kept blockers the verifier could not corroborate.
     pub uncertain: Vec<ReviewFinding>,
+    /// Candidates of every severity to withhold on budget exhaustion.
+    pub unverified: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
     pub usage: Vec<ReviewUsageEntry>,
     /// Whether all candidates received a verdict, including non-blockers.
     pub verification_complete: bool,
     /// `pre_verify_count - post_verify_count`, saturating.
     pub verifier_dropped: usize,
+}
+
+impl ReviewDraft {
+    /// Drop unverified occurrences one at a time. Identical candidates may
+    /// have different verdicts when the budget runs out between calls.
+    pub(crate) fn verified_only(&self) -> ReviewOutput {
+        let mut uncertain = self.unverified.clone();
+        let mut findings = self.output.findings.clone();
+        findings.retain(|finding| {
+            if let Some(index) = uncertain.iter().position(|other| other == finding) {
+                uncertain.swap_remove(index);
+                return false;
+            }
+            true
+        });
+        ReviewOutput {
+            findings,
+            summary: String::new(),
+            walkthrough: String::new(),
+            mermaid: String::new(),
+            review_effort: None,
+            review_effort_reason: None,
+        }
+    }
 }
 
 /// Run the host-free review stages over an already-fetched diff.
@@ -245,7 +271,13 @@ async fn run_stages(
         truncated_count,
         suppressed,
         output,
-        uncertain: verification.uncertain,
+        uncertain: verification
+            .uncertain
+            .iter()
+            .filter(|finding| finding.severity == ReviewSeverity::Error)
+            .cloned()
+            .collect(),
+        unverified: verification.uncertain,
         verification_complete: verification.complete,
         pre_verify_count,
         post_verify_count,

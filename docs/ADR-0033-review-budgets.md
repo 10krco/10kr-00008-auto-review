@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Publication rule superseded by [ADR-0034](./ADR-0034-partial-reviews.md).
 
 ## Date
 

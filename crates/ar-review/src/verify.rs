@@ -12,12 +12,12 @@ use crate::error::ReviewError;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{
     validate_verification_output, verification_schema, verification_system_prompt, ReviewFinding,
-    ReviewOutput, ReviewSeverity, VerificationVerdict,
+    ReviewOutput, VerificationVerdict,
 };
 use core::fmt::Write as _;
 use std::collections::HashSet;
 
-/// Retained findings and which blockers lack corroboration.
+/// Retained findings and which findings lack corroboration.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
@@ -27,19 +27,14 @@ pub(super) struct Verification {
     pub complete: bool,
     /// Output after dropping contradicted findings.
     pub output: ReviewOutput,
-    /// Retained blockers with no positive verifier verdict.
+    /// Retained findings with no positive verifier verdict.
     pub uncertain: Vec<ReviewFinding>,
 }
 
 impl Verification {
     /// Retain the candidates without treating them as independently confirmed.
     pub(super) fn unavailable(output: ReviewOutput) -> Self {
-        let uncertain = output
-            .findings
-            .iter()
-            .filter(|finding| finding.severity == ReviewSeverity::Error)
-            .cloned()
-            .collect();
+        let uncertain = output.findings.clone();
         Self {
             complete: output.findings.is_empty(),
             output,
@@ -145,7 +140,7 @@ fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Ver
             if dropped_indices.contains(&index) {
                 return None;
             }
-            if finding.severity == ReviewSeverity::Error && !kept_indices.contains(&index) {
+            if !kept_indices.contains(&index) {
                 uncertain.push(finding.clone());
             }
             Some(finding)

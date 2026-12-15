@@ -14,8 +14,8 @@ use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::linked_issues;
 use crate::mapping::{
-    decision_line, finding_to_comment, map_review_with_evidence, PostedFinding, Posting,
-    PublishedFindings,
+    decision_line, finding_to_comment, map_review_with_evidence, render_partial, PostedFinding,
+    Posting, PublishedFindings,
 };
 use crate::noise::{effective_policy, NoisePolicy};
 use crate::outstanding::{
@@ -41,6 +41,7 @@ use ar_prompts::{
     fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, GuidelineBlocks,
     ReviewOutput, ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
 };
+use core::mem::take;
 use globset::GlobSet;
 use serde::Deserialize;
 use serde_json::json;
@@ -1115,7 +1116,10 @@ async fn submission_required(args: &ReviewArgs<'_>, req: &CreateReviewRequest, b
             .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
             .await
             .ok()
-            .and_then(|reviews| effective_bot_review(&reviews, bot, args.head_sha, &req.body))
+            .and_then(|mut reviews| {
+                retain_after_exhaustion(&mut reviews, bot, args.head_sha);
+                effective_bot_review(&reviews, bot, args.head_sha, &req.body)
+            })
     } else {
         None
     };
@@ -1294,7 +1298,7 @@ pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, 
 
 /// Attach comparison provenance only for a locally computed patch.
 fn posting_context<'run>(
-    args: &'run ReviewArgs<'_>,
+    args: &ReviewArgs<'run>,
     repo_full: &'run str,
     diff: &'run str,
     noise: &NoisePolicy,
@@ -1337,11 +1341,14 @@ async fn reconcile_findings(
     llm: &LlmRouter,
     diff: &str,
     nonce: &str,
-    candidates: (&mut ReviewOutput, &History, &mut Annotations),
+    candidates: (&ReviewOutput, &History, &mut Annotations),
     metadata_blocks: bool,
     workspace: Option<&PreparedWorkspace>,
-) -> ThreadStatus {
-    let (output, history, labels) = candidates;
+) -> (ReviewOutput, ThreadStatus) {
+    let (original, history, labels) = candidates;
+    // History may coalesce occurrences with different verifier verdicts.
+    // Keep the original candidates until the final budget check.
+    let mut output = original.clone();
     let mut status = reconcile(args, llm, diff, nonce, workspace).await;
     history.reconcile(args, diff, &mut output.findings, labels, |finding| {
         finding.line_start == 0
@@ -1355,7 +1362,7 @@ async fn reconcile_findings(
     if status.needs_approval_confirmation() && !metadata_blocks && !has_new_blocker {
         status.confirm_approval(args).await;
     }
-    status
+    (output, status)
 }
 
 /// Review the whole PR with an optional push delta for walkthrough context.
@@ -1373,6 +1380,24 @@ pub async fn review_pull_request_with_increment(
     review_pull_request_with_workspace(args, increment, None).await
 }
 
+/// A partial review invalidates earlier approval evidence for this head.
+/// A later full review must publish a fresh verdict even on a quiet rerun.
+fn retain_after_exhaustion(reviews: &mut Vec<PullReviewSummary>, bot: &str, head: &str) {
+    let prefix = budget_preamble();
+    if let Some(last) = reviews
+        .iter()
+        .filter(|review| {
+            review.user.login.eq_ignore_ascii_case(bot)
+                && review.commit_id.as_deref() == Some(head)
+                && review.body.starts_with(&prefix)
+        })
+        .map(|review| review.id)
+        .max()
+    {
+        reviews.retain(|review| review.id > last);
+    }
+}
+
 /// Active change requests take precedence. A newer comment can follow an
 /// approval on a previous head, for example after a change to shadow mode.
 fn metadata_baseline(
@@ -1380,6 +1405,7 @@ fn metadata_baseline(
     bot: &str,
     head: &str,
 ) -> Option<PullReviewSummary> {
+    retain_after_exhaustion(reviews, bot, head);
     reviews.retain(|review| !live_chat_approval(review, head));
     // Chat also submits COMMENT reviews, for example autofix suggestions.
     // Only a policy verdict can supersede the evidence from a full review.
@@ -1852,7 +1878,7 @@ pub async fn continue_review_with_history(
 async fn generate_draft<'run>(
     args: &'run ReviewArgs<'_>,
     llm: &'run LlmRouter,
-    (repo_full, diff, paths): (&'run str, &'run str, &'run [String]),
+    (posting, paths): (&'run Posting<'_>, &'run [String]),
     workspace: Option<&PreparedWorkspace>,
     (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
     increment: Option<&str>,
@@ -1861,11 +1887,11 @@ async fn generate_draft<'run>(
     let core = ReviewCoreArgs {
         review: args.review.clone(),
         llm,
-        repo_full_name: repo_full,
+        repo_full_name: posting.owner_repo,
         pr_number: args.pr_number,
         pr_title: args.pr_title,
         pr_body: args.pr_body,
-        diff,
+        diff: posting.diff,
         changed_files: paths,
         guidelines,
         repo_context: &args.repo_context.markdown,
@@ -1878,8 +1904,13 @@ async fn generate_draft<'run>(
         min_severity: args.min_severity,
     };
     let result = run_review_core_with_increment(core, increment).await;
-    check_budget(llm)?;
-    Ok((result?, guidance))
+    if result.is_err() {
+        check_budget(args, llm, None).await?;
+    }
+    let mut draft = result?;
+    retain_in_scope(&mut draft.output, posting.diff);
+    check_budget(args, llm, Some(&draft)).await?;
+    Ok((draft, guidance))
 }
 
 /// Pin publication to the metadata evaluated after the reasoning pass.
@@ -1899,6 +1930,7 @@ async fn gate_metadata<'review>(
     input: ReviewArgs<'review>,
     llm: &LlmRouter,
     live: Option<&'review ar_forge::PullRequestSummary>,
+    partial: &ReviewDraft,
 ) -> Result<(ReviewArgs<'review>, Option<PrMetadataValidation>), ReviewError> {
     let args = ReviewArgs {
         pr_title: live.map_or(input.pr_title, |pr| pr.title.as_str()),
@@ -1912,16 +1944,54 @@ async fn gate_metadata<'review>(
             MetadataVerdict::Passed | MetadataVerdict::Unavailable => None,
         };
 
-    check_budget(llm)?;
+    check_budget(&args, llm, Some(partial)).await?;
     Ok((args, metadata_blocker))
 }
 
-/// Even a successful last call or a fail-open stage can consume the allowance.
-fn check_budget(router: &LlmRouter) -> Result<(), ReviewError> {
-    if let Some(ar_llm::Error::BudgetExceeded { spent_usd, cap_usd }) = router.budget_error() {
-        return Err(ReviewError::BudgetExhausted { spent_usd, cap_usd });
+/// Identify the review in the forge history without relying on its event.
+fn budget_preamble() -> String {
+    let recommendation = MergeRecommendation::NeedsHumanReview(vec!["budget exhausted".to_owned()]);
+    format!("Merge recommendation: {recommendation}\n\nBudget exhausted")
+}
+
+/// Always submit a self-contained partial review. Quiet reruns, approval,
+/// stale-request clearance and metadata rechecks require a complete review.
+async fn check_budget(
+    args: &ReviewArgs<'_>,
+    router: &LlmRouter,
+    partial: Option<&ReviewDraft>,
+) -> Result<(), ReviewError> {
+    let Some(ar_llm::Error::BudgetExceeded { spent_usd, cap_usd }) = router.budget_error() else {
+        return Ok(());
+    };
+    let limit = match cap_usd {
+        Some(cap) => format!("${spent_usd:.4} of ${cap:.4}"),
+        None => "token cap".to_owned(),
+    };
+    let count = partial.map_or(0, |draft| draft.unverified.len());
+    let preamble = budget_preamble();
+    let note = format!("{preamble} ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
+    let (body, event) = if let Some(draft) = partial {
+        render_partial(&draft.verified_only(), &note)
+    } else {
+        (note, ReviewEvent::Comment)
+    };
+    let request = CreateReviewRequest {
+        body,
+        commit_id: args.head_sha.to_owned(),
+        event,
+        comments: Vec::new(),
+    };
+    let _guard = publication_lock(args).lock_owned().await;
+    if let Err(error) = args
+        .host
+        .create_review(args.owner, args.repo, args.pr_number, &request)
+        .await
+    {
+        // The dispatcher still needs to observe exhaustion exactly once.
+        tracing::warn!(%error, "could not publish the partial review after budget exhaustion");
     }
-    Ok(())
+    Err(ReviewError::BudgetExhausted { spent_usd, cap_usd })
 }
 
 /// A caller supplying a standalone compare patch can request incremental
@@ -1934,7 +2004,7 @@ async fn review_with_walkthrough(
     walkthrough_base: Option<&str>,
     router: &LlmRouter,
 ) -> Result<ReviewOutcome, ReviewError> {
-    check_budget(router)?;
+    check_budget(&input, router, None).await?;
     let (llm, usage) = router_with_usage_log(router);
 
     let raw_diff = full_review_diff(&input).await?;
@@ -1948,28 +2018,27 @@ async fn review_with_walkthrough(
     let bot_login = input.host.bot_login().await.unwrap_or_default();
     let (prior_discussion, prior, history) = prior_discussion(&input, &bot_login, store).await;
     let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
-    let (draft, guidance) = generate_draft(
+    let noise = effective_policy(&input.review, input.min_severity);
+    let posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
+    let (mut draft, guidance) = generate_draft(
         &input,
         &llm,
-        (&repo_full, &diff, &paths),
+        (&posting, &paths),
         workspace,
         (walkthrough_base, &prior_discussion, &fence_nonce),
         pruned_increment.as_deref(),
     )
     .await?;
-    let mut output = draft.output;
-    retain_in_scope(&mut output, &diff);
     let live = metadata_snapshot(&input).await;
-    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref()).await?;
-
+    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref(), &draft).await?;
     let labels = &mut Annotations::default();
-    labels.uncertain = draft.uncertain;
-    let thread_status = reconcile_findings(
+    labels.uncertain = take(&mut draft.uncertain);
+    let (reconciled, thread_status) = reconcile_findings(
         &args,
         &llm,
         &diff,
         &fence_nonce,
-        (&mut output, &history, labels),
+        (&draft.output, &history, labels),
         metadata_blocker.is_some(),
         workspace,
     )
@@ -1977,10 +2046,9 @@ async fn review_with_walkthrough(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
-    let noise = effective_policy(&args.review, args.min_severity);
     let (mut req, rec, mut mapped) = map_review_with_evidence(
-        &output,
-        &posting_context(&args, &repo_full, &diff, &noise, workspace),
+        &reconciled,
+        &posting,
         metadata_blocker.is_some(),
         labels,
         &thread_status,
@@ -1988,7 +2056,7 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
-    check_budget(&llm)?;
+    check_budget(&args, &llm, Some(&draft)).await?;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
@@ -1998,7 +2066,7 @@ async fn review_with_walkthrough(
     let (footer, estimated_total_cost_usd) = cost_footer(&usage, llm.prices());
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let (since, open, mut publication) =
-        history::later::since(&history, &args, store, fixes, &output, labels).await;
+        history::later::since(&history, &args, store, fixes, &reconciled, labels).await;
     mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
         guidance,
@@ -2012,7 +2080,7 @@ async fn review_with_walkthrough(
         verdict: &review_verdict(&req.body, None, metadata_blocker.as_ref()),
     };
     let (body, fallback, mut findings) =
-        summary::render(&output, &header, &since, mapped, &footer, &notice);
+        summary::render(&reconciled, &header, &since, mapped, &footer, &notice);
     let review_id = submit_with_summary(
         &args,
         &bot_login,
@@ -2644,7 +2712,8 @@ mod tests {
 
         let outcome = review_pull_request_with_increment(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy { max_changed_lines: 10, ..ApprovalPolicy::default() }),
             increment_truncated: delta.is_some_and(|local| local.truncated),
             author_login: "alice",
@@ -2678,60 +2747,142 @@ mod tests {
         posted[0].clone()
     }
 
+    fn budget_responses(severity: &str, mode: VerifyMode) -> [String; 2] {
+        const LINE: u32 = 1;
+        const LARGE_BATCH: usize = 60;
+        let mut findings = Vec::new();
+        if severity == "error" && matches!(mode, VerifyMode::Simple) {
+            for index in 0..LARGE_BATCH {
+                findings.push(json!({
+                    "path":"src/lib.rs","line_start":LINE,"severity":"warning",
+                    "message":format!("{index} {}", "x".repeat(560))
+                }));
+            }
+        }
+        findings.push(json!({
+            "path":"src/lib.rs","line_start":LINE,"severity":severity,"title":"confirmed title",
+            "message":"confirmed issue"
+        }));
+        let verdict = match mode {
+            VerifyMode::Agentic => {
+                r#"{"tool":"verdict","keep":true,"reason":"confirmed"}"#.to_owned()
+            }
+            VerifyMode::Simple => {
+                let verdicts = (0..findings.len())
+                    .map(|index| json!({"finding_index":index, "keep":true}))
+                    .collect::<Vec<_>>();
+                json!({"verdicts":verdicts}).to_string()
+            }
+        };
+        for hidden in ["error", "warning"] {
+            findings.push(json!({
+                "path":"src/lib.rs","line_start":LINE,"severity":hidden,
+                "message":format!("hidden {hidden}")
+            }));
+        }
+        [
+            json!({"summary":"hidden","walkthrough":"hidden","findings":findings}).to_string(),
+            verdict,
+        ]
+    }
+
     #[tokio::test]
     #[expect(
         clippy::expect_used,
         reason = "the fixture and host state must be valid"
     )]
-    async fn review_budget_stops_publication_at_the_token_cap() {
+    async fn review_budget_publishes_only_verified_findings() {
         use crate::config::PrMetadataCheck;
         use ar_llm::testing::ScriptedProvider;
-        let host = FakeReviewHost::default();
-        let provider = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
-            content: r#"{"summary":"clean","findings":[]}"#.into(),
-            input_tokens: 4,
-            output_tokens: 1,
-        }]));
-        let llm = Router::new().with(
-            ModelTier::Reasoning,
-            Arc::<ScriptedProvider>::clone(&provider),
-        );
-        let outcome = review_pull_request(ReviewArgs {
-            review: serde_yaml::from_str("token_cap: 5").expect("review settings"),
-            provider: "forgejo", finding_feedback_hint: true,
-            approval: Ok(ApprovalPolicy { max_changed_lines: 10, ..ApprovalPolicy::default() }),
-            increment_truncated: false,
-            author_login: "alice",
-            host: &host,
-            llm: &llm,
-            owner: "owner",
-            repo: "repo",
-            pr_number: 7,
-            head_sha: "abc123",
-            base_ref: &test_base_ref(),
-            pr_title: "fix: keep host-neutral review posting",
-            pr_body: "## Summary\nKeep review posting behind a host trait.\n\n## Why\nSo Forgejo and GitHub can share the pipeline.",
-            ignored_paths: &GlobSet::empty(),
-            config_path: ".auto_review.yaml",
-            guidelines: "",
-            repo_context: &crate::ReviewContext::default(),
-            changed_files_override: Some(&[]),
-            diff_override: Some("diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1 @@\n+change\n"),
-            previous_review_sha: None,
-            verify_mode: VerifyMode::Simple,
-            workspace_path: None,
-            min_severity: ReviewSeverity::Note,
-            pr_metadata_check: PrMetadataCheck::default(),
-        }).await;
-        assert_eq!(provider.call_count(), 1);
-        assert!(matches!(
-            outcome,
-            Err(ReviewError::BudgetExhausted {
-                cap_usd: None,
-                spent_usd
-            }) if spent_usd.is_finite()
-        ));
-        assert!(host.posted_reviews.lock().expect("reviews").is_empty());
+        let workspace = tempfile::tempdir().expect("test checkout");
+        for (severity, expected, verify_mode) in [
+            ("error", ReviewEvent::RequestChanges, VerifyMode::Agentic),
+            ("warning", ReviewEvent::Comment, VerifyMode::Agentic),
+            ("warning", ReviewEvent::Comment, VerifyMode::Simple),
+            ("error", ReviewEvent::RequestChanges, VerifyMode::Simple),
+        ] {
+            let host = FakeReviewHost::default();
+            let provider = Arc::new(ScriptedProvider::with_responses(
+                budget_responses(severity, verify_mode).map(|content| CompleteResponse {
+                    content,
+                    input_tokens: 1000,
+                    output_tokens: 0,
+                }),
+            ));
+            let cap: f64 = 0.002;
+            let prices =
+                serde_json::from_str(r#"{"completion-model":{"input":1}}"#).expect("prices");
+            let llm = Router::new()
+                .with(
+                    ModelTier::Reasoning,
+                    Arc::<ScriptedProvider>::clone(&provider),
+                )
+                .with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider))
+                .with_review_defaults(prices, Some(cap), None, 0.6);
+            let outcome = review_pull_request(ReviewArgs {
+                review: ReviewSettings::default(),
+                provider: "forgejo",
+                finding_feedback_hint: true,
+                approval: Ok(ApprovalPolicy {
+                    mode: Mode::On,
+                    max_changed_lines: 10,
+                    ..ApprovalPolicy::default()
+                }),
+                increment_truncated: false,
+                author_login: "alice",
+                host: &host,
+                llm: &llm,
+                owner: "owner",
+                repo: "repo",
+                pr_number: 7,
+                head_sha: "abc123",
+                base_ref: &test_base_ref(),
+                pr_title: "fix: keep host-neutral review posting",
+                pr_body: "## Summary\nTest PR.",
+                ignored_paths: &GlobSet::empty(),
+                config_path: ".auto_review.yaml",
+                guidelines: "",
+                repo_context: &crate::ReviewContext::default(),
+                changed_files_override: None,
+                diff_override: None,
+                previous_review_sha: None,
+                verify_mode,
+                workspace_path: Some(workspace.path()),
+                min_severity: ReviewSeverity::Note,
+                pr_metadata_check: PrMetadataCheck::default(),
+            })
+            .await;
+            assert_eq!(provider.call_count(), 2);
+            assert!(
+                matches!(outcome, Err(ReviewError::BudgetExhausted { cap_usd: Some(_), spent_usd }) if spent_usd.is_finite())
+            );
+            let reviews = host.posted_reviews.lock().expect("reviews");
+            assert_eq!(reviews.len(), 1);
+            let request = reviews.first().expect("posted review");
+            assert_eq!(request.event, expected);
+            assert_eq!(request.commit_id, "abc123");
+            assert!(request
+                .body
+                .contains("Merge recommendation: Needs human review \u{2014} budget exhausted"));
+            assert!(
+                request.body.contains(
+                    "Budget exhausted ($0.0020 of $0.0020): 2 findings were not verified and are not shown. \
+                     Ask an override approver to re-review with a higher budget."
+                ),
+                "{}",
+                request.body
+            );
+            let visible = format!("{} {:?}", request.body, request.comments);
+            assert!(visible.contains("confirmed issue"), "{visible}");
+            assert!(!visible.contains("hidden"), "{visible}");
+            assert_eq!(request.comments.len(), 0);
+            assert!(!visible.contains("reply @auto-review"), "{visible}");
+            assert!(request.body.len() <= 32 * 1024);
+            if severity == "error" && matches!(verify_mode, VerifyMode::Simple) {
+                assert!(request.body.contains("Verified findings (61)"));
+                assert!(request.body.contains("[review body truncated]"));
+            }
+        }
     }
 
     async fn posted_host_review(diff: Option<&str>) -> CreateReviewRequest {
@@ -3048,16 +3199,74 @@ mod tests {
             .contains("additional credential-like paths omitted"));
     }
 
-    #[expect(
-        clippy::absolute_paths,
-        clippy::expect_used,
-        reason = "local test fixture and labelled assertions"
-    )]
     async fn post_follow_up(
         anchor: Option<ar_forge::ReviewThreadAnchor>,
         addressed: bool,
         suffix: &str,
         deny_resolution: bool,
+    ) -> CreateReviewRequest {
+        run_follow_up(anchor, addressed, suffix, deny_resolution, None).await
+    }
+
+    fn follow_up_router(addressed: bool, token_cap: Option<u64>) -> Router {
+        use ar_llm::testing::ScriptedProvider;
+        let assessment = if addressed {
+            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
+        } else {
+            r#"{"addressed":false,"source":"reply","evidence":""}"#
+        };
+        let finding = r#"{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}"#;
+        let findings = if token_cap.is_some() {
+            format!("{finding},{finding}")
+        } else {
+            finding.to_owned()
+        };
+        let review = format!(r#"{{"summary":"check both calls","findings":[{findings}]}}"#);
+        let verdict = r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#;
+        let provider = Arc::new(ScriptedProvider::with_responses(
+            [review, verdict.to_owned(), assessment.to_owned()].map(|content| CompleteResponse {
+                content,
+                input_tokens: 1000,
+                output_tokens: 0,
+            }),
+        ));
+        Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )
+            .with(ModelTier::Cheap, provider)
+            .with_review_defaults(PriceTable::default(), None, token_cap, 0.6)
+    }
+
+    #[tokio::test]
+    async fn review_budget_keeps_verified_error_when_assessing_prior_threads() {
+        for token_cap in [2000, 3000] {
+            let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+            let posted = run_follow_up(Some(anchor), false, "", false, Some(token_cap)).await;
+            assert_eq!(posted.event, ReviewEvent::RequestChanges);
+            assert!(
+                posted.comments.is_empty(),
+                "do not duplicate an existing inline discussion"
+            );
+            assert!(posted.body.contains("Handle failure"), "{}", posted.body);
+            assert!(posted
+                .body
+                .contains("Budget exhausted (token cap): 1 findings"));
+        }
+    }
+
+    #[expect(
+        clippy::absolute_paths,
+        clippy::expect_used,
+        reason = "local test fixture and labelled assertions"
+    )]
+    async fn run_follow_up(
+        anchor: Option<ar_forge::ReviewThreadAnchor>,
+        addressed: bool,
+        suffix: &str,
+        deny_resolution: bool,
+        token_cap: Option<u64>,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
         let concern =
@@ -3076,18 +3285,8 @@ mod tests {
             threads: Mutex::new(vec![thread]),
             ..FakeReviewHost::default()
         };
-        let assessment = if addressed {
-            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
-        } else {
-            r#"{"addressed":false,"source":"reply","evidence":""}"#
-        };
-        let llm = router_with(Arc::new(CannedProvider::new(vec![
-            assessment,
-            r#"{"summary":"check both calls","findings":[{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}]}"#,
-        ]))).with(ModelTier::Cheap, Arc::new(CannedProvider::new(vec![
-            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
-        ])));
-        let outcome = review_pull_request(ReviewArgs {
+        let llm = follow_up_router(addressed, token_cap);
+        let result = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
             provider: "forgejo",
             finding_feedback_hint: true,
@@ -3118,8 +3317,23 @@ mod tests {
                 ..Default::default()
             },
         })
-        .await
-        .expect("post follow-up review");
+        .await;
+        if token_cap.is_some() {
+            assert!(matches!(
+                result,
+                Err(ReviewError::BudgetExhausted {
+                    spent_usd: _spent,
+                    cap_usd: None
+                })
+            ));
+            return host
+                .posted_reviews
+                .into_inner()
+                .expect("posted reviews")
+                .pop()
+                .expect("partial");
+        }
+        let outcome = result.expect("post follow-up review");
         assert_eq!(
             outcome.publication.threads_resolved,
             usize::from(addressed && !deny_resolution)
@@ -3996,7 +4210,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4122,7 +4337,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4240,7 +4456,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4359,7 +4576,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4478,7 +4696,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4596,7 +4815,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -4837,7 +5057,8 @@ mod tests {
 
         let outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -5943,7 +6164,8 @@ mod tests {
         let llm = router_with(Arc::clone(&provider));
         let _outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -6037,7 +6259,8 @@ mod tests {
         let llm = router_with(Arc::clone(&provider));
         let _outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -6123,7 +6346,8 @@ mod tests {
 
         let _outcome = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
-            provider: "forgejo", finding_feedback_hint: true,
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
