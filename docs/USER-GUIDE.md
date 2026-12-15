@@ -567,7 +567,10 @@ Follow these steps to enforce the rollback policy above.
      `auto_review/check/rollback` as separate status check patterns.
    - **GitHub** — Enable **Require status checks to pass before merging**,
      then search for and select both `auto_review` and
-     `auto_review/check/rollback`.
+     `auto_review/check/rollback`. For each status, select the GitHub App
+     that runs auto_review as the [expected source](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+     **Any source** lets other integrations with status write permission
+     satisfy the requirement.
 
 An error-mode check reports failure when it fails and error when it cannot
 be evaluated. Both block a required check. For warning-mode failures and

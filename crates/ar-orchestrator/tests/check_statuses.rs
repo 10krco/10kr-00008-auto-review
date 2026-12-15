@@ -35,7 +35,13 @@ pre_merge_checks:
 
     /// Minimal repository endpoints shared by both adapters.
     #[expect(clippy::default_numeric_fallback, reason = "numbers in JSON fixtures")]
-    async fn mount_repo(server: &MockServer, repo: &str, config: &str, rejected: &str) {
+    async fn mount_repo(
+        server: &MockServer,
+        repo: &str,
+        config: &str,
+        rejected: &str,
+        rejections: u64,
+    ) {
         let pr = format!("{repo}/pulls/7");
         Mock::given(method("GET"))
             .and(path(&pr))
@@ -72,9 +78,9 @@ pre_merge_checks:
                 json!({"context":format!("auto_review/check/{rejected}")}),
             ))
             .respond_with(ResponseTemplate::new(422))
-            .up_to_n_times(1)
+            .up_to_n_times(rejections)
             .with_priority(1)
-            .expect(1)
+            .expect(rejections)
             .mount(server)
             .await;
         Mock::given(method("POST"))
@@ -166,6 +172,10 @@ pre_merge_checks:
                 .rfind(|status| status["context"] == context)
                 .expect("rejected check");
             assert_eq!(
+                last["description"],
+                "Blocking result could not be published. Check the review and rerun."
+            );
+            assert_eq!(
                 last["state"], "pending",
                 "invalidate stale success on {context}"
             );
@@ -223,7 +233,7 @@ pre_merge_checks:
             .with_priority(1)
             .mount(&server)
             .await;
-        mount_repo(&server, repo, "contents", rejected).await;
+        mount_repo(&server, repo, "contents", rejected, 1).await;
         let host = InstallationReviewHost::new(
             Client::new(&server.uri(), "jwt").expect("client"),
             "token",
@@ -231,8 +241,8 @@ pre_merge_checks:
         review(&server, &host, repo, "success", fallback).await;
     }
 
-    /// Reject one chosen status on Forgejo.
-    async fn forgejo(rejected: &str, fallback: Option<&str>) {
+    /// Reject the chosen status and optionally its fallback on Forgejo.
+    async fn forgejo(rejected: &str, fallback: Option<&str>, rejections: u64) {
         let server = MockServer::start().await;
         let repo = "/api/v1/repos/o/r";
         Mock::given(method("GET"))
@@ -240,7 +250,7 @@ pre_merge_checks:
             .respond_with(patch())
             .mount(&server)
             .await;
-        mount_repo(&server, repo, "raw", rejected).await;
+        mount_repo(&server, repo, "raw", rejected, rejections).await;
         let host = ar_forgejo::Client::new(&server.uri(), "token").expect("client");
         review(&server, &host, repo, "warning", fallback).await;
     }
@@ -252,12 +262,17 @@ pre_merge_checks:
 
     #[tokio::test]
     async fn forgejo_advisories_warn() {
-        forgejo("first", None).await;
+        forgejo("first", None, 1).await;
     }
 
     #[tokio::test]
     async fn rejected_blocking_results_invalidate_prior_passes_without_losing_review() {
         github("docs", Some("docs")).await;
-        forgejo("tests", Some("tests")).await;
+        forgejo("tests", Some("tests"), 1).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_pending_fallback_still_allows_remaining_checks_and_history() {
+        forgejo("tests", Some("tests"), 2).await;
     }
 }
