@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "explanation", "evidence"],
+  "properties": {
+    "status": { "type": "string", "enum": ["pass", "fail", "inconclusive"] },
+    "explanation": { "type": "string" },
+    "evidence": { "type": "array", "items": { "type": "string" } }
+  }
+}

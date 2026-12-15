@@ -7,6 +7,7 @@
 //! falls back to defaults.
 
 use crate::approval::ApprovalPolicy;
+use crate::checks;
 use crate::feedback::Policy;
 use alloc::collections::BTreeMap;
 use ar_llm::Router;
@@ -32,6 +33,7 @@ const KNOWN_KEYS: &[&str] = &[
     "pr_metadata_check",
     "override_approvers",
     "path_instructions",
+    "pre_merge_checks",
     "review",
 ];
 
@@ -206,6 +208,9 @@ pub struct ReviewSettings {
     /// Override the operator default dollar cap for this repository.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     cost_cap_usd: Option<DollarCap>,
+    /// Enabled custom checks, resolved only from the base configuration.
+    #[serde(skip)]
+    custom_checks: checks::Policy,
     /// Operator settings cannot come from repository YAML.
     #[serde(skip)]
     feedback: Policy,
@@ -250,6 +255,11 @@ impl ReviewSettings {
     #[must_use = "the returned router carries this review budget"]
     pub fn budgeted_router(&self, router: &Router) -> Router {
         router.for_review(self.cost_cap_usd.map(|cap| cap.0), self.token_cap)
+    }
+
+    /// Entries after validating the complete policy and removing disabled checks.
+    pub(crate) fn custom_checks(&self) -> &checks::Policy {
+        &self.custom_checks
     }
 
     /// Resolve the repository opt-out before any candidate embedding.
@@ -427,6 +437,10 @@ pub struct RepoConfig {
     /// Keep malformed entries isolated from the other repository settings.
     #[serde(default = "empty_path_instructions")]
     path_instructions: serde_yaml::Value,
+
+    /// Decode separately so retired list-form settings cannot reset other policy.
+    #[serde(default = "empty_guideline_mapping")]
+    pre_merge_checks: serde_yaml::Value,
 
     /// Decode separately so invalid categories cannot reset admission controls.
     #[serde(default)]
@@ -671,6 +685,11 @@ impl RepoConfig {
                 ..LinkedIssueSettings::default()
             }
         });
+        settings.custom_checks =
+            checks::decode(&self.pre_merge_checks).unwrap_or_else(|_invalid| {
+                tracing::warn!("invalid pre_merge_checks settings, requiring human review");
+                checks::Policy::Invalid
+            });
         settings.path_instructions = self.path_rules();
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
@@ -713,6 +732,7 @@ impl Default for RepoConfig {
             pr_metadata_check: PrMetadataCheck::default(),
             override_approvers: Vec::new(),
             path_instructions: empty_path_instructions(),
+            pre_merge_checks: empty_guideline_mapping(),
             review: serde_yaml::Value::Null,
         }
     }
@@ -908,6 +928,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
     config.approval()?;
     config.decode_review()?;
+    checks::decode(&config.pre_merge_checks)?;
     config.feedback_enabled()?;
     config.guideline_files()?;
     config.linked_issues()?;
@@ -1400,12 +1421,12 @@ ignored_paths:
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     fn strict_rejects_retired_linter_keys() {
-        let yaml = "mode: linter_only\ndisabled_tools:\n  - ruff\npre_merge_checks:\n  - old\n";
+        let yaml = "mode: linter_only\ndisabled_tools:\n  - ruff\n";
         let err = parse_repo_config_strict(yaml).expect_err("retired keys should fail");
         let msg = format!("{err}");
         assert!(msg.contains("disabled_tools"), "{msg}");
         assert!(msg.contains("mode"), "{msg}");
-        assert!(msg.contains("pre_merge_checks"), "{msg}");
+        parse_repo_config_strict("pre_merge_checks: [old]").expect_err("retired list");
     }
 
     #[test]

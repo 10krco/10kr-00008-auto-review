@@ -5,6 +5,7 @@
 use crate::approval::{
     recommend, ApprovalInputs, ApprovalPolicy, Decision, MergeRecommendation, Mode,
 };
+use crate::checks::{self, CheckOutcome, CheckResult};
 use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, delta_files, DEFAULT_MAX_DIFF_BYTES};
@@ -93,6 +94,18 @@ pub enum VerifyMode {
     Simple,
 }
 
+/// Shared gate decisions and presentation for review and summary.
+struct Gates {
+    /// Rendered table or legacy metadata failure.
+    body: String,
+    /// Deterministic aggregate of error-mode checks.
+    custom: CheckResult,
+    /// Bounded labels for successful publications.
+    labels: Vec<(&'static str, &'static str)>,
+    /// Legacy metadata blocker, retained separately for edit handling.
+    metadata: bool,
+}
+
 /// Policy and reconciliation counts for a successful publication.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -101,6 +114,8 @@ pub struct PublicationCounts {
     pub addressed: usize,
     /// Inline candidates displaced by the cap, before summary truncation.
     pub overflow: usize,
+    /// Enabled custom checks by fixed mode and result labels, without repository names.
+    pub pre_merge_checks: Vec<(&'static str, &'static str)>,
     /// Removed candidates in [`FindingCategory::ALL`] order.
     pub suppressed_by_category: [usize; FindingCategory::ALL.len()],
     /// Candidates withheld and disclosed by feedback enforcement.
@@ -409,17 +424,63 @@ async fn validate_pr_metadata_quality(
     }
 }
 
-/// Append the failed "Pre-merge checks" section to the review body.
-fn append_pre_merge_checks(body: &mut String, validation: &PrMetadataValidation) {
-    if !body.is_empty() {
-        body.push_str("\n\n");
+/// Keep the legacy failure section when only the built-in check is enabled.
+fn check_section(
+    metadata: MetadataVerdict,
+    enabled: bool,
+    outcomes: &[CheckOutcome<'_>],
+    invalid: bool,
+) -> String {
+    if outcomes.is_empty() && !invalid {
+        return match metadata {
+            MetadataVerdict::Failed(validation) => legacy_failure(&validation),
+            MetadataVerdict::Passed | MetadataVerdict::Unavailable => String::new(),
+        };
     }
+    let mut body = String::from(
+        "## Pre-merge checks\n\n| Check | Mode | Result | Explanation |\n| --- | --- | --- | --- |",
+    );
+    if enabled {
+        match metadata {
+            MetadataVerdict::Passed => checks::row(
+                &mut body,
+                "PR metadata quality",
+                "error",
+                "pass",
+                "Metadata accepted.",
+            ),
+            MetadataVerdict::Unavailable => checks::row(
+                &mut body,
+                "PR metadata quality",
+                "error",
+                "inconclusive",
+                "No valid response from the checker.",
+            ),
+            MetadataVerdict::Failed(validation) => checks::metadata_failure(
+                &mut body,
+                &validation.rationale,
+                &validation.offending_text,
+            ),
+        }
+    }
+    if invalid {
+        body.push_str("\n| Configuration | error | inconclusive | Invalid pre_merge_checks in the base configuration. Run `auto-review config validate --strict .` from the repository root on the base branch. |");
+    }
+    checks::append_rows(&mut body, outcomes);
+    body
+}
+
+/// Append the failed "Pre-merge checks" section to the review body.
+fn legacy_failure(validation: &PrMetadataValidation) -> String {
+    let mut body = String::new();
     body.push_str("## Pre-merge checks\n\n");
     body.push_str("- PR metadata quality: failed\n");
     body.push_str("- Rationale: ");
     body.push_str(&validation.rationale.trim().replace("<!--", r"<\!--"));
     body.push_str("\n- Offending text: ");
     body.push_str(&validation.offending_text.trim().replace("<!--", r"<\!--"));
+    bounded_review(&mut body, 4 * 1024);
+    body
 }
 
 /// Whether the failure only objects to a missing body (no quoted text and
@@ -1032,11 +1093,7 @@ async fn prior_discussion(
 
 /// Leave space for the link, failed checks and complete findings even
 /// when optional advisories or quoted PR metadata are very long.
-fn review_verdict(
-    verdict: &str,
-    id: Option<u64>,
-    blocker: Option<&PrMetadataValidation>,
-) -> String {
+fn review_verdict(verdict: &str, id: Option<u64>, checks: &str) -> String {
     let mut body = verdict.replace("<!--", r"<\!--");
     bounded_review(&mut body, 8 * 1024);
     if let Some(comment) = id {
@@ -1044,12 +1101,9 @@ fn review_verdict(
         body.push_str(&comment.to_string());
         body.push(')');
     }
-    if let Some(validation) = blocker {
-        let mut checks = String::new();
-        append_pre_merge_checks(&mut checks, validation);
-        bounded_review(&mut checks, 4 * 1024);
+    if !checks.is_empty() {
         body.push_str("\n\n");
-        body.push_str(&checks);
+        body.push_str(checks);
     }
     body
 }
@@ -1223,11 +1277,10 @@ async fn submit_with_summary(
     bot: &str,
     target: SummaryTarget,
     req: &mut CreateReviewRequest,
-    blocker: Option<&PrMetadataValidation>,
-    bodies: (&str, &str),
+    bodies: (&str, &str, &str),
     notice: &str,
 ) -> Result<Option<u64>, ReviewError> {
-    let (pending, fallback) = bodies;
+    let (pending, fallback, checks) = bodies;
     let publication = match target {
         SummaryTarget::Conversation(previous) => {
             publish_summary(args, bot, previous.as_ref(), pending)
@@ -1250,7 +1303,7 @@ async fn submit_with_summary(
     if notice.is_empty() && !submission_required(args, req, bot).await {
         return Ok(None);
     }
-    req.body = review_verdict(&req.body, Some(id), blocker);
+    req.body = review_verdict(&req.body, Some(id), checks);
     let result = args
         .host
         .create_review(args.owner, args.repo, args.pr_number, req)
@@ -1495,6 +1548,11 @@ fn restore_review_evidence(inputs: &mut ApprovalInputs<'_>, state: &BotReviewSta
 /// Returns a host error if the current decision cannot be verified or updated.
 #[inline]
 pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, ReviewError> {
+    // A metadata-only review has no reviewed patch. Only a full rerun
+    // can reassess checks that may depend on both the PR body and code.
+    if !matches!(args.review.custom_checks(), &checks::Policy::Disabled) {
+        return Ok(None);
+    }
     let Ok(policy) = args.approval.as_ref() else {
         return Ok(None);
     };
@@ -1610,7 +1668,11 @@ async fn publish_metadata(
         }
         decision = resolved;
     }
-    request.body = review_verdict(&request.body, None, blocker);
+    request.body = review_verdict(
+        &request.body,
+        None,
+        &blocker.map_or_else(String::new, legacy_failure),
+    );
     args.host.create_review(owner, repo, pr, request).await?;
     refresh_summary(args, bot, &request.body).await;
     Ok(Some(decision))
@@ -1943,7 +2005,9 @@ async fn generate_draft<'run>(
 
 /// Pin publication to the metadata evaluated after the reasoning pass.
 async fn metadata_snapshot(args: &ReviewArgs<'_>) -> Option<ar_forge::PullRequestSummary> {
-    if args.pr_metadata_check.enabled {
+    if args.pr_metadata_check.enabled
+        || !matches!(args.review.custom_checks(), &checks::Policy::Disabled)
+    {
         args.host
             .get_metadata_snapshot(args.owner, args.repo, args.pr_number)
             .await
@@ -1954,26 +2018,38 @@ async fn metadata_snapshot(args: &ReviewArgs<'_>) -> Option<ar_forge::PullReques
 }
 
 /// Use the same refreshed values for the gate and the Ready receipt.
-async fn gate_metadata<'review>(
+async fn run_checks<'review>(
     input: ReviewArgs<'review>,
     llm: &LlmRouter,
     live: Option<&'review ar_forge::PullRequestSummary>,
     partial: &ReviewDraft,
-) -> Result<(ReviewArgs<'review>, Option<PrMetadataValidation>), ReviewError> {
+    (paths, diff, nonce): (&[String], &str, &str),
+) -> Result<(ReviewArgs<'review>, Gates), ReviewError> {
     let args = ReviewArgs {
         pr_title: live.map_or(input.pr_title, |pr| pr.title.as_str()),
         pr_body: live.map_or(input.pr_body, |pr| pr.body.as_str()),
         ..input
     };
-    let metadata_blocker =
-        match evaluate_pr_metadata(llm, args.pr_title, args.pr_body, &args.pr_metadata_check).await
-        {
-            MetadataVerdict::Failed(validation) => Some(validation),
-            MetadataVerdict::Passed | MetadataVerdict::Unavailable => None,
-        };
-
+    let metadata =
+        evaluate_pr_metadata(llm, args.pr_title, args.pr_body, &args.pr_metadata_check).await;
     check_budget(&args, llm, Some(partial)).await?;
-    Ok((args, metadata_blocker))
+    let outcomes = Box::pin(checks::evaluate_custom_checks(
+        llm, &args, paths, diff, nonce,
+    ))
+    .await;
+    check_budget(&args, llm, Some(partial)).await?;
+    let invalid = matches!(args.review.custom_checks(), &checks::Policy::Invalid);
+    let gates = Gates {
+        metadata: matches!(metadata, MetadataVerdict::Failed(_)),
+        body: check_section(metadata, args.pr_metadata_check.enabled, &outcomes, invalid),
+        labels: outcomes.iter().map(CheckOutcome::labels).collect(),
+        custom: if invalid {
+            CheckResult::Inconclusive
+        } else {
+            checks::gate(&outcomes)
+        },
+    };
+    Ok((args, gates))
 }
 
 /// Identify the review in the forge history without relying on its event.
@@ -2047,17 +2123,19 @@ async fn review_with_walkthrough(
     let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
     let noise = effective_policy(&input.review, input.min_severity);
     let posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
+    let paths = review_paths(&changed_files, input.ignored_paths);
     let (mut draft, guidance) = generate_draft(
         &input,
         &llm,
-        (&posting, &review_paths(&changed_files, input.ignored_paths)),
+        (&posting, &paths),
         (feedback_history(&input, router, store), workspace),
         (walkthrough_base, &prior_discussion, &fence_nonce),
         pruned.as_deref(),
     )
     .await?;
     let live = metadata_snapshot(&input).await;
-    let (args, metadata_blocker) = gate_metadata(input, &llm, live.as_ref(), &draft).await?;
+    let inputs_for_checks = (paths.as_slice(), diff.as_str(), fence_nonce.as_str());
+    let (args, gates) = run_checks(input, &llm, live.as_ref(), &draft, inputs_for_checks).await?;
     let labels = &mut Annotations::default();
     labels.uncertain = take(&mut draft.uncertain);
     let (reconciled, thread_status) = reconcile_findings(
@@ -2066,7 +2144,7 @@ async fn review_with_walkthrough(
         &diff,
         &fence_nonce,
         (&draft.output, &history, labels),
-        metadata_blocker.is_some(),
+        gates.metadata || gates.custom == CheckResult::Fail,
         workspace,
     )
     .await;
@@ -2076,7 +2154,7 @@ async fn review_with_walkthrough(
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &reconciled,
         &posting,
-        metadata_blocker.is_some(),
+        (gates.metadata, gates.custom),
         labels,
         &thread_status,
         withheld,
@@ -2086,7 +2164,10 @@ async fn review_with_walkthrough(
     check_budget(&args, &llm, Some(&draft)).await?;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
-    let reviewer = (&*bot_login, prior.as_ref());
+    // An inconclusive required check cannot clear an earlier change request.
+    // A refused dismissal would otherwise post a clearing approval.
+    let clearable = prior.filter(|_| gates.custom != CheckResult::Inconclusive);
+    let reviewer = (&*bot_login, clearable.as_ref());
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
     let selected = select_approval(&args, policy.mode, rec, &mut req);
     let (decision, _) = clear_request(&args, reviewer, policy.mode, selected, &mut req).await;
@@ -2095,31 +2176,26 @@ async fn review_with_walkthrough(
     let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &reconciled, labels).await;
     mapped.reconcile(open, &mut publication, &draft.suppressed);
+    publication.pre_merge_checks = gates.labels;
     let header = summary::Header {
+        custom: gates.custom,
         disclosure: Batch::disclosure(draft.feedback.as_ref()),
         guidance,
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
         decision,
-        metadata: metadata_blocker.is_some(),
+        metadata: gates.metadata,
         mode: policy.mode,
         profile: noise.profile,
         suppressed: &draft.suppressed,
-        verdict: &review_verdict(&req.body, None, metadata_blocker.as_ref()),
+        verdict: &review_verdict(&req.body, None, &gates.body),
     };
     let texts = mapped.take_embedding_texts();
     let (body, fallback, mut findings) =
         summary::render(&reconciled, &header, &since, mapped, &footer, &notice);
-    let review_id = submit_with_summary(
-        &args,
-        &bot_login,
-        target,
-        &mut req,
-        metadata_blocker.as_ref(),
-        (&body, &fallback),
-        &notice,
-    )
-    .await?;
+    let bodies = (body.as_str(), fallback.as_str(), gates.body.as_str());
+    let review_id =
+        submit_with_summary(&args, &bot_login, target, &mut req, bodies, &notice).await?;
     drop(guard);
     bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
@@ -7623,7 +7699,7 @@ mod tests {
             "Merge recommendation: Changes requested\n{}",
             "x".repeat(40_000)
         );
-        let body = review_verdict(&verdict, Some(887), Some(&failed));
+        let body = review_verdict(&verdict, Some(887), &legacy_failure(&failed));
         assert!(body.len() <= 32 * 1024);
         assert!(body.contains("Merge recommendation: Changes requested"));
         assert!(body.contains("#issuecomment-887"));

@@ -629,6 +629,9 @@ tokens and estimated charges across completions and embeddings. At the soft
 threshold the verifier stops using tools. At either hard limit the router
 refuses new calls and the review stays pending. The trusted base branch can
 override `AR_REVIEW_TOKEN_CAP` and `AR_REVIEW_COST_CAP_USD` independently.
+The trusted base can configure up to 10 custom checks, with 4096 bytes of
+instructions each. Each enabled check makes one Cheap-tier call with a capped
+patch. At most four run at once under the same review budget.
 The outcome judge budgets
 `AR_OUTCOME_MAX_JUDGED` findings per PR across reviewed heads
 (default 50, zero disables calls). Each Cheap-tier request contains at most
@@ -649,11 +652,14 @@ attacker's behalf. A user asks the bot for an approval in a comment
 or a quoted reply.
 _Mitigation:_ The bot's API calls are constructed in
 `ar_forgejo::Client`, not by the LLM. The reasoning model can choose
-_content_ of comments but cannot alter the API verb or target. The
-cheap-tier PR metadata gate is the one intentional exception: its
-schema-constrained `{passed, rationale, offending_text}` decision can
-promote the review event to `REQUEST_CHANGES` when repo config leaves
-`pr_metadata_check` enabled. That prompt frames PR title/body as
+_content_ of comments but cannot alter the API verb or target. Repository-configured
+checks in error mode may promote the event to `REQUEST_CHANGES`.
+Decisions come from closed schemas. Inconclusive never passes.
+The base branch sets the mode. Each custom check fences its instructions,
+PR title and body, changed paths and capped diff separately. Review code
+maps the status to an event and escapes the explanation for the table.
+The optional PR metadata gate can also request changes using its
+`{passed, rationale, offending_text}` decision. That prompt frames PR title/body as
 untrusted attacker-controlled data, tells the model to ignore
 instructions embedded in them, and requires verbatim offending-text
 quotes so humans can see the trigger. PR authors can still resolve a
