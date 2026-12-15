@@ -297,6 +297,12 @@ fn stamp(
         .filter(|entry| entry.fp_anchor == anchor && entry.fp_text == text)
         .count();
     let id = loop {
+        // Assuming distinct 128-bit candidate hashes, every skipped occurrence
+        // must be occupied by a previous comment or a reserved history ID.
+        debug_assert!(
+            occurrence <= prior.len().saturating_add(labels.reserved_ids.len()),
+            "no free finding ID after checking all occupied slots"
+        );
         let candidate = occurrence_id(canonical.clone(), occurrence);
         if !labels.reserved_ids.contains(&candidate)
             && !prior.iter().any(|entry| entry.id == candidate)
