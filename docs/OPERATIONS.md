@@ -953,8 +953,10 @@ must contribute. Reaching the minimum count of addressed matches vetoes the
 decision. Errors, security and correctness findings are always exempt.
 
 Set `AR_FEEDBACK_SUPPRESSION=enforce` to withhold qualifying findings before
-verification. The summary discloses each one. If a disclosure row would
-exceed the 8 KiB list budget, that candidate continues to verification.
+verification. The summary discloses each one. The list has an 8 KiB limit. When a
+review includes protected findings, the bot reserves space for all candidates
+before allocating space for the list. A candidate whose full disclosure
+would exceed the remaining space continues to verification.
 Track successful suppressions in
 `auto_review_feedback_suppressed_findings_total{mode="enforce"}` and
 `review_runs.feedback_suppressed`. Withheld findings have no outcome and

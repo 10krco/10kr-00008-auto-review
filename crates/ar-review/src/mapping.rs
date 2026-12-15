@@ -208,6 +208,11 @@ impl MappedFindings {
         self.counts.addressed = publication.addressed;
     }
 
+    /// Space required for complete summary findings before optional tables.
+    pub(crate) const fn section_bytes(&self) -> usize {
+        self.sections.len()
+    }
+
     /// Consume the full messages in the same order as the posted comments.
     pub(crate) fn take_embedding_texts(&mut self) -> Vec<String> {
         take(&mut self.embed_texts)

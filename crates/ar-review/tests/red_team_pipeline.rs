@@ -2383,6 +2383,43 @@ async fn enforced_feedback_respects_repository_opt_out() {
 
 #[tokio::test]
 #[expect(
+    clippy::tests_outside_test_module,
+    reason = "compare visible protection across feedback modes"
+)]
+async fn enforced_feedback_does_not_displace_protected_summary_rows() {
+    const LINE: u32 = 1;
+    let store = dismissed_history(3).await;
+    let candidate = |category: &str, message: String| serde_json::json!({"category":category,"message":message,"path":"src/lib.rs","line_start":LINE,"severity":"warning"});
+    let candidates: Vec<_> = (LINE..=11)
+        .map(|number| {
+            candidate(
+                "correctness",
+                format!("protected-{number}: {}", "\u{1f4cb}".repeat(580)),
+            )
+        })
+        .chain(
+            (LINE..=9)
+                .map(|number| candidate("performance", format!("{number} {}", "&".repeat(158)))),
+        )
+        .collect();
+    for policy in [Policy::default(), enforcing_host(0).feedback] {
+        let host = RecordingHost {
+            feedback: policy,
+            ..enforcing_host(candidates.len())
+        };
+        let (published, outcome, _, _) =
+            submit_with_history("", candidates.clone(), host, Some(&store)).await;
+        let summary = published.summary();
+        assert_eq!(summary.matches("protected-").count(), 11, "{policy:?}");
+        assert_eq!(
+            summary.matches("3 dismissed").count(),
+            outcome.publication.suppressed_by_feedback
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
     reason = "inspect the submitted review and disclosure"

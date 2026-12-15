@@ -3,6 +3,7 @@ use crate::mapping::{overflow_cell, PostedFinding};
 use crate::pipeline::router_with_usage_log;
 use crate::review_core::ReviewDraft;
 use crate::scope::PrScope;
+use crate::summary::REVIEW_BODY_MAX_BYTES;
 use ar_index::findings::{FindingEmbedding, FindingStore};
 use ar_llm::{ModelTier, Router};
 use ar_prompts::{FindingCategory, ReviewFinding, ReviewSeverity};
@@ -220,7 +221,7 @@ impl Batch {
         decisions: Vec<Decision>,
         (scope, paths): (&PrScope<'_>, &[String]),
     ) {
-        const ROW_BUDGET: usize = 8 * 1024;
+        let budget = disclosure_budget(candidates);
         let mut remaining = decisions.into_iter();
         let mut rows = String::new();
         candidates.retain(|candidate| {
@@ -243,7 +244,7 @@ impl Batch {
             let line = candidate.line_start;
             let excerpt = overflow_cell(&candidate.message.chars().take(160).collect::<String>());
             let row = format!("- {severity} | {path}:{line} | {excerpt} | {dismissed} dismissed on {distinct_prs} PRs, {addressed} addressed\n");
-            if rows.len().saturating_add(row.len()) > ROW_BUDGET {
+            if rows.len().saturating_add(row.len()) > budget {
                 return true;
             }
             rows.push_str(&row);
@@ -405,6 +406,27 @@ impl History<'_> {
             }
         }
     }
+}
+
+/// Leave half the body for the verdict, metadata, receipts and footer. When
+/// protected findings are present, reserve every candidate ahead of disclosure.
+/// Verification may retain them all, including rows before a protected one.
+fn disclosure_budget(candidates: &[ReviewFinding]) -> usize {
+    const MAX_ROWS_BYTES: usize = 8 * 1024;
+    const HEADER_BYTES: usize = 16 * 1024;
+    // Allow for severity, range, markup and verification labels on each row.
+    const LABEL_BYTES: usize = 256;
+    if !candidates.iter().any(protected) {
+        return MAX_ROWS_BYTES;
+    }
+    let mut remaining = REVIEW_BODY_MAX_BYTES.saturating_sub(HEADER_BYTES);
+    for candidate in candidates {
+        remaining = remaining.saturating_sub(LABEL_BYTES);
+        for text in [&candidate.path, &candidate.title, &candidate.message] {
+            remaining = remaining.saturating_sub(overflow_cell(text).len().max(text.len()));
+        }
+    }
+    remaining.min(MAX_ROWS_BYTES)
 }
 
 /// Always pass protected findings through to verification.

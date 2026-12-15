@@ -440,7 +440,14 @@ pub(crate) fn render(
         .saturating_sub(NOTE.len())
         .saturating_sub(summary.len().max(fallback.len()));
     let guidance = &header.guidance;
-    let mut remaining = available;
+    // Keep the disclosure from pushing findings below optional tables.
+    let mut remaining = if header.disclosure.is_empty() {
+        available
+    } else {
+        available
+            .saturating_sub(mapped.section_bytes())
+            .saturating_sub(64)
+    };
     if guidance.len() <= remaining {
         summary.push_str(guidance);
         fallback.push_str(guidance);
