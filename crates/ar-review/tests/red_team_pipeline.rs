@@ -2857,7 +2857,7 @@ async fn prototype_impact() {
     ] {
         let finding = serde_json::json!({
             "category":"correctness", "severity":"error", "title":"Review",
-            "message":message, "path":"src/lib.rs", "line_start":1_u32
+            "message":message, "path":"src/lib.rs", "line_start":1u32
         });
         let (_, result, _, _) =
             submit_candidates("review: {profile: prototype}", vec![finding]).await;
