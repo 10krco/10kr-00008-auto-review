@@ -523,14 +523,43 @@ mod tests {
         }
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
-        let baseline = requests.first().expect("request");
-        assert_eq!(baseline.messages.len(), 1);
-        assert_eq!(baseline.system.as_deref(), Some(system_prompt()));
-        for request in requests.iter().skip(1) {
-            assert_eq!(
-                serde_json::to_vec(request).expect("wire"),
-                serde_json::to_vec(baseline).expect("wire")
-            );
+        let expected = legacy_request(&generation_args(&router, None, 0));
+        let wire = serde_json::to_vec(&expected).expect("legacy request");
+        for request in requests {
+            assert_eq!(serde_json::to_vec(&request).expect("wire"), wire);
+        }
+    }
+
+    /// Reproduce the single-shot contract independently of the generation branch.
+    fn legacy_request(args: &ReviewCoreArgs<'_>) -> CompleteRequest {
+        let mut prompt = render_review_prompt_with_increment(
+            &ReviewPromptInputs {
+                repo_full_name: args.repo_full_name,
+                pr_number: args.pr_number,
+                pr_title: args.pr_title,
+                pr_body: args.pr_body,
+                diff: args.diff,
+                changed_files: args.changed_files,
+                guidelines: args.guidelines.clone(),
+                linked_issues: args.linked_issues.clone(),
+                repo_context: args.repo_context,
+                previous_review_sha: args.previous_review_sha,
+                prior_discussion: args.prior_discussion,
+                fence_nonce: args.fence_nonce,
+            },
+            None,
+        );
+
+        append_instructions(&mut prompt, &args.review);
+        CompleteRequest {
+            system: Some(system_prompt().to_owned()),
+            messages: vec![Message::user(prompt)],
+            response_format: Some(ar_llm::ResponseFormat::JsonSchema {
+                name: "Review".to_owned(),
+                schema: ar_prompts::review_schema().clone(),
+            }),
+            temperature: Some(0.0),
+            ..CompleteRequest::default()
         }
     }
 
