@@ -14,6 +14,7 @@ use ar_index::findings::{FindingPr, StoredFinding};
 use ar_index::FindingStore;
 use ar_prompts::{FindingSide, ReviewFinding, ReviewSeverity};
 use core::cmp::{Ordering, Reverse};
+use core::iter::successors;
 use core::mem::take;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
@@ -314,6 +315,15 @@ impl Matching {
                         score.2 = score.2.saturating_sub(isize::from(prior.same_message));
                     }
                     if gains.get(&owner).is_none_or(|old| score > *old) {
+                        // Revisiting an ancestor would imply an improving cycle
+                        // in the previously optimal matching.
+                        debug_assert!(
+                            successors(Some(current), |node| {
+                                parents.get(node).map(|&(parent, _)| parent)
+                            })
+                            .all(|ancestor| ancestor != owner),
+                            "cycle in history matching path"
+                        );
                         gains.insert(owner, score);
                         parents.insert(owner, (current, *choice));
                         pending.push_back(owner);

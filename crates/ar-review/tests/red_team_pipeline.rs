@@ -6130,6 +6130,77 @@ async fn repeated_findings_reappear_after_reworded_outage_on_another_head() {
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
+    reason = "inspect published predecessor links"
+)]
+async fn repeated_findings_keep_first_ties_and_displace_for_a_better_message() {
+    const OLDER: u64 = 1;
+    const NEWER: u64 = 2;
+    const LINE: u32 = 1;
+    let candidate = |message: &str| serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"error","category":"correctness","title":"Shared","message":message});
+    let (initial, _, _, _) =
+        submit_candidates("", vec![candidate("Old"), candidate("Charlie")]).await;
+    let originals = initial
+        .posted_reviews
+        .into_inner()
+        .expect("review")
+        .remove(0)
+        .comments;
+    let mut host = RecordingHost::default();
+    for (comment, id) in originals.into_iter().zip([OLDER, NEWER]) {
+        let body = format!("\u{2705} **Addressed in abc1234**\n\n{}", comment.body);
+        let mut prior = with_inline("bot", body, Some(1)).inline.remove(0);
+        prior.id = id;
+        host.inline.push(prior);
+    }
+
+    // In canonical order Alpha takes the newest report (2), then Bravo takes 1.
+    // Charlie exactly matches 2. Moving Bravo as well would add no further gain.
+    for expected in [
+        vec![("Alpha", Some(NEWER))],
+        vec![
+            ("Charlie", Some(NEWER)),
+            ("Bravo", Some(OLDER)),
+            ("Alpha", None),
+        ],
+    ] {
+        let findings = expected
+            .iter()
+            .map(|&(message, _)| candidate(message))
+            .collect();
+        let prior = RecordingHost {
+            inline: host.inline.clone(),
+            ..RecordingHost::default()
+        };
+        let (result, _, _, _) = submit_with_history("", findings, prior, None).await;
+        let comments = result
+            .posted_reviews
+            .into_inner()
+            .expect("review")
+            .remove(0)
+            .comments;
+        assert_eq!(comments.len(), expected.len());
+        for (message, predecessor) in expected {
+            let body = &comments
+                .iter()
+                .find(|comment| comment.body.contains(message))
+                .expect("posted finding")
+                .body;
+            if let Some(id) = predecessor {
+                assert!(
+                    body.contains(&format!("replaces v1 comment={id} -->")),
+                    "{body}"
+                );
+            } else {
+                assert!(!body.contains("replaces v1"), "{body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
     reason = "equal candidates retain only the first ranked occurrence"
 )]
 async fn repeated_findings_keep_one_predecessor_for_equal_candidates() {
