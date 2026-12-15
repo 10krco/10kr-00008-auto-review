@@ -407,16 +407,68 @@ async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<d
         .collect();
     *fake.pause_after.lock().await = Some(2);
     let replacement = async {
-        fake.paused.notified().await;
         assert_eq!(store.purge_older_than(11).await?, 1);
         *fake.interrupt.lock().await = Some(1);
         assert!(store.record_findings(&run, &findings).await.is_err());
-        fake.resume.notify_one();
         Ok::<_, sqlx::Error>(())
     };
-    tokio::try_join!(store.record_findings(&run, &findings), replacement)?;
+    fake.interleave(store.record_findings(&run, &findings), replacement)
+        .await?;
     store.record_findings(&run, &findings).await?;
     assert_eq!(store.findings_for_pr(&run.pr).await?.len(), 17);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn same_head_unknown_preserves_stronger_evidence_and_state() -> Result<(), Box<dyn Error>> {
+    for (source, verdict, expected) in [
+        (EvaluationSource::Skipped, Verdict::Unknown, "unknown"),
+        (EvaluationSource::Deterministic, Verdict::Pending, "pending"),
+        (
+            EvaluationSource::Deterministic,
+            Verdict::NotAddressed,
+            "not_addressed",
+        ),
+    ] {
+        let store = ar_index::DynamoDbFindingStore::from_parts(
+            Arc::new(dynamo::Fake::default()),
+            "findings",
+        );
+        let (run, findings) = fixture();
+        store.record_findings(&run, &findings).await?;
+        let key = FindingKey {
+            pr: run.pr.clone(),
+            review_id: run.review_id.ok_or("review id")?,
+            finding_id: "id".into(),
+        };
+        let mut evaluation = Evaluation {
+            final_head_sha: "last".into(),
+            outcome: verdict,
+            outcome_source: source,
+            outcome_at: 11,
+            outcome_reason: None,
+            pr_state_at_eval: "closed".into(),
+        };
+        store.set_outcome(&key, &evaluation).await?;
+        evaluation.outcome = Verdict::Unknown;
+        evaluation.outcome_source = EvaluationSource::Deterministic;
+        evaluation.outcome_at = 12;
+        evaluation.pr_state_at_eval = "open".into();
+        store.set_outcome(&key, &evaluation).await?;
+        let rows = store.findings_for_pr(&run.pr).await?;
+        let row = rows.first().ok_or("posting")?;
+        assert_eq!(row.outcome, expected);
+        assert_eq!(row.outcome_at, Some(11));
+
+        // A stronger result may update the verdict but not reopen the same head.
+        evaluation.outcome = Verdict::Addressed;
+        store.set_outcome(&key, &evaluation).await?;
+        let updated = store.findings_for_pr(&run.pr).await?;
+        let addressed = updated.first().ok_or("posting")?;
+        assert_eq!(addressed.outcome, "addressed");
+        assert_eq!(addressed.pr_state_at_eval.as_deref(), Some("closed"));
+    }
     Ok(())
 }
 
@@ -452,12 +504,11 @@ async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<
         }
         *fake.pause_before.lock().await = true;
         let register = async {
-            fake.paused.notified().await;
             store.begin_evaluation(&run.pr, "current", "open").await?;
-            fake.resume.notify_one();
             Ok::<_, sqlx::Error>(())
         };
-        tokio::try_join!(store.set_outcome(&key, &evaluation), register)?;
+        fake.interleave(store.set_outcome(&key, &evaluation), register)
+            .await?;
         if existing {
             assert_eq!(
                 store
