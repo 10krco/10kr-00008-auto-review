@@ -1374,6 +1374,7 @@ fn posting_context<'run>(
 ) -> Posting<'run> {
     Posting {
         agent_prompts: args.review.agent_prompts(),
+        review: None,
         comparison: workspace
             .filter(|_| args.changed_files_override.is_some() && args.diff_override.is_some())
             .and_then(PreparedWorkspace::comparison_base),
@@ -1406,7 +1407,7 @@ async fn reconcile_findings(
     history.reconcile(args, diff, &mut output.findings, labels, |finding| {
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
-            || !status.already_posted(args, &finding_to_comment(finding))
+            || !status.already_posted(args, &finding_to_comment(finding, Some(&args.review)))
     });
     let has_new_blocker = output
         .findings
@@ -2122,7 +2123,7 @@ async fn review_with_walkthrough(
     let (prior_discussion, prior, history) = prior_discussion(&input, &bot_login, store).await;
     let fence_nonce = fence_nonce(input.head_sha, process_nonce_salt());
     let noise = effective_policy(&input.review, input.min_severity);
-    let posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
+    let mut posting = posting_context(&input, &repo_full, &diff, &noise, workspace);
     let paths = review_paths(&changed_files, input.ignored_paths);
     let (mut draft, guidance) = generate_draft(
         &input,
@@ -2151,6 +2152,7 @@ async fn review_with_walkthrough(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
+    posting.review = Some(&args.review);
     let (mut req, rec, mut mapped) = map_review_with_evidence(
         &reconciled,
         &posting,
@@ -3544,6 +3546,7 @@ mod tests {
 
     fn finding(path: &str) -> ar_prompts::ReviewFinding {
         ar_prompts::ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

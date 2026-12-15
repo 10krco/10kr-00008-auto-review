@@ -465,6 +465,7 @@ mod tests {
             "diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n@@ -4 +3 @@\n+later\n";
         let ranges = super::right_side_ranges(patch);
         let mut finding = ar_prompts::ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: Some("new\ncontext\n".into()),

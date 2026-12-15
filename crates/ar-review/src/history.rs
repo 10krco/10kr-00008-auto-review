@@ -198,7 +198,7 @@ impl History {
                         u64::from(finding.line_end.unwrap_or(finding.line_start)),
                     )),
                     finding_fingerprints(diff, args.workspace_path, finding),
-                    finding_to_comment(finding).body,
+                    finding_to_comment(finding, Some(&args.review)).body,
                     index,
                 )
             })

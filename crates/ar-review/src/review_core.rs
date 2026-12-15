@@ -193,6 +193,31 @@ pub async fn benchmark_review(
     run_stages(args, None, input, None).await
 }
 
+/// Replays carry only the inputs to verification.
+fn replay_output(findings: Vec<ReviewFinding>) -> ReviewOutput {
+    ReviewOutput {
+        summary: String::new(),
+        walkthrough: String::new(),
+        mermaid: String::new(),
+        review_effort: None,
+        review_effort_reason: None,
+        findings,
+    }
+}
+
+/// Discard unsupported attribution before recording or verifying a finding.
+fn retain_configured_agents(findings: &mut [ReviewFinding], review: &ReviewSettings) {
+    for finding in findings {
+        if finding
+            .agent
+            .as_deref()
+            .is_some_and(|name| !review.has_agent(name))
+        {
+            finding.agent = None;
+        }
+    }
+}
+
 /// Share usage accounting, verification and final filtering across review modes.
 #[expect(
     clippy::pub_with_shorthand,
@@ -228,23 +253,15 @@ pub(crate) async fn run_stages(
     // A recording fixes the verifier inputs, including older category choices.
     let replay = matches!(input, FindingInput::Replay(_));
     let mut exploration = Exploration::default();
-    let (mut output, truncated_count) = if let FindingInput::Replay(findings) = input {
-        (
-            ReviewOutput {
-                summary: String::new(),
-                walkthrough: String::new(),
-                mermaid: String::new(),
-                review_effort: None,
-                review_effort_reason: None,
-                findings,
-            },
-            0,
-        )
+    let (mut output, truncated_count) = if let FindingInput::Replay(mut findings) = input {
+        retain_configured_agents(&mut findings, &args.review);
+        (replay_output(findings), 0)
     } else {
         let (mut generated, count) =
             generate_review(&args, &llm, increment, &mut exploration).await?;
         apply_category_filter(&mut generated, &args.review, &mut suppressed);
         apply_severity_floor(&mut generated, floor);
+        retain_configured_agents(&mut generated.findings, &args.review);
         if let FindingInput::Record(recorded) = input {
             recorded.clone_from(&generated.findings);
         }
@@ -504,6 +521,48 @@ mod tests {
         assert_eq!(draft.post_verify_count, 2);
         assert_eq!(draft.verifier_dropped, 0);
         assert!(!draft.usage.is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "a fixture error should fail the test")]
+    async fn recording_and_replay_only_retain_configured_agents() {
+        let generation = r#"{"summary":"s","findings":[
+            {"path":"a","line_start":1,"severity":"warning","message":"one","agent":"api"},
+            {"path":"a","line_start":2,"severity":"warning","message":"two","agent":"other"}
+        ]}"#;
+        let verdicts =
+            r#"{"verdicts":[{"finding_index":0,"keep":true},{"finding_index":1,"keep":true}]}"#;
+        let router = LlmRouter::new()
+            .with(ModelTier::Reasoning, CannedProvider::new(&[generation]))
+            .with(ModelTier::Cheap, CannedProvider::new(&[verdicts, verdicts]));
+        let ignored = GlobSet::empty();
+        let paths = ["a".to_owned()];
+        let mut args = generation_args(&router, &ignored, None, 0);
+        args.changed_files = &paths;
+        args.review = crate::parse_repo_config_strict("review_agents: {api: [Check API]}")
+            .expect("policy")
+            .review();
+        let mut recorded = Vec::new();
+        benchmark_review(args, FindingInput::Record(&mut recorded))
+            .await
+            .expect("recording");
+        let agents = recorded
+            .iter()
+            .map(|finding| finding.agent.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(agents, [Some("api"), None]);
+
+        let mut replay = generation_args(&router, &ignored, None, 0);
+        replay.changed_files = &paths;
+        let result = benchmark_review(replay, FindingInput::Replay(recorded))
+            .await
+            .expect("replay");
+        assert_eq!(result.output.findings.len(), 2);
+        assert!(result
+            .output
+            .findings
+            .iter()
+            .all(|finding| finding.agent.is_none()));
     }
 
     /// The same inputs for opt-in, baseline and fallback scenarios.

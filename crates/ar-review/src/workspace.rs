@@ -2512,6 +2512,7 @@ line three of the renamed file\nline four of the renamed file\n";
         );
 
         let finding = |path: &str, line_start: u32| ar_prompts::ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

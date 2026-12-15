@@ -1565,6 +1565,7 @@ mod tests {
             review_effort_reason: None,
             findings: vec![
                 ReviewFinding {
+                    agent: None,
                     original_message: None,
                     evidence: Vec::new(),
                     suggestion: None,
@@ -1578,6 +1579,7 @@ mod tests {
                     category: ar_prompts::FindingCategory::Correctness,
                 },
                 ReviewFinding {
+                    agent: None,
                     original_message: None,
                     evidence: Vec::new(),
                     suggestion: None,
@@ -1627,6 +1629,7 @@ mod tests {
             review_effort_reason: None,
             findings: vec![
                 ReviewFinding {
+                    agent: None,
                     original_message: None,
                     evidence: Vec::new(),
                     suggestion: None,
@@ -1640,6 +1643,7 @@ mod tests {
                     category: ar_prompts::FindingCategory::Correctness,
                 },
                 ReviewFinding {
+                    agent: None,
                     original_message: None,
                     evidence: Vec::new(),
                     suggestion: None,

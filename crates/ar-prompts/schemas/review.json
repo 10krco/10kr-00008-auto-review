@@ -33,7 +33,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "line_start", "side", "line_end", "severity", "title", "category", "message", "suggestion", "evidence"],
+        "required": ["path", "line_start", "side", "line_end", "severity", "title", "category", "message", "suggestion", "evidence", "agent"],
         "properties": {
           "path": {
             "type": "string",
@@ -68,6 +68,10 @@
             "type": "string",
             "enum": ["correctness", "security", "reliability", "performance", "compatibility", "ci_coverage", "tests", "documentation", "refactor", "naming", "style"],
             "description": "Exactly one category for the finding. Security issues always use security; missing CI linter or check findings use ci_coverage."
+          },
+          "agent": {
+            "type": ["string", "null"],
+            "description": "Name of the repository checklist that prompted this finding, without the item number. Use null otherwise."
           },
           "message": {
             "type": "string",

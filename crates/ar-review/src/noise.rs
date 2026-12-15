@@ -205,6 +205,7 @@ mod tests {
     fn ranking_is_stable_and_severity_takes_priority() {
         use ar_prompts::FindingSide;
         let candidate = |line_start, severity, category| ReviewFinding {
+            agent: None,
             original_message: None,
             evidence: Vec::new(),
             suggestion: None,

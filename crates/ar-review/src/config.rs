@@ -197,6 +197,15 @@ impl TryFrom<f64> for DollarCap {
     }
 }
 
+/// Keep the allowed names separate from untrusted checklist prose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReviewChecklists {
+    /// Exact slugs from the base configuration.
+    names: Vec<String>,
+    /// Labelled items for the generation prompt.
+    rendered: String,
+}
+
 /// Review policy selected by the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -235,7 +244,7 @@ pub struct ReviewSettings {
     profile: Profile,
     /// Validated, labelled repository checks for the generation prompt.
     #[serde(skip)]
-    review_checklists: String,
+    review_checklists: ReviewChecklists,
     /// Explicit repository floor.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     severity_floor: Option<ReviewSeverity>,
@@ -274,6 +283,11 @@ impl ReviewSettings {
         } else {
             self.feedback
         }
+    }
+
+    /// Only configured slugs can identify a checklist in review output.
+    pub(crate) fn has_agent(&self, name: &str) -> bool {
+        self.review_checklists.names.iter().any(|slug| slug == name)
     }
 
     /// Return stable source and destination IDs only for an approved direction.
@@ -328,7 +342,7 @@ impl ReviewSettings {
 
     /// Labelled items for the generation prompt's untrusted-data fence.
     pub(crate) fn review_checklists(&self) -> &str {
-        &self.review_checklists
+        &self.review_checklists.rendered
     }
 
     /// Repository selection before resolving profile defaults.
@@ -708,7 +722,7 @@ impl RepoConfig {
         settings.review_checklists =
             decode_checklists(&self.review_agents).unwrap_or_else(|_invalid| {
                 tracing::warn!("invalid review_agents settings, skipping review checklists");
-                String::new()
+                ReviewChecklists::default()
             });
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
@@ -924,7 +938,7 @@ where
 
 /// Decode the two supported forms without YAML scalar coercion. Count raw
 /// UTF-8 item bytes before adding the bounded labels and separators.
-fn decode_checklists(value: &serde_yaml::Value) -> Result<String, serde_yaml::Error> {
+fn decode_checklists(value: &serde_yaml::Value) -> Result<ReviewChecklists, serde_yaml::Error> {
     let agents = value
         .as_mapping()
         .ok_or_else(|| serde_yaml::Error::custom("review_agents must be a mapping"))?;
@@ -933,7 +947,7 @@ fn decode_checklists(value: &serde_yaml::Value) -> Result<String, serde_yaml::Er
             "review_agents allows at most 8 agents",
         ));
     }
-    let mut rendered = String::new();
+    let mut checks = ReviewChecklists::default();
     let mut remaining: usize = 8_192;
     for (key, definition) in agents {
         let name = key
@@ -970,6 +984,7 @@ fn decode_checklists(value: &serde_yaml::Value) -> Result<String, serde_yaml::Er
                     "review_agents.{name} requires a list of 1 to 15 items"
                 ))
             })?;
+        checks.names.push(name.to_owned());
         let first: u8 = 1;
         for (number, item) in (first..).zip(items) {
             let text = item.as_str().filter(|text| text.chars().count() <= 300 && !text.trim().is_empty())
@@ -978,10 +993,11 @@ fn decode_checklists(value: &serde_yaml::Value) -> Result<String, serde_yaml::Er
                 serde_yaml::Error::custom("review_agents items exceed 8 KiB in total")
             })?;
             let line = text.replace(['\r', '\n'], " ");
-            writeln!(rendered, "[{name}/{number}] {line}").map_err(serde_yaml::Error::custom)?;
+            writeln!(checks.rendered, "[{name}/{number}] {line}")
+                .map_err(serde_yaml::Error::custom)?;
         }
     }
-    Ok(rendered)
+    Ok(checks)
 }
 
 /// Missing path guidance selects no rules. Explicit null is invalid.

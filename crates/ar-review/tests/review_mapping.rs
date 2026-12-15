@@ -54,6 +54,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
         review_effort_reason: None,
         findings: vec![
             ReviewFinding {
+                agent: None,
                 original_message: None,
                 evidence: Vec::new(),
                 suggestion: None,
@@ -67,6 +68,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
                 category: ar_prompts::FindingCategory::Correctness,
             },
             ReviewFinding {
+                agent: None,
                 original_message: None,
                 evidence: Vec::new(),
                 suggestion: None,
@@ -112,6 +114,7 @@ fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
 )]
 fn native_range_requires_one_right_side_hunk() {
     let finding = |start, end, message: &str| ReviewFinding {
+        agent: None,
         original_message: None,
         evidence: Vec::new(),
         suggestion: None,
@@ -157,6 +160,7 @@ fn combined_prompt_reserves_room_for_file_blockers() {
         review_effort_reason: None,
         findings: (1..=52)
             .map(|index| ReviewFinding {
+                agent: None,
                 original_message: None,
                 evidence: Vec::new(),
                 suggestion: None,
