@@ -178,7 +178,7 @@ size limit are not used. Without a workspace, or when the previous commit is
 not in it, they log the reason at info level (a force push removing the
 reviewed commit is expected) and fall back to `ReviewHost::get_compare_diff`,
 and when that fails too, to a full review as before. The same-SHA, trivial-files and
-disabled-by-config skips still run before the clone. `auto-review review-once`
+disabled-by-config skips still run before the clone. `auto-review review once`
 reviews through `run_review_job` and gets the same behaviour; its `--dry-run`
 prompt stays on the Forgejo API diff, which has no file limit. The chat
 commands that read the pull request diff have no workspace and stay on

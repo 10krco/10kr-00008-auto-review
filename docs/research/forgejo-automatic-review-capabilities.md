@@ -1,5 +1,7 @@
 # Forgejo capabilities for automatic PR review
 
+> Historical research for contributors. For current behavior and supported settings, see the [User Guide](../USER-GUIDE.md).
+
 This is a source inspection, not a live deployment test. The compatibility
 baseline is Forgejo v11; [ADR-0026](../ADR-0026-probe-host-capabilities-and-degrade-on-older-forgejo.md)
 explains why we do not assume the newest Forgejo API.
@@ -43,7 +45,7 @@ context is `Workflow / Job (pull_request)` for PR workflows, with different
 suffixes for push and `pull_request_target`; use the exact exposed context,
 not an inferred job name. External CI may post its own context. Waiting,
 blocked, and running jobs publish pending; v11 maps skipped to success, while
-v17 exposes skipped separately. Both should satisfy `pass` in auto_review.
+v17 exposes skipped separately. Both should satisfy `pass` in AutoReview.
 
 Read the base repository's statuses for the confirmed head and take the
 latest entry per exact context, with `sort=leastindex` (descending index) and pagination (see

@@ -1,6 +1,6 @@
 # Security policy
 
-`auto_review` is a Forgejo/GitHub PR-review bot that deliberately accepts
+AutoReview is a Forgejo/GitHub PR-review bot that deliberately accepts
 attacker-controlled input (every PR), clones PR workspaces for semantic
 context, calls LLM providers, and holds forge write credentials — a Forgejo
 PAT, or short-lived repository-scoped GitHub App installation tokens — for its

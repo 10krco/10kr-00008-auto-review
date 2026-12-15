@@ -1,6 +1,6 @@
 # AgentCore Deployment Assets
 
-This directory contains operator-owned examples for running `auto_review`
+This directory contains operator-owned examples for running AutoReview
 through AWS Bedrock AgentCore without a dedicated gateway host.
 
 The runtime image runs:

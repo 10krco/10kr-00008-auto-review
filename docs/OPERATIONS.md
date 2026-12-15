@@ -1,6 +1,6 @@
 # Operations Runbook
 
-Day-2 operations for `auto_review` after the [Quickstart](./QUICKSTART.md)
+Day-2 operations for AutoReview after the [Quickstart](./QUICKSTART.md)
 walks you through the first deploy. Audience: the on-call engineer or
 operator running the bot.
 
@@ -124,7 +124,7 @@ jobs:
     needs: [fmt, clippy, test]
     if: ${{ github.event_name == 'pull_request' }}
     steps:
-      - uses: https://github.com/jwilger/auto_review/deploy/forgejo-action@main
+      - uses: https://github.com/10krco/10kr-00008-auto-review/deploy/forgejo-action@main
         with:
           gateway-url: https://reviewer.example.com
           action-token: ${{ secrets.AR_CI_REVIEW_TOKEN }}
@@ -167,16 +167,16 @@ waiting-for-CI/action-triggered lifecycle.
 
 ## 0.4 Project release automation credentials
 
-Maintainers of `10krco/auto_review` configure release credentials in GitHub
+Maintainers of `10krco/10kr-00008-auto-review` configure release credentials in GitHub
 Actions and 1Password, separately from gateway deployment credentials.
 
 1. Register a private GitHub App owned by `10krco` with webhooks disabled and
    repository **Contents** and **Pull requests** permissions set to **Read and write**.
-   Install it on `auto_review` only and leave the repository rulesets in force.
+   Install it on `10kr-00008-auto-review` only and leave the repository rulesets in force.
 2. Set the repository Actions variable `RELEASE_GITHUB_APP_CLIENT_ID` to the
    GitHub App's client ID. Generate an App private key and store the PEM in the
    `10krco` organization Actions secret `RELEASE_GITHUB_APP_PRIVATE_KEY`. Set
-   the secret to **Selected repositories** and select only `auto_review`.
+   the secret to **Selected repositories** and select only `10kr-00008-auto-review`.
 3. After the workflow change lands, confirm that release prepare opens or
    updates a metadata-only PR from current `main` with a verified App commit
    and that normal PR CI starts. Confirm publication on the next
@@ -532,7 +532,7 @@ lookup, so its Forgejo token needs read access to `GET /api/v1/user`.
 
 ### 4.2 Forgejo capability probe warnings
 
-auto_review reads `GET /api/v1/version` to decide which review-thread
+AutoReview reads `GET /api/v1/version` to decide which review-thread
 features the Forgejo server supports (see
 [Repository host versions](./DEPLOYMENT.md#repository-host-versions)).
 Two warnings mean it fell back to none of them:
@@ -547,7 +547,7 @@ that `curl -s "$FORGEJO_BASE_URL/api/v1/version"` returns
 **`unparseable Forgejo version`.** The server answered with a version
 string that does not start with a numeric major version (for example a
 reverse proxy rewriting the response). This result is cached until
-auto_review restarts. Fix the response, then restart the service.
+AutoReview restarts. Fix the response, then restart the service.
 
 ---
 
@@ -555,7 +555,7 @@ auto_review restarts. Fix the response, then restart the service.
 
 ### 5.1 Runtime review pressure
 
-`auto_review` no longer runs bundled linters during review jobs. CI owns
+AutoReview no longer runs bundled linters during review jobs. CI owns
 deterministic linters, tests, and builds; the gateway handles clone/context
 preparation, semantic LLM review, verification, and posting. Host CPU/memory
 pressure now usually means too many concurrent reviews, large workspaces, or
@@ -1055,7 +1055,7 @@ artifact or host backup. When restoring a version that predates repository
 scoping, follow the [vector cache downgrade steps](#81-symbol-vector-cache)
 before restarting. Restart the gateway and file an issue.
 
-After upgrading **Forgejo** (not auto_review), restart auto_review too: it
+After upgrading **Forgejo** (not AutoReview), restart AutoReview too: it
 keeps the Forgejo version it probed at first use for the life of the process,
 so new review-thread capabilities (for example suggestion blocks on v18) are
 picked up only after a restart.
@@ -1099,7 +1099,7 @@ CSRF and requires a browser session cookie.
 Automatic review-thread reconciliation requires Forgejo 18 or newer and
 uses PAT-based API authentication. If the native API cannot establish which
 of the bot's blocking threads are still open or confirm a resolution,
-`auto_review` requests changes rather than approving. Updating a comment's
+AutoReview requests changes rather than approving. Updating a comment's
 text or resolving it in the web UI is not a substitute for API confirmation.
 On older instances, use the web UI for manual resolution and upgrade Forgejo
 to enable automatic approval with thread verification.

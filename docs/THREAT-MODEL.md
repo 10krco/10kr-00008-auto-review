@@ -1,11 +1,11 @@
-# auto_review Threat Model
+# AutoReview Threat Model
 
 Status: **Living document**
 Last reviewed: 2026-06-25
 
 ## Scope
 
-This document covers `auto_review` deployed as a single-tenant
+This document covers AutoReview deployed as a single-tenant
 self-hosted bot next to a Forgejo (or Gitea-compatible) instance,
 plus the release preparation and publishing automation that ships
 project-owned containers, binary archives, checksums, signatures,
@@ -13,7 +13,7 @@ and provenance metadata. The bot reads pull requests from one or
 more repositories, performs semantic LLM review against the diff
 after CI, and posts inline comments back via the Forgejo API. The
 release scope includes binary artifact integrity from release PR
-preparation through Forgejo release publication.
+preparation through GitHub release publication.
 
 Out of scope: the security of Forgejo itself, the host operating
 system, the LLM provider's infrastructure, and CI/CD systems or
@@ -65,8 +65,8 @@ PR author┤ Forgejo (HTTPS)   │───────────────�
 | Operator config (.env) → process                                   | Trusted (operator owns the host)                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Outer gateway launcher → embedded OCI inner gateway                | Trusted wrapper paths only; staged OCI `config.json` carries an explicit gateway env allowlist                                                                                                                                                                                                                                                                                                                                                                  |
 | Forgejo API ← bot PAT                                              | Scoped: `write:repository`, `write:issue`, `read:user`                                                                                                                                                                                                                                                                                                                                                                                                          |
-| GitHub API ← Release preparation token | A short-lived App installation token scoped to `10krco/auto_review` with Contents and Pull requests write access. It creates GitHub-signed release commits via `createCommitOnBranch`, recreates stale release branches, and manages release PRs. |
-| GitHub Releases API ← Release publication token | A short-lived App installation token scoped to `10krco/auto_review` with Contents write access. It creates the release tag and publishes the GitHub Release with the signed binary assets and metadata. |
+| GitHub API ← Release preparation token | A short-lived App installation token scoped to `10krco/10kr-00008-auto-review` with Contents and Pull requests write access. It creates GitHub-signed release commits via `createCommitOnBranch`, recreates stale release branches, and manages release PRs. |
+| GitHub Releases API ← Release publication token | A short-lived App installation token scoped to `10krco/10kr-00008-auto-review` with Contents write access. It creates the release tag and publishes the GitHub Release with the signed binary assets and metadata. |
 | GitHub Actions → Release signing key                               | `RELEASE_SIGNING_KEY` loaded from the `Github Secrets` 1Password vault, scoped to `SHA256SUMS` artifact signing by the release bot (release PR commits are signed by GitHub, not this key)                                                                                                                                                                                                                                                                      |
 
 ## Asset Inventory
@@ -84,7 +84,7 @@ What an attacker would target, and what protects each:
 | Other repos the bot can write to                          | Cross-repo blast radius                                                                                                                                                                                                                                                                                     | Bot PAT scoping; per-repo `enabled: false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Learnings store (SQLite)                                  | LLM-prompt injection vector if poisoned                                                                                                                                                                                                                                                                     | Each learning is scoped to a lowercased `owner/repo`; `remember`, `forget`, review corrections, and retrieval only touch the scope of the PR repository the command or review runs for. Chat commands arrive only through signature-verified webhooks or the bot's poller, and the bot only acts on PRs in repositories where it is installed; there is no collaborator gate, so any account that can comment on such a PR can invoke them. Legacy unscoped rows are excluded from retrieval |
 | Vector/RAG store (SQLite)                                 | May retain source snippets and embeddings from reviewed repositories                                                                                                                                                                                                                                         | Stored in the gateway state directory; operators can choose `:memory:` for volatile operation; snippets are framed as untrusted data before LLM use                                                                                                                                                                                                                                                                                                                                                                                            |
-| Release App private key | Can mint repository-scoped installation tokens with Contents and Pull requests write access | Stored as the `RELEASE_GITHUB_APP_PRIVATE_KEY` organization Actions secret selected for `10krco/auto_review` only. The App is installed only on that repository and is subject to its rulesets. |
+| Release App private key | Can mint repository-scoped installation tokens with Contents and Pull requests write access | Stored as the `RELEASE_GITHUB_APP_PRIVATE_KEY` organization Actions secret selected for `10krco/10kr-00008-auto-review` only. The App is installed only on that repository and is subject to its rulesets. |
 | Binary release assets and provenance                      | Direct-download operators rely on archive integrity and origin                                                                                                                                                                                                                                              | Linux x86_64 archives ship with SHA-256 checksums, SSH signatures, SBOM/provenance metadata, and release notes verification commands such as `sha256sum -c SHA256SUMS` and `ssh-keygen -Y verify -f allowed-signers -I <release-bot-email> -n file -s SHA256SUMS.sig < SHA256SUMS` |
 | Release signing key | Signs checksum manifests | `RELEASE_SIGNING_KEY` is loaded from the `Github Secrets` 1Password vault. Its public key and the `RELEASE_BOT_EMAIL` identity ship with the artifacts for signature verification. |
 | Staged embedded OCI `config.json`                         | Temporarily contains allowlisted gateway secrets for the inner process                                                                                                                                                                                                                                      | Created under owner-only staging, populated from an explicit allowlist, runtime env cleared, diagnostics redact values, cleaned after runtime exit                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -407,7 +407,7 @@ _Attacker:_ A2 (via malicious workflow changes), A4 (via secret exfiltration
 from Actions or 1Password).
 
 _Mitigation:_ The private release App is installed only on
-`10krco/auto_review`. Each workflow uses the organization Actions secret
+`10krco/10kr-00008-auto-review`. Each workflow uses the organization Actions secret
 `RELEASE_GITHUB_APP_PRIVATE_KEY`, scoped to that repository, to mint a
 short-lived installation token. Preparation requests Contents and Pull requests
 write access after conventional-commit planning, `cargo semver-checks`, and

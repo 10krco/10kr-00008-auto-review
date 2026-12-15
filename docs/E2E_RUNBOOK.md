@@ -1,6 +1,6 @@
 # End-to-End Verification Runbook
 
-Bring up auto_review against a real Forgejo instance and verify the
+Bring up AutoReview against a real Forgejo instance and verify the
 chain from webhook intake, CI-triggered review dispatch, and posted review. Use
 this when:
 

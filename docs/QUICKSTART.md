@@ -1,41 +1,38 @@
 # Quickstart
 
-Get `auto_review` reviewing PRs on a Forgejo instance you control.
+Install AutoReview once and configure the gateway for GitHub, Forgejo or both.
 
-Reviewing GitHub repositories? Install and run the gateway as below (steps 1
-and 4), but create a GitHub App instead of a Forgejo bot and follow
-[GitHub repositories](./GITHUB.md) for configuration and the CI trigger.
+- **GitHub** — complete step 1, then use [GitHub setup](GITHUB.md) to create
+  and install the App, configure the gateway and verify automatic review.
+  Use step 4 below to start the gateway with your GitHub environment.
+- **Forgejo** — follow all seven steps. Choose a CI callback (the default)
+  or opt into automatic webhook review in step 6.
 
 ## Prerequisites
 
-- A Forgejo instance you administer.
-- A dedicated Forgejo bot user with access to each repo it reviews.
-- An OpenAI-compatible LLM endpoint:
-  - local: Ollama or vLLM, for example `qwen2.5-coder:32b`;
-  - cloud: OpenAI, OpenRouter, Together, Groq, or another compatible API.
-- Nix with flakes enabled if you build from source.
-- A CI workflow that runs deterministic linters/tests/builds before asking
-  `auto_review` for semantic review.
+You need a local or hosted OpenAI-compatible model endpoint and permission
+to install the GitHub App or add a Forgejo bot and webhook to a test repository.
+Building from source requires Nix with flakes enabled.
 
 ## 1. Install or build `auto-review`
 
 Use a release asset when possible:
 
-1. Download the latest Linux `x86_64` `auto-review` archive from the Forgejo
-   release page.
+1. Download the latest Linux `x86_64` `auto-review` archive from [GitHub Releases](https://github.com/10krco/10kr-00008-auto-review/releases/latest).
 2. Verify `SHA256SUMS` and its signature using the commands in the release notes.
 3. Extract the whole archive to a stable directory (for example
    `/opt/auto-review`), keeping the `auto-review` launcher next to its sibling
    `bin/` and `nix/` directories. Add that directory to `PATH`, or invoke the
    `auto-review` launcher by absolute path. The launcher resolves its embedded
    OCI runtime relative to its own location, so do not copy the `auto-review`
-   file out on its own.
+   file out on its own. Set `export AUTO_REVIEW=/opt/auto-review/auto-review`
+   if you used the example directory.
 
 Or build from source with the pinned Nix toolchain:
 
 ```sh
-git clone https://github.com/jwilger/auto_review
-cd auto_review
+git clone https://github.com/10krco/10kr-00008-auto-review
+cd 10kr-00008-auto-review
 nix build .
 export AUTO_REVIEW="$PWD/result/bin/auto-review"
 ```
@@ -184,7 +181,7 @@ jobs:
     needs: [fmt, clippy, test, deny, build]
     if: ${{ github.event_name == 'pull_request' }}
     steps:
-      - uses: https://github.com/jwilger/auto_review/deploy/forgejo-action@main
+      - uses: https://github.com/10krco/10kr-00008-auto-review/deploy/forgejo-action@main
         with:
           gateway-url: https://reviewer.example.com
           action-token: ${{ secrets.AR_CI_REVIEW_TOKEN }}

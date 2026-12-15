@@ -16,6 +16,7 @@ maintenance.
 | `config` | Repository `.auto_review.yaml` validation. |
 | `review` | One-off review execution. |
 | `outcomes` | Evaluate findings on a closed or merged pull request. |
+| `stats` | Summarize recorded findings, outcomes and costs from SQLite. |
 | `bench` | Fixture benchmark commands. |
 | `ops` | Operational diagnostics and status. |
 | `history` | Review-history maintenance. |
@@ -38,7 +39,7 @@ maintenance.
 | `webhook test` | Sends an HMAC-signed test event to a running gateway. |
 | `ops status` | Reads `/version`, `/info`, and `/metrics` for a one-screen live snapshot. |
 
-Typical post-deploy triad:
+For Forgejo, run these checks after deployment. For GitHub, follow the [App verification steps](GITHUB.md).
 
 ```sh
 auto-review ops doctor

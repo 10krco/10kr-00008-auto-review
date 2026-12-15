@@ -1,6 +1,6 @@
 # Deployment
 
-This is the operator-facing deployment reference for `auto_review`. Start with
+This is the operator-facing deployment reference for AutoReview. Start with
 [Quickstart](./QUICKSTART.md) for the shortest path; return here for production
 layouts and platform-specific details.
 
@@ -18,7 +18,8 @@ build and publish their own image from the binary package.
 
 ## Environment file
 
-A minimal gateway env file looks like this:
+For GitHub, follow the [App configuration guide](GITHUB.md#2-configure-the-gateway).
+For Forgejo with CI callbacks, start with this environment file.
 
 ```sh
 FORGEJO_BASE_URL=https://forgejo.example.com
@@ -51,7 +52,7 @@ manager for production.
 
 ## Custom container images
 
-No official `auto_review` gateway image is published. If your production boundary
+No official AutoReview gateway image is published. If your production boundary
 is Docker, Podman, Kubernetes, or a platform that consumes OCI images, build and
 publish an operator-owned image that runs `auto-review gateway`, includes `git`
 2.42 or newer (see [Git version](#git-version)), listens on `0.0.0.0:8080`, and stores persistent state under
@@ -127,9 +128,9 @@ review.
 Build or install the current program:
 
 ```sh
-nix build git+https://github.com/jwilger/auto_review
-nix profile install git+https://github.com/jwilger/auto_review
-nix shell git+https://github.com/jwilger/auto_review -c auto-review --help
+nix build git+https://github.com/10krco/10kr-00008-auto-review
+nix profile install git+https://github.com/10krco/10kr-00008-auto-review
+nix shell git+https://github.com/10krco/10kr-00008-auto-review -c auto-review --help
 ```
 
 The flake also ships a NixOS module for direct-host deployments and for installing
@@ -137,7 +138,7 @@ only the CLI:
 
 ```nix
 {
-  inputs.auto-review.url = "git+https://github.com/jwilger/auto_review";
+  inputs.auto-review.url = "git+https://github.com/10krco/10kr-00008-auto-review";
 
   outputs = { nixpkgs, auto-review, ... }: {
     nixosConfigurations.reviewer = nixpkgs.lib.nixosSystem {
@@ -359,10 +360,9 @@ review locally, call LLM providers, or execute linters; it only authenticates to
 
 Configure the gateway with `AR_CI_REVIEW_TOKEN`, store the gateway base URL as
 an Actions variable such as `AUTO_REVIEW_GATEWAY_URL`, and store the same token
-value as the Actions secret `AR_CI_REVIEW_TOKEN`. For this project,
-configure those values on `jwilger/auto_review` after repository ownership
-changes; a stale or missing token secret reaches the gateway but receives HTTP
-401 from `POST /reviews/ci`. Then add a gated job:
+value as the Actions secret `AR_CI_REVIEW_TOKEN`. Set these in the repository running
+the workflow. If the token is stale or missing, the gateway returns HTTP
+401. Add a gated job to the workflow.
 
 ```yaml
 semantic-review:
@@ -370,7 +370,7 @@ semantic-review:
   needs: [fmt, clippy, test]
   if: ${{ github.event_name == 'pull_request' }}
   steps:
-    - uses: https://github.com/jwilger/auto_review/deploy/forgejo-action@main
+    - uses: https://github.com/10krco/10kr-00008-auto-review/deploy/forgejo-action@main
       with:
         gateway-url: https://reviewer.example.com
         action-token: ${{ secrets.AR_CI_REVIEW_TOKEN }}
@@ -407,7 +407,7 @@ permissions. Both are already part of the token scopes in
 
 ## Repository host versions
 
-auto_review probes each Forgejo server's version once per client
+AutoReview probes each Forgejo server's version once per client
 (`GET /api/v1/version`) and enables review-thread features the server supports.
 GitHub supports all of them. The gateway uses its startup bot identity
 (`AR_BOT_LOGIN` or `GITHUB_BOT_LOGIN`, or their defaults) to recognise its own
@@ -433,9 +433,9 @@ On Forgejo v11–v17, suggested changes appear as plain code blocks, and
 addressed findings are marked by editing the original comment instead of
 replying to and resolving the thread. If the version probe fails (the server
 is unreachable, returns an HTTP error or a malformed body, or does not answer
-within 10 seconds), auto_review logs a warning, uses none of the optional
+within 10 seconds), AutoReview logs a warning, uses none of the optional
 features for that call, and probes again on the next one. If the probe returns
-an unrecognised version string, auto_review logs a warning and uses none of the
+an unrecognised version string, AutoReview logs a warning and uses none of the
 optional features until it restarts. A successful probe is kept for the life of
 the process, so restart the service after upgrading Forgejo to pick up new
 capabilities.
