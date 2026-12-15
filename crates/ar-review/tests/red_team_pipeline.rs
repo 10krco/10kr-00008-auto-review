@@ -2284,12 +2284,13 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
     let candidates = vec![
         candidate("first", "error"),
         candidate("below", "note"),
-        candidate("advisory", "warning"),
+        candidate("discard stale output", "warning"),
+        candidate("avoid repeated scans", "warning"),
     ];
     let mut baseline = None;
     for (feedback, opt_out, count) in [
         (Policy::off(), "", 0),
-        (Policy::default(), "", 1),
+        (Policy::default(), "", 2),
         (
             Policy::default(),
             "feedback_suppression: {enabled: false}",
@@ -2298,9 +2299,12 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
     ] {
         let mut texts = vec!["performance: first"];
         let mut vectors = vec![vec![1.0, 0.0]];
-        if count == 1 {
-            texts.push("performance: advisory");
-            vectors.push(vec![0.0, 1.0]);
+        if count == 2 {
+            texts.extend([
+                "performance: discard stale output",
+                "performance: avoid repeated scans",
+            ]);
+            vectors.extend([vec![0.0, 1.0], vec![0.0, 1.0]]);
         }
         let embedder = Arc::new(FindingEmbedder {
             stall: false,
@@ -2309,8 +2313,10 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
         });
         let host = RecordingHost {
             feedback,
+            // Keep advisory text in create_review when a separate summary is unavailable.
+            post_failure: Some("forbidden"),
             verifier_reply: Some(
-                r#"{"verdicts":[{"finding_index":0,"keep":true},{"finding_index":1,"keep":false}]}"#,
+                r#"{"verdicts":[{"finding_index":0,"keep":true},{"finding_index":1,"keep":false},{"finding_index":2,"keep":true}]}"#,
             ),
             embedder: Some(Arc::clone(&embedder)),
             ..RecordingHost::default()
@@ -2337,6 +2343,9 @@ async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
         assert_eq!(vector.embedding, vec![1.0, 0.0]);
         let requests = published.posted_reviews.into_inner().expect("published");
         assert_eq!(requests.len(), 1);
+        let body = &requests.first().expect("submitted review").body;
+        assert!(body.contains("avoid repeated scans"));
+        assert!(!body.contains("discard stale output"));
         assert_eq!(&requests, baseline.get_or_insert_with(|| requests.clone()));
     }
 }

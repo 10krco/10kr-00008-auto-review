@@ -1,9 +1,15 @@
 //! Startup validation in an isolated process.
-use std::env;
+use std::{env, fs};
+use tracing::subscriber::set_default;
 
 #[tokio::test]
 #[expect(clippy::tests_outside_test_module, reason = "integration test binary")]
 async fn invalid_feedback_settings_fail_before_provider_setup() -> anyhow::Result<()> {
+    let logs = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.reopen()?)
+        .finish();
+    let _guard = set_default(subscriber);
     env::remove_var("WEBHOOK_SECRET");
     for (name, raw) in [
         ("AR_FEEDBACK_SUPPRESSION", "always"),
@@ -24,5 +30,11 @@ async fn invalid_feedback_settings_fail_before_provider_setup() -> anyhow::Resul
             "{name}={raw} produced {result:?}"
         );
     }
+    let warnings = fs::read_to_string(logs.path())?;
+    anyhow::ensure!(warnings.contains("AR_FEEDBACK_MIN_MATCHES"));
+    anyhow::ensure!(
+        !warnings.contains("using the built-in default"),
+        "{warnings}"
+    );
     Ok(())
 }

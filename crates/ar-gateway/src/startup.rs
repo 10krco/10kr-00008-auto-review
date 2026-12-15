@@ -2257,10 +2257,7 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
 fn read_non_empty_env(name: &str) -> Option<String> {
     match env::var(name) {
         Ok(value) if value.trim().is_empty() => {
-            tracing::warn!(
-                env = name,
-                "env var set to an empty/whitespace value; treating as unset"
-            );
+            tracing::warn!(env = name, "env var set to an empty/whitespace value");
             None
         }
         Ok(value) => Some(value),
@@ -2374,7 +2371,7 @@ where
                 env = name,
                 value = %raw,
                 error = %error,
-                "env var set to an unparseable value; using the built-in default"
+                "env var set to an unparseable value"
             );
             None
         }
