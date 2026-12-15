@@ -665,7 +665,7 @@ fn inline_comments<'finding>(
     }
     let mut comments = Vec::new();
     for finding in selected {
-        let mut comment = finding_to_comment(finding, posting.review);
+        let mut comment = publication_comment(finding, posting.review);
         if labels.reappeared(finding) {
             comment.body.push_str("\n\n**reappeared**");
         }
@@ -1003,15 +1003,17 @@ pub(super) fn blocker_text(body: &str) -> &str {
         .map_or(text, |(_, rest)| rest)
 }
 
-/// Render one finding as an inline review comment on its first line.
+/// Match prior findings independently of the current checklist configuration.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) fn finding_to_comment(
-    finding: &ReviewFinding,
-    review: Option<&ReviewSettings>,
-) -> ReviewComment {
+pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+    publication_comment(finding, None)
+}
+
+/// Render the optional attribution only at publication.
+fn publication_comment(finding: &ReviewFinding, review: Option<&ReviewSettings>) -> ReviewComment {
     let agent = finding
         .agent
         .as_deref()
@@ -1279,7 +1281,7 @@ mod tests {
         assert!(!comment.body.contains("<sub>"));
         assert_eq!(
             parse_marker(&comment.body).expect("marker").content,
-            finding_to_comment(out.findings.first().expect("blocker"), None).body
+            finding_to_comment(out.findings.first().expect("blocker")).body
         );
     }
 

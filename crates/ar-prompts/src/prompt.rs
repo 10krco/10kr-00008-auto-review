@@ -497,6 +497,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checklist_findings_use_the_configured_name_without_the_item_number() {
+        let mut inputs = sample("diff body", &[]);
+        inputs.review_checklists = "[api-design/2] Check compatibility";
+        let prompt = render_review_prompt(&inputs);
+        assert!(prompt.contains(inputs.review_checklists));
+        assert!(prompt.contains("set `agent` to the name before the slash"));
+        assert!(prompt.contains("Otherwise use null"));
+    }
+
     fn sample<'input>(diff: &'input str, files: &'input [String]) -> ReviewPromptInputs<'input> {
         ReviewPromptInputs {
             review_checklists: "",

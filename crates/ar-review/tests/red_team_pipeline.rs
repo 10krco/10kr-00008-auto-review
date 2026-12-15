@@ -2866,6 +2866,29 @@ fn concise_findings_preserve_punctuation_and_bound_paths() {
 }
 
 #[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "public prototype policy")]
+async fn prototype_impact() {
+    let line_start: u32 = 1;
+    for (message, expected) in [
+        ("Day grouping undoes marked-first ordering", 0),
+        ("Skip completed tasks when choosing cover", 0),
+        ("Demo blocked: the entry screen throws before rendering", 1),
+        (
+            "Safety risk: private records appear in the public bundle",
+            1,
+        ),
+    ] {
+        let finding = serde_json::json!({
+            "category":"correctness", "severity":"error", "title":"Review",
+            "message":message, "path":"src/lib.rs", "line_start":line_start
+        });
+        let (_, result, _, _) =
+            submit_candidates("review: {profile: prototype}", vec![finding]).await;
+        assert_eq!(result.findings_count, expected, "{message}");
+    }
+}
+
+#[tokio::test]
 #[expect(
     clippy::expect_used,
     clippy::tests_outside_test_module,
@@ -2874,6 +2897,7 @@ fn concise_findings_preserve_punctuation_and_bound_paths() {
 async fn review_profiles() {
     let line_start: u32 = 1;
     for (settings, profile, kept, inline, note, tests) in [
+        ("profile: prototype", "prototype", 1, 1, false, false),
         ("profile: quiet", "quiet", 4, 3, false, false),
         ("profile: thorough", "thorough", 7, 6, true, true),
         ("profile: standard", "standard", 5, 5, false, false),

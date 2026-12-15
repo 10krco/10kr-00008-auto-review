@@ -143,6 +143,8 @@ impl PathInstruction {
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(crate) enum Profile {
+    /// Only serious sharing risks or unusable demos.
+    Prototype,
     /// Focus on correctness, security, reliability and compatibility.
     Quiet,
     /// Inherit the operator floor.
@@ -353,7 +355,7 @@ impl ReviewSettings {
     /// Explicit allowances override both defaults and additional exclusions.
     pub(crate) fn suppresses(&self, category: FindingCategory) -> bool {
         let excluded = match self.profile {
-            Profile::Quiet => !matches!(
+            Profile::Prototype | Profile::Quiet => !matches!(
                 category,
                 FindingCategory::Reliability | FindingCategory::Compatibility
             ),

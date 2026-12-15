@@ -554,9 +554,12 @@ names the profile even when you override individual settings.
 
 | Profile | Minimum severity | Inline limit | Categories included |
 | --- | --- | --- | --- |
+| `prototype` | `error` | 1 | Serious security or safety risk and unusable primary demos |
 | `quiet` | `warning` | 3 | Only correctness, security, reliability and compatibility |
 | `standard` (default) | `AR_SEVERITY_FLOOR` (default `warning`) | 6 | All except tests, documentation, refactor, naming and style |
 | `thorough` | `note` | 20 | All |
+
+For throwaway prototypes only, set `review.profile` to `prototype` on the base branch. The verifier checks for concrete harm or a blocked demo. Minor defects are omitted. The bot can retire its own earlier findings when their quoted impact is clearly outside this scope. Security errors still block.
 
 For example, to keep quiet reviews focused on errors but include test findings,
 use the following settings.
