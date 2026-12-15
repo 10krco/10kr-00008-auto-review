@@ -547,6 +547,45 @@ request changes by itself. A failure on another blocking check still stands.
 With active custom checks, rerun the review after editing the title or
 description. A metadata-only edit cannot clear the previous verdict.
 
+### Requiring checks in branch protection
+
+A completed review posts a commit status on the PR head for each evaluated
+custom check. Statuses belong to the commit. When two PRs in a repository
+share a head commit, the latest result for a given check applies to both,
+even if their descriptions, base policies or diffs differ. Use separate
+head commits for PRs that need independent decisions.
+
+Require **both** `auto_review` and the named check. The aggregate stays
+pending while a rerun replaces the previous results on the same commit.
+It reports success when the review completes, even if a check failed.
+Follow these steps to enforce the rollback policy above.
+
+1. Set the check to `mode: error` on the base branch and let it pass on a PR.
+2. In the repository's branch protection settings, edit the rule for the
+   base branch and save both required statuses.
+   - **Forgejo** — Enable status checks and enter `auto_review` and
+     `auto_review/check/rollback` as separate status check patterns.
+   - **GitHub** — Enable **Require status checks to pass before merging**,
+     then search for and select both `auto_review` and
+     `auto_review/check/rollback`. For each status, select the GitHub App
+     that runs auto_review as the [expected source](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+     **Any source** lets other integrations with status write permission
+     satisfy the requirement.
+
+An error-mode check reports failure when it fails and error when it cannot
+be evaluated. Both block a required check. For warning-mode failures and
+inconclusive results, Forgejo shows a warning. GitHub has no warning state,
+so the status is **success** with a description starting with `warning:`
+or `inconclusive:`. Requiring it on GitHub cannot enforce that policy.
+
+Remove the requirement before renaming, disabling or deleting a check.
+Off and skipped checks publish no status, which can leave a required check
+waiting. If a status write fails, the review still completes and the
+service logs a warning. If the host rejects a failure or error, the bot
+tries to mark the named check pending. If both writes fail, an earlier
+success can remain visible. Check the latest review and rerun it once
+status updates work again.
+
 ### Review profiles
 
 Choose a profile in the base branch's `.auto_review.yaml`. The review summary

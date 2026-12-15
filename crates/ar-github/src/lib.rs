@@ -2335,7 +2335,9 @@ impl<'status> From<&'status ar_forge::CommitStatus> for GitHubCommitStatus<'stat
     fn from(status: &'status ar_forge::CommitStatus) -> Self {
         let state = match status.state {
             ar_forge::CommitStatusState::Pending => "pending",
-            ar_forge::CommitStatusState::Success => "success",
+            ar_forge::CommitStatusState::Advisory | ar_forge::CommitStatusState::Success => {
+                "success"
+            }
             ar_forge::CommitStatusState::Error => "error",
             // GitHub has no `warning` state; keep it non-green.
             ar_forge::CommitStatusState::Failure | ar_forge::CommitStatusState::Warning => {

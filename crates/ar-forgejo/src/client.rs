@@ -855,7 +855,17 @@ impl Client {
         url: Url,
         status: &CommitStatus,
     ) -> Result<reqwest::Response, Error> {
-        let resp = self.http.post(url).json(status).send().await?;
+        let warning;
+        let wire = if status.state == ar_forge::CommitStatusState::Advisory {
+            warning = CommitStatus {
+                state: ar_forge::CommitStatusState::Warning,
+                ..status.clone()
+            };
+            &warning
+        } else {
+            status
+        };
+        let resp = self.http.post(url).json(wire).send().await?;
         let response_status = resp.status();
         if !response_status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -2248,6 +2258,33 @@ mod tests {
             .post_commit_status("o", "r", "abc123", &status)
             .await
             .expect("ok");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "a rejected advisory must fail the test")]
+    async fn post_commit_status_warns_for_advisory_checks() {
+        let (server, client) = mock_client().await;
+        let status = CommitStatus {
+            state: CommitStatusState::Advisory,
+            target_url: String::new(),
+            description: "warning: failed docs".into(),
+            context: "auto_review/check/docs".into(),
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/statuses/abc123"))
+            .and(body_json(CommitStatus {
+                state: CommitStatusState::Warning,
+                ..status.clone()
+            }))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .post_commit_status("o", "r", "abc123", &status)
+            .await
+            .expect("advisory published as a warning");
     }
 
     #[tokio::test]

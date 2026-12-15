@@ -7633,7 +7633,8 @@ async fn custom_checks_count_enabled_entries_and_include_metadata() {
         "pre_merge_checks: {custom: []}",
         "pre_merge_checks: {custom: [{name: skip, instructions: ok, mode: off}]}",
     ] {
-        let (host, _, _, cheap) = submit_to(RecordingHost::default(), yaml, vec![]).await;
+        let (host, outcome, _, cheap) = submit_to(RecordingHost::default(), yaml, vec![]).await;
+        assert_eq!(outcome.check_statuses.len(), 0);
         assert_eq!(cheap.call_count(), 0);
         assert!(!host.summary().contains("Pre-merge checks"));
     }
@@ -7648,6 +7649,23 @@ async fn custom_checks_count_enabled_entries_and_include_metadata() {
     assert_eq!(
         outcome.publication.pre_merge_checks,
         [("warning", "inconclusive"), ("error", "inconclusive")]
+    );
+    assert_eq!(
+        outcome
+            .check_statuses
+            .iter()
+            .map(|status| (status.context.as_str(), &status.state))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "auto_review/check/docs",
+                &ar_forge::CommitStatusState::Advisory
+            ),
+            (
+                "auto_review/check/examples",
+                &ar_forge::CommitStatusState::Error
+            ),
+        ]
     );
     let body = host.summary();
     assert!(

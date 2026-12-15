@@ -709,6 +709,8 @@ pub struct OutcomeDiff {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CommitStatusState {
+    /// Non-blocking check result. Fall back to success on hosts without warnings.
+    Advisory,
     Error,
     Failure,
     Pending,
