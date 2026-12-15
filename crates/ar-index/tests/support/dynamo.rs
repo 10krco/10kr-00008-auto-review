@@ -4,6 +4,7 @@ use ar_index::dynamodb_findings::{Change, DynamoDbFindingStoreClient, Recent};
 use ar_index::findings::FindingEmbedding;
 use async_trait::async_trait;
 use core::error::Error;
+use core::future::Future;
 use core::mem::take;
 use tokio::sync::{Mutex, Notify};
 
@@ -28,6 +29,39 @@ pub struct Fake {
     pub vectors: Mutex<BTreeMap<(String, String), FindingEmbedding>>,
 }
 
+impl Fake {
+    /// Run the competing operation only while the first writer is blocked.
+    /// A skipped write must fail the test instead of stranding the other client.
+    pub async fn interleave(
+        &self,
+        writer: impl Future<Output = Result<(), sqlx::Error>>,
+        competing: impl Future<Output = Result<(), sqlx::Error>>,
+    ) -> Result<(), sqlx::Error> {
+        tokio::pin!(writer);
+        tokio::select! {
+            () = self.paused.notified() => {}
+            result = &mut writer => {
+                result?;
+                return Err(sqlx::Error::Protocol("writer finished before pause".into()));
+            }
+        }
+        competing.await?;
+        self.resume.notify_one();
+        writer.await
+    }
+
+    /// Even the largest fixture (135 findings) needs only tens of reads.
+    /// Bound retries by work so a stalled purge fails regardless of CI speed.
+    async fn record_read(&self, pk: &str, prefix: &str) {
+        let mut reads = self.reads.lock().await;
+        assert!(
+            reads.len() < 256,
+            "DynamoDB query budget exhausted at {prefix}"
+        );
+        reads.push((pk.into(), prefix.into()));
+    }
+}
+
 #[async_trait]
 impl DynamoDbFindingStoreClient for Fake {
     async fn query(
@@ -37,7 +71,7 @@ impl DynamoDbFindingStoreClient for Fake {
         prefix: &str,
     ) -> Result<BTreeMap<String, String>, sqlx::Error> {
         assert_eq!(table, "findings");
-        self.reads.lock().await.push((pk.into(), prefix.into()));
+        self.record_read(pk, prefix).await;
         Ok(self
             .items
             .lock()
@@ -59,7 +93,8 @@ impl DynamoDbFindingStoreClient for Fake {
         limit: usize,
     ) -> Result<(Vec<Recent>, Option<String>), sqlx::Error> {
         assert_eq!(table, "findings");
-        self.reads.lock().await.push((pk.into(), "RECENT#".into()));
+        assert!(limit > 0, "DynamoDB requires a positive query limit");
+        self.record_read(pk, "RECENT#").await;
         let items = self.items.lock().await;
         let vectors = self.vectors.lock().await;
         let rows: Vec<_> = items
@@ -303,7 +338,12 @@ async fn interrupted_purge_hides_all_neighbours_before_cleanup() -> Result<(), B
         matches!(store.purge_older_than(11).await,Err(sqlx::Error::Protocol(message)) if message=="offline")
     );
     assert_eq!(query().await?, []);
-    assert_eq!(store.purge_older_than(11).await?, 1);
+    assert!(matches!(
+        store.record_embedded_findings(&run, &findings, &embeddings).await,
+        Err(sqlx::Error::Protocol(message)) if message == "review retention in progress"
+    ));
+    // Already hidden runs still need cleanup when the next cutoff moves back.
+    assert_eq!(store.purge_older_than(run.posted_at).await?, 1);
     assert_eq!(*fake.vectors.lock().await, BTreeMap::new());
     assert!(fake
         .items
