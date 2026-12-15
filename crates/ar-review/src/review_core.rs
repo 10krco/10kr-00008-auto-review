@@ -260,7 +260,7 @@ pub(crate) async fn run_stages(
     let feedback = match history {
         Some(stage) => {
             stage
-                .observe(&output.findings, args.review.feedback())
+                .apply(&mut output.findings, args.review.feedback())
                 .await
         }
         None => None,

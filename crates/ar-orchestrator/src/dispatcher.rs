@@ -5627,6 +5627,72 @@ path_instructions:
     }
 
     #[tokio::test]
+    async fn enforced_feedback_records_only_the_count_on_the_run() {
+        use tokio::sync::oneshot;
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "fn run() {}\n")],
+            &[("src/lib.rs", "fn run() { work(); }\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
+        let job = job_at(&pr.head_sha);
+        let snapshot = host
+            .get_pull_request(&job.owner, &job.repo, job.pr_number)
+            .await
+            .unwrap();
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Extra work","findings":[{"path":"src/lib.rs","line_start":1,"severity":"warning","category":"performance","message":"Slow."},{"path":"src/lib.rs","line_start":1,"severity":"warning","category":"performance","message":"Expensive."}]}"#,
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("findings.db");
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
+            SELECT 'forgejo','alice','widgets',column1,1,'old',unixepoch(),0,1,0,1,0,0,0 FROM (VALUES(1),(2),(3));
+            INSERT INTO review_findings(finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
+              review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at,
+              outcome,outcome_source,embedding_model,embedding)
+            SELECT 'old-'||pr_number,'a','t',provider,owner,repo,pr_number,review_id,head_sha,'src/lib.rs',
+              1,'warning','performance','title','old',posted_at,'dismissed_incorrect','feedback',
+              'embedding-model',X'0000803F00000000' FROM review_runs;")
+            .execute(&pool).await.unwrap();
+        let dispatcher = SpawningDispatcher::new_with_host(
+            Arc::new(host),
+            Arc::new(router_with(provider).with(ModelTier::Embedding, Arc::new(ConstantEmbedder))),
+            "",
+            "",
+        )
+        .with_feedback(FeedbackPolicy::configured(Some("enforce"), None, None, None).unwrap())
+        .with_findings(Arc::new(store));
+        let (complete, finished) = oneshot::channel();
+        dispatcher
+            .dispatch_when_ready_with_completion(
+                job.pr_key(),
+                Box::pin(async move { Some(PreparedReview::new(job, snapshot)) }),
+                complete,
+            )
+            .await;
+        finished.await.unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT warnings,findings_posted,(SELECT COUNT(*) FROM review_findings WHERE pr_number=42)
+             FROM review_runs WHERE pr_number=42")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (0, 0, 0));
+        let suppressed: i64 =
+            sqlx::query_scalar("SELECT feedback_suppressed FROM review_runs WHERE pr_number=42")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(suppressed, 2);
+    }
+
+    #[tokio::test]
     async fn dispatcher_records_deletion_at_its_posted_head_position() {
         let pr = pr_repo_with(
             &[(

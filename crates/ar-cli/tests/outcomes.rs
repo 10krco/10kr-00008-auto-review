@@ -29,8 +29,8 @@ async fn backfill_uses_provider_and_final_head() -> Result<(), Box<dyn Error>> {
     let pool = sqlx::SqlitePool::connect(db.to_str().ok_or("path")?).await?;
     sqlx::raw_sql(
         "INSERT INTO review_runs VALUES
-        ('github','o','r',1,1,'badc0de',1,0,0,0,0,0,0,0.1),
-        ('forgejo','o','r',1,2,'deadbeef',1,0,0,0,0,0,0,0.1);
+        ('github','o','r',1,1,'badc0de',1,0,0,0,0,0,0,0.1,0),
+        ('forgejo','o','r',1,2,'deadbeef',1,0,0,0,0,0,0,0.1,0);
         INSERT INTO review_findings (finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
           review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at)
           SELECT 'id','a','t',provider,owner,repo,pr_number,review_id,head_sha,'p',1,

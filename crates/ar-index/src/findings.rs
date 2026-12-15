@@ -154,6 +154,9 @@ pub struct FindingPr {
 pub struct ReviewRun {
     pub cost_usd: f64,
     pub errors: u32,
+    /// Withheld before verification and disclosed separately from posted findings.
+    #[serde(default)]
+    pub feedback_suppressed: u32,
     pub findings_posted: u32,
     pub head_sha: String,
     pub incremental: bool,

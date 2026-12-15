@@ -1,5 +1,5 @@
-//! Calibrate feedback decisions without changing the review.
-use crate::mapping::PostedFinding;
+//! Evaluate repository feedback before verification.
+use crate::mapping::{overflow_cell, PostedFinding};
 use crate::pipeline::router_with_usage_log;
 use crate::review_core::ReviewDraft;
 use ar_index::findings::{FindingEmbedding, FindingStore};
@@ -18,7 +18,7 @@ pub struct Policy {
     max_age: i64,
     /// Lower bound for dismissals and veto threshold for addressed matches.
     min_matches: usize,
-    /// Configured mode. Enforcement remains observational during calibration.
+    /// Configured operator mode.
     mode: &'static str,
     /// Inclusive lower bound on cosine similarity.
     similarity: f32,
@@ -127,6 +127,10 @@ enum Decision {
 pub struct Batch {
     /// Include the optional batch in stored spend, outside the published cost footer.
     cost: f64,
+    /// Complete collapsed section for summary and fallback publication.
+    disclosure: String,
+    /// Candidates actually removed before verification.
+    suppressed: usize,
     /// Validated input/vector associations.
     vectors: Vec<FindingEmbedding>,
     /// Shadow decisions made before verification.
@@ -145,6 +149,11 @@ impl Batch {
                     .cloned();
             }
         }
+    }
+
+    /// The full section, or an empty string when nothing was withheld.
+    pub(crate) fn disclosure(batch: Option<&Self>) -> &str {
+        batch.map_or("", |item| item.disclosure.as_str())
     }
 
     /// Obtain a batch from the configured tier. Fail open without logging provider payloads.
@@ -202,6 +211,37 @@ impl Batch {
         batch
     }
 
+    /// Remove only candidates with room for a complete disclosure. The 32 KiB
+    /// body also needs space for the verdict, metadata checks and cost footer.
+    fn enforce(&mut self, candidates: &mut Vec<ReviewFinding>, decisions: Vec<Decision>) {
+        const ROW_BUDGET: usize = 8 * 1024;
+        let mut remaining = decisions.into_iter();
+        let mut rows = String::new();
+        candidates.retain(|candidate| {
+            let Some(Decision::Suppress { addressed, dismissed, distinct_prs }) = remaining.next() else {
+                return true;
+            };
+            let severity = match candidate.severity {
+                ReviewSeverity::Error => return true,
+                ReviewSeverity::Warning => "warning",
+                ReviewSeverity::Note => "note",
+            };
+            let path = overflow_cell(&candidate.path);
+            let line = candidate.line_start;
+            let excerpt = overflow_cell(&candidate.message.chars().take(160).collect::<String>());
+            let row = format!("- {severity} | {path}:{line} | {excerpt} | {dismissed} dismissed on {distinct_prs} PRs, {addressed} addressed\n");
+            if rows.len().saturating_add(row.len()) > ROW_BUDGET {
+                return true;
+            }
+            rows.push_str(&row);
+            self.suppressed = self.suppressed.saturating_add(1);
+            false
+        });
+        if self.suppressed > 0 {
+            self.disclosure = format!("\n\n<details><summary>auto-review held back {} findings that closely match feedback this repository dismissed before</summary>\n\n{rows}\n</details>", self.suppressed);
+        }
+    }
+
     /// Attach vectors once, embedding only posted findings when calibration was skipped.
     #[expect(
         clippy::float_arithmetic,
@@ -220,6 +260,11 @@ impl Batch {
         };
         batch.attach(texts, posted);
         *total += batch.cost;
+    }
+
+    /// Number actually withheld and disclosed.
+    pub(crate) const fn suppressed(&self) -> usize {
+        self.suppressed
     }
 
     /// Number of qualifying candidates before verification.
@@ -249,13 +294,48 @@ pub(crate) struct History<'run> {
 }
 
 impl History<'_> {
+    /// Compare in candidate order and fail open on any unfinished suffix.
+    pub(crate) async fn apply(
+        &self,
+        candidates: &mut Vec<ReviewFinding>,
+        policy: Policy,
+    ) -> Option<Batch> {
+        if policy.mode == "off" {
+            return None;
+        }
+        if self.llm.budget_error().is_some() {
+            return Some(Batch::default());
+        }
+        // Preserve the post-publication charge's independence from the verdict.
+        let texts = candidates.iter().map(embedding_text).collect::<Vec<_>>();
+        let mut batch = Batch::embed(&self.llm.for_review(None, None), &texts).await;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs().cast_signed());
+        let mut decisions = Vec::new();
+        if timeout(
+            Duration::from_secs(5),
+            self.compare(candidates, policy, now, &mut batch, &mut decisions),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("feedback lookup deadline reached, skipping remaining comparisons");
+        }
+        if policy.mode == "enforce" {
+            batch.enforce(candidates, decisions);
+        }
+        Some(batch)
+    }
+
     /// Share the lookup deadline across candidates and retain completed observations.
-    async fn calibrate(
+    async fn compare(
         &self,
         candidates: &[ReviewFinding],
         policy: Policy,
         now: i64,
         batch: &mut Batch,
+        decisions: &mut Vec<Decision>,
     ) {
         if batch.vectors.is_empty() || candidates.iter().all(protected) {
             return;
@@ -270,6 +350,7 @@ impl History<'_> {
         };
         for (candidate, vector) in candidates.iter().zip(&batch.vectors) {
             if protected(candidate) {
+                decisions.push(Decision::Keep);
                 continue;
             }
             // Let the shared deadline interrupt scoring between candidates.
@@ -282,11 +363,16 @@ impl History<'_> {
                 now,
                 usize::MAX,
             );
+            let decision = decide_suppression(candidate, &neighbours, policy);
+            if policy.mode == "enforce" {
+                decisions.push(decision);
+                continue;
+            }
             if let Decision::Suppress {
                 addressed,
                 dismissed,
                 distinct_prs,
-            } = decide_suppression(candidate, &neighbours, policy)
+            } = decision
             {
                 batch.would_suppress = batch.would_suppress.saturating_add(1);
                 tracing::info!(
@@ -304,36 +390,6 @@ impl History<'_> {
                 );
             }
         }
-    }
-
-    /// Observe qualifying candidates without modifying verifier input.
-    pub(crate) async fn observe(
-        &self,
-        candidates: &[ReviewFinding],
-        policy: Policy,
-    ) -> Option<Batch> {
-        if policy.mode == "off" {
-            return None;
-        }
-        if self.llm.budget_error().is_some() {
-            return Some(Batch::default());
-        }
-        // Preserve the post-publication charge's independence from the verdict.
-        let texts = candidates.iter().map(embedding_text).collect::<Vec<_>>();
-        let mut batch = Batch::embed(&self.llm.for_review(None, None), &texts).await;
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs().cast_signed());
-        if timeout(
-            Duration::from_secs(5),
-            self.calibrate(candidates, policy, now, &mut batch),
-        )
-        .await
-        .is_err()
-        {
-            tracing::warn!("feedback lookup deadline reached, skipping remaining comparisons");
-        }
-        Some(batch)
     }
 }
 

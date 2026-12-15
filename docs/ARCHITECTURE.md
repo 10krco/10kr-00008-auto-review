@@ -83,7 +83,7 @@ clone workspace
   -> review generation
   -> self-heal JSON/schema validation
   -> pre-verifier severity-floor filtering
-  -> shadow feedback matching when a findings store and embedding tier are available
+  -> feedback matching when a findings store and embedding tier are available
   -> verification
   -> post-verifier severity-floor filtering + path guard
   -> optional PR metadata quality check
@@ -94,7 +94,9 @@ clone workspace
 candidate embeddings for feedback matching and the posted-finding write.
 Only explicit dismissals count, and similar addressed findings can veto a
 match. Errors, security and correctness findings always pass through.
-Shadow decisions leave verifier input and posting unchanged.
+Shadow decisions leave verifier input and posting unchanged. Enforcement
+removes matching candidates before verification and lists each in the
+review summary. Only the count goes into the stored review run.
 
 [ADR-0035](./ADR-0035-agentic-generation.md) adds optional exploration to
 generation. When a checkout exists, a positive `AR_AGENTIC_GENERATION_TURNS`

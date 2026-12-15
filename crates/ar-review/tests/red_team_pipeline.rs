@@ -2193,7 +2193,7 @@ async fn finding_embeddings_stop_waiting_for_a_stalled_provider() {
 )]
 async fn exhausted_generation_skips_shadow_embeddings() {
     const LINE: u32 = 1;
-    let store = dismissed_history().await;
+    let store = dismissed_history(3).await;
     let embedder = Arc::new(FindingEmbedder {
         stall: false,
         batches: Mutex::default(),
@@ -2219,14 +2219,14 @@ async fn exhausted_generation_skips_shadow_embeddings() {
     assert!(embedder.batches.lock().expect("batches").is_empty());
 }
 
-/// Three qualifying explicit dismissals, all from other PRs.
+/// Qualifying explicit dismissals from distinct PRs.
 #[expect(clippy::expect_used, reason = "fixture writes must succeed")]
-async fn dismissed_history() -> ar_index::InMemoryFindingStore {
+async fn dismissed_history(count: u64) -> ar_index::InMemoryFindingStore {
     use ar_index::findings::{Feedback, FeedbackVerb, FindingEmbedding, FindingKey};
     use ar_index::{FindingStore as _, InMemoryFindingStore};
     use std::time::SystemTime;
     let store = InMemoryFindingStore::new().await.expect("store");
-    for pr in 1..=3 {
+    for pr in 1..=count {
         let mut run = prior_run();
         run.pr.pr_number = pr;
         run.posted_at = SystemTime::now()
@@ -2271,6 +2271,155 @@ async fn dismissed_history() -> ar_index::InMemoryFindingStore {
     store
 }
 
+#[expect(clippy::expect_used, reason = "valid operator policy")]
+fn enforcing_host(count: usize) -> RecordingHost {
+    RecordingHost {
+        feedback: Policy::configured(Some("enforce"), None, None, None).expect("policy"),
+        embedder: Some(Arc::new(FindingEmbedder {
+            stall: false,
+            batches: Mutex::default(),
+            vectors: Some(vec![vec![0.0, 1.0]; count]),
+        })),
+        ..RecordingHost::default()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the fallback review"
+)]
+async fn enforced_feedback_cannot_hide_protected_findings_after_ten_dismissals() {
+    const LINE: u32 = 1;
+    let store = dismissed_history(10).await;
+    let candidate = |severity: &str, category: &str, message: &str| serde_json::json!({"category":category,"message":message,"path":"src/lib.rs","line_start":LINE,"severity":severity});
+    let candidates = vec![
+        candidate("error", "performance", "Keep the error"),
+        candidate("warning", "performance", "Discard <this>"),
+        candidate("warning", "security", "Keep security"),
+        candidate("warning", "correctness", "Keep correctness"),
+    ];
+    let fixture = RecordingHost {
+        post_failure: Some("forbidden"),
+        ..enforcing_host(candidates.len())
+    };
+    let (host, outcome, _, _) = submit_with_history("", candidates, fixture, Some(&store)).await;
+    assert_eq!((outcome.errors, outcome.warnings), (1, 2));
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    let review = reviews.first().expect("fallback");
+    assert!(review
+        .comments
+        .first()
+        .expect("error")
+        .body
+        .contains("Keep the error"));
+    for text in [
+        "Keep security",
+        "Keep correctness",
+        "held back 1",
+        "Discard &lt;this&gt;",
+        "10 dismissed",
+    ] {
+        assert!(
+            review.body.contains(text),
+            "missing {text}: {}",
+            review.body
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise the base configuration opt-out"
+)]
+async fn enforced_feedback_respects_repository_opt_out() {
+    const LINE: u32 = 1;
+    let store = dismissed_history(3).await;
+    let warning = serde_json::json!({"category":"performance","message":"Keep this","path":"src/lib.rs","line_start":LINE,"severity":"warning"});
+    let (host, outcome, _, _) = submit_with_history(
+        "feedback_suppression: {enabled: false}",
+        vec![warning],
+        enforcing_host(1),
+        Some(&store),
+    )
+    .await;
+    assert_eq!(outcome.warnings, 1);
+    assert!(!host.summary().contains("held back"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the submitted review and disclosure"
+)]
+async fn enforced_feedback_keeps_candidates_that_would_overflow_the_disclosure() {
+    const LINE: u32 = 1;
+    let store = dismissed_history(3).await;
+    let candidates: Vec<_> = (LINE..=13)
+        .map(|number| serde_json::json!({"category":"performance","message":format!("{number} {}", "&".repeat(160)),"path":"src/lib.rs","line_start":LINE,"severity":"warning"}))
+        .collect();
+    let host = enforcing_host(candidates.len());
+    let (published, outcome, _, _) = submit_with_history("", candidates, host, Some(&store)).await;
+    let withheld = outcome.publication.suppressed_by_feedback;
+    assert!((1..13).contains(&withheld));
+    assert_eq!(withheld.saturating_add(outcome.warnings), 13);
+    let summary = published.summary();
+    let (_, details) = summary.split_once("held back ").expect("disclosure");
+    let (rows, _) = details.split_once("</details>").expect("complete section");
+    assert_eq!(rows.matches("3 dismissed").count(), withheld);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the submitted review and disclosure"
+)]
+async fn enforced_feedback_discloses_matches_instead_of_publishing_them() {
+    const LINE: u32 = 1;
+    let store = dismissed_history(3).await;
+    let message = "\u{e9}".repeat(160);
+    let candidate = serde_json::json!({"category":"performance","message":format!("{message}extra"),"path":"src/lib.rs","line_start":LINE,"severity":"warning"});
+    let (empty, _, _, _) = submit_candidates("", Vec::new()).await;
+    let (host, outcome, _, _) =
+        submit_with_history("", vec![candidate], enforcing_host(1), Some(&store)).await;
+    assert_eq!(outcome.warnings, 0);
+    assert_eq!(outcome.verifier_dropped, 0);
+    assert_eq!(outcome.feedback_would_suppress, 0);
+    assert_eq!(outcome.posted.len(), 0);
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    let review = reviews.first().expect("review");
+    assert_eq!(review.comments.len(), 0);
+    assert_eq!(
+        review.event,
+        empty
+            .posted_reviews
+            .lock()
+            .expect("reviews")
+            .first()
+            .expect("empty review")
+            .event
+    );
+    let summary = host.summary();
+    let (before, details) = summary.split_once("<details><summary>auto-review held back 1 findings that closely match feedback this repository dismissed before</summary>").expect("feedback disclosure");
+    let (row, after) = details.split_once("</details>").expect("closed disclosure");
+    for text in [
+        "warning",
+        "src/lib.rs:1",
+        &message,
+        "3 dismissed",
+        "3 PRs",
+        "0 addressed",
+    ] {
+        assert!(row.contains(text), "{row}");
+    }
+    assert!(!summary.contains("extra"));
+    assert!(!before.contains('\u{e9}') && !after.contains('\u{e9}'));
+}
+
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -2279,7 +2428,7 @@ async fn dismissed_history() -> ar_index::InMemoryFindingStore {
 )]
 async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
     const LINE: u32 = 1;
-    let store = dismissed_history().await;
+    let store = dismissed_history(3).await;
     let candidate = |message: &str, severity: &str| serde_json::json!({"category":"performance","message":message,"path":"src/lib.rs","line_start":LINE,"severity":severity});
     let candidates = vec![
         candidate("first", "error"),
@@ -3602,6 +3751,7 @@ fn prior_run() -> ReviewRun {
         head_sha: "head".into(),
         posted_at: 10,
         incremental: false,
+        feedback_suppressed: 0,
         findings_posted: 1,
         errors: 1,
         warnings: 0,

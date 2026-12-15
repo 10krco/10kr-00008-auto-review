@@ -929,8 +929,7 @@ calibrating. The gateway validates these settings at startup.
 | `AR_FEEDBACK_MIN_MATCHES` | `3` | Positive integer |
 | `AR_FEEDBACK_MAX_AGE_DAYS` | `180` | Positive whole days representable in seconds |
 
-In this calibration release, `enforce` also runs in shadow mode. Neither
-mode hides anything. The embedding tier receives categories and messages
+In both `shadow` and `enforce` the embedding tier receives categories and messages
 from candidates above the first severity floor, including findings that
 verification may later discard. The batch cost is included in stored spend
 and can take the total over the verdict budget. Set `off` to embed only
@@ -952,6 +951,14 @@ the embedding model. Track the volume on successful reviews with
 Only Won't fix and Incorrect count as dismissals. At least two distinct PRs
 must contribute. Reaching the minimum count of addressed matches vetoes the
 decision. Errors, security and correctness findings are always exempt.
+
+Set `AR_FEEDBACK_SUPPRESSION=enforce` to withhold qualifying findings before
+verification. The summary discloses each one. If a disclosure row would
+exceed the 8 KiB list budget, that candidate continues to verification.
+Track successful suppressions in
+`auto_review_feedback_suppressed_findings_total{mode="enforce"}` and
+`review_runs.feedback_suppressed`. Withheld findings have no outcome and
+do not count toward the address rate.
 
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 

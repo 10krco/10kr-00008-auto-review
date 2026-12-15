@@ -321,8 +321,15 @@ different verb. PR author feedback takes precedence over other comments.
 Feedback does not create a learning or resolve a host thread.
 
 The gateway can compare new findings with past dismissals for this
-repository. During calibration this leaves every review unchanged. To
-opt out of these comparisons, put the following at the top level of
+repository. The default shadow mode leaves the review unchanged. If the
+operator enables enforcement, expand **auto-review held back N findings**
+in the review summary to see what matched earlier dismissals. Each entry
+shows the path, line, severity, up to 160 characters of the message and
+the counts of dismissals, distinct PRs with dismissals and addressed matches.
+These findings skip verification and do not count toward the verdict.
+Feedback never suppresses errors, security or correctness findings.
+
+To opt out of these comparisons, put the following at the top level of
 `.auto_review.yaml` on your base branch.
 
 ```yaml

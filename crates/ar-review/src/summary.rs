@@ -169,6 +169,8 @@ impl Guidance {
 pub(crate) struct Header<'review> {
     /// Final review event and approval outcome.
     pub decision: Decision,
+    /// Complete disclosure for enforced feedback.
+    pub disclosure: &'review str,
     /// Full inventory or just the comparison patch.
     pub files: Vec<&'review ChangedFile>,
     /// Bounded provenance for the prompt.
@@ -314,6 +316,7 @@ fn preamble(counts: &Counts, header: &Header<'_>) -> String {
         "{line}\n\nMerge recommendation: {policy}\n\n{mode}{warning}\n\n{}",
         strip(counts, header)
     );
+    result.push_str(header.disclosure);
     if !details.is_empty() {
         result.push_str("\n\n");
         result.push_str(details);
@@ -516,6 +519,7 @@ mod tests {
     #[test]
     fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
         let header = Header {
+            disclosure: "",
             guidance: String::new(),
             files: Vec::new(),
             inventory: Inventory::Complete,
@@ -596,6 +600,7 @@ mod tests {
                 ..Counts::default()
             };
             let header = Header {
+                disclosure: "",
                 guidance: String::new(),
                 files: Vec::new(),
                 inventory: Inventory::Complete,
