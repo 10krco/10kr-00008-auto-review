@@ -101,6 +101,15 @@ linked_issues:
   max_issues: 3
   allow_cross_repo: false
 
+# Supplement the default review in one prompt using base-branch checklists.
+# Up to 8 agents, 15 items each, 300 characters per item, 8 KiB of text total.
+review_agents:
+  api-design:
+    items:
+      - "Can existing clients still parse each response?"
+      - "Does the documentation describe new error codes?"
+  migrations: ["Can the previous release run against the new schema?"]
+
 # Add each matching rule once, after guidelines and before REVIEW.md.
 # Up to 50 repository-relative globs, each with up to 4 KiB of instructions.
 path_instructions:

@@ -1312,6 +1312,7 @@ async fn print_dry_run_prompt(
     // Same derivation as the review pipeline: head SHA plus a process-random salt.
     let nonce = fence_nonce(head_sha, process_nonce_salt());
     let prompt = render_review_prompt(&ReviewPromptInputs {
+        review_checklists: "",
         repo_full_name: &repo_full,
         pr_number: args.pr,
         pr_title,

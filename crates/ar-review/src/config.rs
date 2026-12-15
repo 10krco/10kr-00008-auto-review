@@ -12,6 +12,7 @@ use crate::feedback::Policy;
 use alloc::collections::BTreeMap;
 use ar_llm::Router;
 use ar_prompts::{FindingCategory, ReviewSeverity};
+use core::fmt::Write as _;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ const KNOWN_KEYS: &[&str] = &[
     "path_instructions",
     "pre_merge_checks",
     "review",
+    "review_agents",
 ];
 
 /// Supported fields of the merge recommendation policy.
@@ -231,6 +233,9 @@ pub struct ReviewSettings {
     path_instructions: Vec<CompiledPathInstruction>,
     /// Defaults for all omitted keys.
     profile: Profile,
+    /// Validated, labelled repository checks for the generation prompt.
+    #[serde(skip)]
+    review_checklists: String,
     /// Explicit repository floor.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     severity_floor: Option<ReviewSeverity>,
@@ -319,6 +324,11 @@ impl ReviewSettings {
             category,
             FindingCategory::Security | FindingCategory::Correctness
         )
+    }
+
+    /// Labelled items for the generation prompt's untrusted-data fence.
+    pub(crate) fn review_checklists(&self) -> &str {
+        &self.review_checklists
     }
 
     /// Repository selection before resolving profile defaults.
@@ -445,6 +455,10 @@ pub struct RepoConfig {
     /// Decode separately so invalid categories cannot reset admission controls.
     #[serde(default)]
     review: serde_yaml::Value,
+
+    /// Decode separately so an invalid checklist leaves other policies intact.
+    #[serde(default = "empty_guideline_mapping")]
+    review_agents: serde_yaml::Value,
 }
 
 /// Available base-branch conventions.
@@ -691,6 +705,11 @@ impl RepoConfig {
                 checks::Policy::Invalid
             });
         settings.path_instructions = self.path_rules();
+        settings.review_checklists =
+            decode_checklists(&self.review_agents).unwrap_or_else(|_invalid| {
+                tracing::warn!("invalid review_agents settings, skipping review checklists");
+                String::new()
+            });
         settings.suppress_categories.retain(|category| {
             if ReviewSettings::protected(*category) {
                 tracing::warn!(
@@ -734,6 +753,7 @@ impl Default for RepoConfig {
             path_instructions: empty_path_instructions(),
             pre_merge_checks: empty_guideline_mapping(),
             review: serde_yaml::Value::Null,
+            review_agents: empty_guideline_mapping(),
         }
     }
 }
@@ -902,6 +922,68 @@ where
     T::deserialize(decoder).map(Some)
 }
 
+/// Decode the two supported forms without YAML scalar coercion. Count raw
+/// UTF-8 item bytes before adding the bounded labels and separators.
+fn decode_checklists(value: &serde_yaml::Value) -> Result<String, serde_yaml::Error> {
+    let agents = value
+        .as_mapping()
+        .ok_or_else(|| serde_yaml::Error::custom("review_agents must be a mapping"))?;
+    if agents.len() > 8 {
+        return Err(serde_yaml::Error::custom(
+            "review_agents allows at most 8 agents",
+        ));
+    }
+    let mut rendered = String::new();
+    let mut remaining: usize = 8_192;
+    for (key, definition) in agents {
+        let name = key
+            .as_str()
+            .filter(|slug| {
+                slug.len() <= 50
+                    && slug.split('-').all(|word| {
+                        !word.is_empty()
+                            && word
+                                .bytes()
+                                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                    })
+            })
+            .ok_or_else(|| {
+                serde_yaml::Error::custom(
+                    "review_agents names must be lowercase slugs up to 50 bytes",
+                )
+            })?;
+        let list = if let Some(fields) = definition.as_mapping() {
+            if fields.len() != 1 {
+                return Err(serde_yaml::Error::custom(format!(
+                    "review_agents.{name} accepts only items"
+                )));
+            }
+            fields.get("items")
+        } else {
+            Some(definition)
+        };
+        let items = list
+            .and_then(serde_yaml::Value::as_sequence)
+            .filter(|items| (1..=15).contains(&items.len()))
+            .ok_or_else(|| {
+                serde_yaml::Error::custom(format!(
+                    "review_agents.{name} requires a list of 1 to 15 items"
+                ))
+            })?;
+        let first: u8 = 1;
+        for (number, item) in (first..).zip(items) {
+            let text = item.as_str().filter(|text| text.chars().count() <= 300 && !text.trim().is_empty())
+                .ok_or_else(|| serde_yaml::Error::custom(format!("review_agents.{name} item {number} must be a nonblank string of at most 300 characters")))?;
+            remaining = remaining.checked_sub(text.len()).ok_or_else(|| {
+                serde_yaml::Error::custom("review_agents items exceed 8 KiB in total")
+            })?;
+            let line = text.replace(['\r', '\n'], " ");
+            writeln!(rendered, "[{name}/{number}] {line}").map_err(serde_yaml::Error::custom)?;
+        }
+    }
+    Ok(rendered)
+}
+
 /// Missing path guidance selects no rules. Explicit null is invalid.
 fn empty_path_instructions() -> serde_yaml::Value {
     serde_yaml::Value::Sequence(Vec::new())
@@ -928,6 +1010,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
     config.approval()?;
     config.decode_review()?;
+    decode_checklists(&config.review_agents)?;
     checks::decode(&config.pre_merge_checks)?;
     config.feedback_enabled()?;
     config.guideline_files()?;

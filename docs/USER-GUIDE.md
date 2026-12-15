@@ -701,6 +701,33 @@ text may be shared with the model provider and readers of the PR review.
 Supply `AR_ISSUE_SHARING` in the service environment. With the Helm
 chart, add the key to the existing Secret named by `secrets.secretRef`.
 
+### Repository review checklists
+
+Use `review_agents` in the base branch's `.auto_review.yaml` to group
+questions by topic. Both forms below produce numbered checks.
+
+```yaml
+review_agents:
+  api-design:
+    items:
+      - "Can existing clients still parse each response?"
+      - "Does the documentation describe new error codes?"
+  migrations: ["Can the previous release run against the new schema?"]
+```
+
+The reviewer adds checks such as `[api-design/1]` and `[migrations/1]` to
+a single untrusted-data fence in the existing generation prompt. They
+supplement the default review and cannot change its JSON output contract.
+There is no separate model call per agent. Omit `review_agents` to leave
+the prompt unchanged.
+
+Use up to eight names of 1–50 lowercase ASCII letters or digits, with
+optional single hyphens between words. Each list needs 1–15 nonblank
+strings of up to 300 characters each. All item text together must fit
+in 8 KiB of UTF-8. The object form accepts only `items`.
+`config validate --strict` rejects invalid checklists. At review time,
+the reviewer warns and skips the whole checklist section on invalid input.
+
 ### Repository guidelines
 
 Open **Guidelines applied** in the review summary to see which rules reached

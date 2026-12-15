@@ -328,6 +328,7 @@ async fn generate_review(
 ) -> Result<(ReviewOutput, usize), ReviewError> {
     let mut prompt = render_review_prompt_with_increment(
         &ReviewPromptInputs {
+            review_checklists: args.review.review_checklists(),
             repo_full_name: args.repo_full_name,
             pr_number: args.pr_number,
             pr_title: args.pr_title,
@@ -572,6 +573,7 @@ mod tests {
     fn legacy_request(args: &ReviewCoreArgs<'_>) -> CompleteRequest {
         let mut prompt = render_review_prompt_with_increment(
             &ReviewPromptInputs {
+                review_checklists: args.review.review_checklists(),
                 repo_full_name: args.repo_full_name,
                 pr_number: args.pr_number,
                 pr_title: args.pr_title,
