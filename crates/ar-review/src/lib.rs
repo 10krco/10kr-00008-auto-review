@@ -12,6 +12,7 @@ pub mod agent_loop;
 mod agent_prompt;
 pub mod agentic_verify;
 pub mod approval;
+mod checks;
 pub mod config;
 mod config_advisory;
 pub mod context_builder;

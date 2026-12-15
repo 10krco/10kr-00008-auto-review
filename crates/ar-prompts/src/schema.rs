@@ -1,6 +1,8 @@
 use std::sync::OnceLock;
 /// Closed output contract for the finding outcome judge.
 pub const ADDRESSED: &str = include_str!("../schemas/addressed.json");
+/// One repository policy judgment, independent of the configured mode.
+pub const PRE_MERGE_CHECK: &str = include_str!("../schemas/pre_merge_check.json");
 
 /// Source text of the review JSON Schema, embedded at compile time.
 const REVIEW_SCHEMA_JSON: &str = include_str!("../schemas/review.json");

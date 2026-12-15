@@ -19,6 +19,16 @@ use core::fmt::{Display, Write as _};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
+/// All possible labels. Check names never become series.
+const CHECK_LABELS: [(&str, &str); 6] = [
+    ("warning", "pass"),
+    ("warning", "fail"),
+    ("warning", "inconclusive"),
+    ("error", "pass"),
+    ("error", "fail"),
+    ("error", "inconclusive"),
+];
+
 /// Fixed approval labels in scrape order.
 const MODES: [(Mode, &str); 3] = [
     (Mode::On, "on"),
@@ -123,6 +133,8 @@ pub struct Metrics {
     feedback: [AtomicU64; VERBS.len()],
     /// Shadow matches and enforced suppressions before verification.
     feedback_suppressed: [AtomicU64; 2],
+    /// Published custom-check judgments by mode and result.
+    pre_merge_checks: [AtomicU64; CHECK_LABELS.len()],
 
     // Review-outcome counters (fed by the orchestrator's
     // ReviewObserver trait via `MetricsObserver`).
@@ -222,6 +234,14 @@ pub struct Metrics {
     reason = "Keep recording methods grouped by event source and exposition helpers by scrape order"
 )]
 impl Metrics {
+    /// Count only fixed mode/result pairs for published checks.
+    fn record_checks(&self, checks: &[(&str, &str)]) {
+        for (labels, counter) in CHECK_LABELS.into_iter().zip(&self.pre_merge_checks) {
+            let count = checks.iter().filter(|&&entry| entry == labels).count();
+            counter.fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     #[must_use = "Keep the returned metrics instance to record or render counters"]
     pub fn new() -> Self {
@@ -446,6 +466,22 @@ impl Metrics {
                     counter.load(Ordering::Relaxed)
                 );
             }
+        }
+    }
+
+    /// Include idle combinations in scrapes before the first review.
+    fn render_checks(&self, out: &mut String) {
+        let name = "auto_review_pre_merge_checks_total";
+        let _header = writeln!(
+            out,
+            "# HELP {name} Published custom pre-merge check results.\n# TYPE {name} counter"
+        );
+        for ((mode, result), counter) in CHECK_LABELS.into_iter().zip(&self.pre_merge_checks) {
+            let _sample = writeln!(
+                out,
+                "{name}{{mode=\"{mode}\",result=\"{result}\"}} {}",
+                counter.load(Ordering::Relaxed)
+            );
         }
     }
 
@@ -745,6 +781,7 @@ impl Metrics {
             out.push('\n');
         }
         self.render_approvals(&mut out);
+        self.render_checks(&mut out);
         self.render_quality(&mut out);
         self.render_local_diff_fallbacks(&mut out);
         self.render_duration_histogram(&mut out);
@@ -987,6 +1024,7 @@ impl ReviewObserver for MetricsObserver {
                 {
                     counter.fetch_add(count as u64, Ordering::Relaxed);
                 }
+                self.metrics.record_checks(&publication.pre_merge_checks);
                 let [shadow, enforce] = self.metrics.feedback_suppressed.each_ref();
                 for (counter, count) in [
                     (&self.metrics.agent_tool_calls, agent_tool_calls),
@@ -1249,6 +1287,7 @@ mod tests {
             "auto_review_findings_suppressed_category_total",
             "auto_review_local_diff_fallbacks_total",
             "auto_review_outcome_evaluations_total",
+            "auto_review_pre_merge_checks_total",
         ];
         const HISTOGRAMS: &[&str] = &[
             "auto_review_review_cost_usd",
@@ -1263,7 +1302,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("# TYPE ")?.strip_suffix(" histogram"))
             .collect();
         assert_eq!(histograms, HISTOGRAMS.iter().copied().collect());
-        for name in EXPECTED_LABELLED {
+        for name in EXPECTED_LABELLED.iter().chain(EXPECTED) {
             let type_line = format!("# TYPE {name} counter");
             assert!(
                 out.contains(&type_line),
@@ -1271,13 +1310,6 @@ mod tests {
             );
         }
         for name in EXPECTED {
-            // Each counter family must show up as both a # TYPE
-            // line and a sample line.
-            let type_line = format!("# TYPE {name} counter");
-            assert!(
-                out.contains(&type_line),
-                "render() missing # TYPE for {name}"
-            );
             let sample_line = format!("{name} 0\n");
             assert!(
                 out.contains(&sample_line),
@@ -1363,6 +1395,11 @@ mod tests {
         let observer = MetricsObserver::new(Arc::clone(&metrics));
         for approval in [None, Some((Mode::Off, Decision::NotEligible))] {
             let mut publication = Box::<PublicationCounts>::default();
+            publication.pre_merge_checks = vec![
+                ("warning", "pass"),
+                ("error", "inconclusive"),
+                ("warning", "pass"),
+            ];
             publication.suppressed_by_feedback = 2;
             publication.addressed = 5;
             publication.threads_resolved = 2;
@@ -1397,6 +1434,9 @@ mod tests {
         for suffix in [
             "findings_suppressed_category_total{category=\"style\"} 2",
             "findings_suppressed_category_total{category=\"tests\"} 0",
+            "pre_merge_checks_total{mode=\"warning\",result=\"pass\"} 4",
+            "pre_merge_checks_total{mode=\"error\",result=\"inconclusive\"} 2",
+            "pre_merge_checks_total{mode=\"error\",result=\"pass\"} 0",
             "findings_overflow_total 8",
             "findings_addressed_total 10",
             "findings_deduplicated_total 12",

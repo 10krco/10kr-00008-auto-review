@@ -27,7 +27,8 @@ checks. Once review starts, AutoReview takes these steps.
 If the bot asks you to improve the title or description, edit it directly
 on the open, non-draft PR. When GitHub or Forgejo sends the edit webhook,
 the bot rechecks the metadata if it has already reviewed the current commit
-and the repository enables metadata checks. You don't need to comment or
+and the repository enables metadata checks without active custom checks.
+In that case you don't need to comment or
 rerun CI. This check can clear a metadata-only block or flag a new problem.
 In webhook mode, the edit can also trigger the normal follow-up review.
 
@@ -72,10 +73,10 @@ Each review includes a recommendation alongside the verdict. Set
 - `on` approves a **Ready** review and comments when human review is needed.
 - `off` comments and never approves automatically.
 
-All modes request changes for blocking findings, a failed metadata check
-or unresolved blocking threads. The recommendation explains the decision.
+All modes request changes for blocking findings, a failed metadata check,
+a failed error-mode custom check or unresolved blocking threads. The recommendation explains the decision.
 
-- **Changes requested** means at least one Error finding survived filtering.
+- **Changes requested** identifies a blocking finding or check.
 - **Needs human review** gives the first reason to pause. The bot checks
   critical paths, author identity, severity and size limits, then outstanding
   metadata or thread concerns.
@@ -126,7 +127,7 @@ reviewed, so a new push can require a fresh approval. A run that withdraws
 a recorded Ready recommendation also submits a new review so chat cannot
 act on the earlier recommendation.
 
-Each review gives the merge recommendation, lists failed pre-merge checks
+Each review gives the merge recommendation, reports pre-merge checks
 and links to **Review summary**. On GitHub and Forgejo the bot updates
 the same PR conversation comment after each run. Links in earlier reviews
 therefore show the latest summary. If an edit fails and the original comment
@@ -512,6 +513,37 @@ pre-commit hooks where a typo would silently disable a setting:
 ```bash
 auto-review config validate --strict .auto_review.yaml
 ```
+
+### Custom pre-merge checks
+
+Add checks to the **base branch** `.auto_review.yaml`. A change to the
+policy in a PR takes effect for reviews that use the updated base.
+
+```yaml
+pre_merge_checks:
+  custom:
+    - name: rollback
+      mode: error
+      instructions: If the PR adds a migration, does it explain how to roll back?
+    - name: examples
+      instructions: Do changes to public commands include usage examples?
+```
+
+Choose up to ten unique names of 1–50 lowercase ASCII letters, digits or
+hyphens. Each instruction must contain text and fit in 4096 bytes. Choose
+`warning` (default) to report a result, `error` to request changes on
+failure, or `off` to skip the check. The old list form of
+`pre_merge_checks` is invalid.
+
+Each enabled rule gets one Cheap model call with the PR title, description,
+changed paths and capped review diff. The table shows each result alongside
+the metadata result when available. If the model lacks evidence, times out
+or returns an invalid answer, the result is **inconclusive**. In error mode
+this calls for human review and prevents automatic approval. It does not
+request changes by itself. A failure on another blocking check still stands.
+
+With active custom checks, rerun the review after editing the title or
+description. A metadata-only edit cannot clear the previous verdict.
 
 ### Review profiles
 

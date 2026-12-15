@@ -1,5 +1,6 @@
 //! Bound the rendered Markdown while preserving complete findings.
 use crate::approval::{Decision, Mode};
+use crate::checks::CheckResult;
 use crate::config::ReviewSettings;
 use crate::diff::char_boundary_prefix;
 use crate::mapping::{render_body, MappedFindings, PublishedFindings};
@@ -167,6 +168,8 @@ impl Guidance {
 /// Trusted policy and review receipt, before any model prose.
 #[expect(clippy::pub_with_shorthand, reason = "constructed by the pipeline")]
 pub(crate) struct Header<'review> {
+    /// Aggregate error-mode custom gate.
+    pub custom: CheckResult,
     /// Final review event and approval outcome.
     pub decision: Decision,
     /// Complete disclosure for enforced feedback.
@@ -243,9 +246,11 @@ pub(crate) fn bounded_review(body: &mut String, limit: usize) {
 }
 
 /// The event takes precedence over counts when only an earlier thread blocks.
-fn verdict(counts: &Counts, decision: Decision, metadata: bool) -> String {
+fn verdict(counts: &Counts, decision: Decision, metadata: bool, custom: CheckResult) -> String {
     if decision == Decision::ChangesRequested {
-        let reason = if metadata {
+        let reason = if custom == CheckResult::Fail {
+            "custom check failed".to_owned()
+        } else if metadata {
             "PR metadata check failed".to_owned()
         } else if counts.blockers > 0 {
             format!("{} blocking findings", counts.blockers)
@@ -253,6 +258,8 @@ fn verdict(counts: &Counts, decision: Decision, metadata: bool) -> String {
             "review threads require attention".to_owned()
         };
         format!("\u{1f534} Changes requested \u{2014} {reason}")
+    } else if custom == CheckResult::Inconclusive {
+        "Needs human review \u{2014} custom check inconclusive".to_owned()
     } else if counts.advisory > 0 {
         format!(
             "\u{1f7e1} No blocking findings \u{2014} {} advisory findings",
@@ -292,7 +299,7 @@ fn strip(counts: &Counts, header: &Header<'_>) -> String {
 
 /// Keep the policy paragraph intact so chat can compare the exact Ready receipt.
 fn preamble(counts: &Counts, header: &Header<'_>) -> String {
-    let line = verdict(counts, header.decision, header.metadata);
+    let line = verdict(counts, header.decision, header.metadata, header.custom);
     let mode = match (header.mode, header.decision) {
         (Mode::Shadow, Decision::ClearedStale) => "Clearing approval (shadow mode)",
         (_, Decision::Approved) => "Approved (automatic approval on)",
@@ -481,7 +488,7 @@ pub(crate) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{preamble, Counts, Decision, Header, Inventory, Mode, Suppressed};
+    use super::{preamble, CheckResult, Counts, Decision, Header, Inventory, Mode, Suppressed};
     use crate::outstanding::recommendation_paragraph;
 
     #[test]
@@ -526,6 +533,7 @@ mod tests {
     #[test]
     fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
         let header = Header {
+            custom: CheckResult::Pass,
             disclosure: "",
             guidance: String::new(),
             files: Vec::new(),
@@ -607,6 +615,7 @@ mod tests {
                 ..Counts::default()
             };
             let header = Header {
+                custom: CheckResult::Pass,
                 disclosure: "",
                 guidance: String::new(),
                 files: Vec::new(),

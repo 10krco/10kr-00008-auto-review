@@ -86,9 +86,16 @@ clone workspace
   -> feedback matching when a findings store and embedding tier are available
   -> verification
   -> post-verifier severity-floor filtering + path guard
-  -> optional PR metadata quality check
+  -> optional PR metadata quality check and custom pre-merge checks
   -> inline review and commit-status posting
 ```
+
+[ADR-0037](./ADR-0037-custom-pre-merge-checks.md) adds base-branch
+checks to the post-verification stage. Each uses the shared Cheap router,
+refreshed PR metadata, filtered paths and capped patch. Review code maps
+the closed result and configured mode to a verdict independently of finding
+severity. The gateway counts published custom results in
+`auto_review_pre_merge_checks_total{mode,result}` without check names.
 
 [ADR-0036](./ADR-0036-feedback-suppression.md) uses a single batch of
 candidate embeddings for feedback matching and the posted-finding write.

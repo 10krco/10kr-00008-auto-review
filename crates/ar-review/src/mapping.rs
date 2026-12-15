@@ -2,6 +2,7 @@
 
 use crate::agent_prompt;
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
+use crate::checks::CheckResult;
 use crate::config::ReviewSettings;
 use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSideRanges};
 use crate::feedback::embedding_text;
@@ -424,7 +425,7 @@ pub fn map_review(
     let (mut request, _, findings) = map_review_with_evidence(
         out,
         posting,
-        metadata_blocks,
+        (metadata_blocks, CheckResult::Pass),
         &Annotations::default(),
         &ThreadStatus::default(),
         Vec::new(),
@@ -454,6 +455,42 @@ pub(super) fn unique_findings(findings: &[ReviewFinding]) -> impl Iterator<Item 
     })
 }
 
+/// Gate results inform the recommendation without changing finding counts.
+fn gate_recommendation(
+    verdict: &str,
+    inputs: &mut ApprovalInputs<'_>,
+    policy: &ApprovalPolicy,
+    (metadata_blocks, custom): (bool, CheckResult),
+    threads: &ThreadStatus,
+    labels: &Annotations,
+) -> (String, MergeRecommendation) {
+    if threads.blocks() {
+        inputs.flags.push("review threads require attention");
+    }
+    if custom == CheckResult::Inconclusive {
+        inputs.flags.push("custom check inconclusive");
+    }
+    let code_ready =
+        custom != CheckResult::Fail && recommend(inputs, policy) == MergeRecommendation::Ready;
+    let mut summary = decision_line(verdict, inputs, metadata_blocks, code_ready);
+    if !labels.deduplicated.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&labels.deduplicated.len().to_string());
+        summary.push_str(" previously reported findings still open");
+    }
+    if metadata_blocks {
+        inputs.flags.push("PR metadata requires changes");
+    }
+    summary.push_str("\n\nMerge recommendation: ");
+    let recommendation = if custom == CheckResult::Fail && inputs.errors == 0 {
+        MergeRecommendation::ChangesRequested(vec!["custom check failed".to_owned()])
+    } else {
+        recommend(inputs, policy)
+    };
+    summary.push_str(&recommendation.to_string());
+    (summary, recommendation)
+}
+
 /// Render unverified blockers with a request for clarifying evidence.
 #[expect(
     clippy::pub_with_shorthand,
@@ -462,7 +499,7 @@ pub(super) fn unique_findings(findings: &[ReviewFinding]) -> impl Iterator<Item 
 pub(super) fn map_review_with_evidence(
     out: &ReviewOutput,
     posting: &Posting<'_>,
-    metadata_blocks: bool,
+    gates: (bool, CheckResult),
     labels: &Annotations,
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
@@ -495,7 +532,9 @@ pub(super) fn map_review_with_evidence(
         .saturating_add(file_blockers.len())
         .saturating_add(outside_patch.len());
     let (comments, overflow) = inline_comments(inline, posting, &ranges, labels, &mut findings);
+    let (metadata_blocks, custom) = gates;
     let (event, verdict) = if blockers > 0
+        || custom == CheckResult::Fail
         || metadata_blocks
         || threads.blocks()
         || labels.deduplicated.contains(&ReviewSeverity::Error)
@@ -513,16 +552,8 @@ pub(super) fn map_review_with_evidence(
         .count();
     inputs.notes = advisory.saturating_sub(inputs.warnings);
     include_open_matches(&mut inputs, labels);
-    if threads.blocks() {
-        inputs.flags.push("review threads require attention");
-    }
-    let code_ready = recommend(&inputs, policy) == MergeRecommendation::Ready;
-    let mut summary = decision_line(verdict, &inputs, metadata_blocks, code_ready);
-    if !labels.deduplicated.is_empty() {
-        summary.push_str("\n\n");
-        summary.push_str(&labels.deduplicated.len().to_string());
-        summary.push_str(" previously reported findings still open");
-    }
+    let (mut summary, recommendation) =
+        gate_recommendation(verdict, &mut inputs, policy, gates, threads, labels);
     findings.counts = Counts {
         by_path,
         blockers: inputs.errors,
@@ -535,12 +566,6 @@ pub(super) fn map_review_with_evidence(
         open: labels.deduplicated.len(),
         addressed: 0,
     };
-    if metadata_blocks {
-        inputs.flags.push("PR metadata requires changes");
-    }
-    summary.push_str("\n\nMerge recommendation: ");
-    let recommendation = recommend(&inputs, policy);
-    summary.push_str(&recommendation.to_string());
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
@@ -1208,7 +1233,7 @@ mod tests {
         let (req, _, findings) = map_review_with_evidence(
             &out,
             &posting,
-            false,
+            (false, CheckResult::Pass),
             &Annotations::default(),
             &ThreadStatus::default(),
             Vec::new(),
@@ -1252,7 +1277,7 @@ mod tests {
         let (request, _, _) = map_review_with_evidence(
             &out,
             &posting,
-            false,
+            (false, CheckResult::Pass),
             &labels,
             &ThreadStatus::default(),
             Vec::new(),

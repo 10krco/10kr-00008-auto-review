@@ -50,6 +50,14 @@ pr_metadata_check:
     - "Security-sensitive changes must describe the threat model impact."
     - "Schema migrations must mention rollback risk."
 
+# Optional checks from the base branch. Warnings report results, errors
+# request changes on failure, and off skips the call. At most ten checks.
+# pre_merge_checks:
+#   custom:
+#     - name: rollback
+#       mode: warning
+#       instructions: If the PR adds a migration, does it explain how to roll back?
+
 # Optional base-branch files, from root to the nearest changed directory.
 # Disable to retain only YAML guidance. See "Repository guidelines".
 guideline_files:
