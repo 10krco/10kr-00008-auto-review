@@ -5777,16 +5777,28 @@ async fn metadata_rechecks_have_a_current_review_after_a_repeated_failure() {
     let (host, _, _, _) = submit_to(first, "", Vec::new()).await;
     let previous = host.posted_reviews.into_inner().expect("reviews").remove(0);
     assert_eq!(previous.event, ar_forge::ReviewEvent::RequestChanges);
-    let second = RecordingHost {
-        title,
-        prior_event: Some("REQUEST_CHANGES"),
-        prior_head: Some("old".to_owned()),
-        prior_body: previous.body,
-        ..Default::default()
+    let partial = ar_forge::PullReviewSummary {
+        id: 23,
+        body: "Merge recommendation: Needs human review \u{2014} budget exhausted\n\nBudget exhausted (token cap)".to_owned(),
+        comments_count: Some(0),
+        commit_id: Some("head".to_owned()),
+        dismissed: false,
+        state: "COMMENT".to_owned(),
+        user: ar_forge::PrReviewCommentUser { is_bot: true, login: "bot".to_owned() },
     };
-    let (current, _, _, _) = submit_to(second, "", Vec::new()).await;
-    let reviews = current.posted_reviews.lock().expect("reviews");
-    assert_eq!(reviews.first().expect("head receipt").commit_id, "head");
+    for (head, other_review) in [("old", None), ("head", Some(partial))] {
+        let second = RecordingHost {
+            title: title.clone(),
+            other_review,
+            prior_event: Some("REQUEST_CHANGES"),
+            prior_head: Some(head.to_owned()),
+            prior_body: previous.body.clone(),
+            ..Default::default()
+        };
+        let (current, _, _, _) = submit_to(second, "", Vec::new()).await;
+        let reviews = current.posted_reviews.lock().expect("reviews");
+        assert_eq!(reviews.first().expect("head receipt").commit_id, "head");
+    }
 }
 
 #[tokio::test]

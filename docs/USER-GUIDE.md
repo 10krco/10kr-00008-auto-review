@@ -53,7 +53,9 @@ the comment has no findings and the count is zero. A zero count does not
 mean the review finished.
 
 A partial review requests changes only if it includes an Error. Otherwise
-it leaves a comment. It never approves the PR.
+it leaves a comment. It never approves the PR. Editing the title or
+description cannot turn a partial review into an approval. The bot needs
+a fresh, complete review.
 
 ## Merge recommendation
 

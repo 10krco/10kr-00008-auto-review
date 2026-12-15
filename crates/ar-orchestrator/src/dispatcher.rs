@@ -1152,7 +1152,15 @@ async fn run_review_input(
 
     // Reconciliation and marker cleanup can swallow host errors. Never
     // record success when one of their write guards detected a changed PR.
-    let result = if publication.was_superseded() {
+    // A rejected partial write must still report its budget outcome.
+    let result = if publication.was_superseded()
+        && !matches!(
+            review_result,
+            Err(ReviewError::BudgetExhausted {
+                spent_usd: _spent,
+                cap_usd: _cap
+            })
+        ) {
         Err(ar_forge::HostError::new("pull request changed during review").into())
     } else {
         review_result
@@ -2610,6 +2618,18 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                     ..prior.clone()
                 });
             }
+            if let Some(entry) = self.review_requests.lock().unwrap().first() {
+                let posted = &entry.3;
+                if posted.event == ar_forge::ReviewEvent::Comment {
+                    reviews.push(ar_forge::PullReviewSummary {
+                        body: posted.body.clone(),
+                        commit_id: Some(posted.commit_id.clone()),
+                        id: 24,
+                        state: "COMMENT".to_owned(),
+                        ..prior.clone()
+                    });
+                }
+            }
             reviews.push(prior);
             Ok(reviews)
         }
@@ -3488,6 +3508,46 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             replay.status_requests.lock().unwrap()[0].3.state,
             CommitStatusState::Failure
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_recheck_cannot_approve_after_an_exhausted_rerun() {
+        let mut job = job_at("head");
+        job.force = true;
+        let key = job.pr_key();
+        let history = Arc::new(InMemoryReviewHistory::new());
+        history.record(&key, "head").await.unwrap();
+        let host = Arc::new(metadata_host("REQUEST_CHANGES", 0, "approval: {mode: on}"));
+        let provider = Arc::new(CannedProvider {
+            input_tokens: 1000,
+            ..CannedProvider::new(Vec::new())
+        });
+        let cap: f64 = 0.005;
+        let router = router_with(provider)
+            .with(
+                ModelTier::Cheap,
+                Arc::new(CannedProvider::new(vec![
+                    r#"{"passed":true,"rationale":"ok","offending_text":""}"#,
+                ])),
+            )
+            .with_review_defaults(default_openai_price_table(), Some(cap), None, 0.6);
+        let dispatcher = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router),
+        )
+        .with_history(history);
+        dispatcher.dispatch(job).await;
+        assert!(host.review_requests.lock().unwrap()[0]
+            .3
+            .body
+            .contains("Budget exhausted"));
+        dispatcher.dispatch_metadata_recheck(key).await;
+        assert_eq!(host.review_requests.lock().unwrap().len(), 1);
+        assert!(host.dismissals.lock().unwrap().is_empty());
+        let statuses = host.status_requests.lock().unwrap();
+        let last = &statuses.last().unwrap().3;
+        assert_eq!(last.state, CommitStatusState::Pending);
+        assert!(last.description.contains("budget exhausted"));
     }
 
     #[tokio::test]
@@ -6237,23 +6297,31 @@ path_instructions:
 
     #[tokio::test]
     async fn exhausted_review_posts_a_note_and_stays_pending_without_failure() {
-        for (config, limit, reject_review) in [
-            ("", "$0.0050 of $0.0050", true),
-            ("", "$0.0050 of $0.0050", false),
+        enum Publication {
+            Accepted,
+            Edited,
+            Rejected,
+        }
+        for (config, limit, publication) in [
+            ("", "$0.0050 of $0.0050", Publication::Rejected),
+            ("", "$0.0050 of $0.0050", Publication::Edited),
+            ("", "$0.0050 of $0.0050", Publication::Accepted),
             (
                 "review:\n  cost_cap_usd: 0.005000000000000001",
                 "$0.0050 of $0.0050",
-                false,
+                Publication::Accepted,
             ),
             (
                 "review:\n  cost_cap_usd: 1.0\n  token_cap: 1000",
                 "token cap",
-                false,
+                Publication::Accepted,
             ),
         ] {
             let host = Arc::new(
                 RecordingReviewHost {
-                    reject_review,
+                    edit_during_diff: matches!(publication, Publication::Edited)
+                        .then_some(|pr| pr.title.push_str(" edited")),
+                    reject_review: matches!(publication, Publication::Rejected),
                     ..RecordingReviewHost::default()
                 }
                 .with_pr_head_sha("deadbeef")
@@ -6285,9 +6353,7 @@ path_instructions:
                 format!("auto_review: budget exhausted ({limit})")
             );
             let reviews = host.review_requests.lock().unwrap();
-            if reject_review {
-                assert!(reviews.is_empty());
-            } else {
+            if matches!(publication, Publication::Accepted) {
                 assert_eq!(reviews.len(), 1, "post the budget note");
                 let request = &reviews[0].3;
                 assert_eq!(request.event, ar_forge::ReviewEvent::Comment);
@@ -6295,6 +6361,8 @@ path_instructions:
                 assert!(request
                     .body
                     .contains(&format!("Budget exhausted ({limit}): 0 findings")));
+            } else {
+                assert!(reviews.is_empty());
             }
             assert_eq!(provider.seen.lock().unwrap().len(), 1);
             let seen = observer.seen.lock().unwrap();

@@ -1116,7 +1116,10 @@ async fn submission_required(args: &ReviewArgs<'_>, req: &CreateReviewRequest, b
             .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
             .await
             .ok()
-            .and_then(|reviews| effective_bot_review(&reviews, bot, args.head_sha, &req.body))
+            .and_then(|mut reviews| {
+                retain_after_exhaustion(&mut reviews, bot, args.head_sha);
+                effective_bot_review(&reviews, bot, args.head_sha, &req.body)
+            })
     } else {
         None
     };
@@ -1377,6 +1380,24 @@ pub async fn review_pull_request_with_increment(
     review_pull_request_with_workspace(args, increment, None).await
 }
 
+/// A partial review invalidates earlier approval evidence for this head.
+/// A later full review must publish a fresh verdict even on a quiet rerun.
+fn retain_after_exhaustion(reviews: &mut Vec<PullReviewSummary>, bot: &str, head: &str) {
+    let prefix = budget_preamble();
+    if let Some(last) = reviews
+        .iter()
+        .filter(|review| {
+            review.user.login.eq_ignore_ascii_case(bot)
+                && review.commit_id.as_deref() == Some(head)
+                && review.body.starts_with(&prefix)
+        })
+        .map(|review| review.id)
+        .max()
+    {
+        reviews.retain(|review| review.id > last);
+    }
+}
+
 /// Active change requests take precedence. A newer comment can follow an
 /// approval on a previous head, for example after a change to shadow mode.
 fn metadata_baseline(
@@ -1384,6 +1405,7 @@ fn metadata_baseline(
     bot: &str,
     head: &str,
 ) -> Option<PullReviewSummary> {
+    retain_after_exhaustion(reviews, bot, head);
     reviews.retain(|review| !live_chat_approval(review, head));
     // Chat also submits COMMENT reviews, for example autofix suggestions.
     // Only a policy verdict can supersede the evidence from a full review.
@@ -1932,6 +1954,12 @@ fn after_history(mut posting: Posting<'_>) -> Posting<'_> {
     posting
 }
 
+/// Identify the review in the forge history without relying on its event.
+fn budget_preamble() -> String {
+    let recommendation = MergeRecommendation::NeedsHumanReview(vec!["budget exhausted".to_owned()]);
+    format!("Merge recommendation: {recommendation}\n\nBudget exhausted")
+}
+
 /// Always submit a self-contained partial review. Quiet reruns, approval,
 /// stale-request clearance and metadata rechecks require a complete review.
 async fn check_budget(
@@ -1947,8 +1975,8 @@ async fn check_budget(
         None => "token cap".to_owned(),
     };
     let count = partial.map_or(0, |(draft, _)| draft.unverified.len());
-    let recommendation = MergeRecommendation::NeedsHumanReview(vec!["budget exhausted".to_owned()]);
-    let note = format!("Merge recommendation: {recommendation}\n\nBudget exhausted ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
+    let preamble = budget_preamble();
+    let note = format!("{preamble} ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
     let request = if let Some((draft, posting)) = partial {
         let output = draft.verified_only();
         // Partial reviews have no persisted postings for feedback replies.
