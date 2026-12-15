@@ -1,6 +1,8 @@
-# auto_review feature designs, 2026
+# AutoReview feature designs, 2026
 
-This report consolidates six design studies (trust and cleanup, measurement, output and noise, rules and gating, agentic architecture, learning and local review) into one backlog for the agent delivery factory. It records the competitor evidence behind each design, the design chosen for auto_review, the maintainer's decisions and every default chosen during consolidation, and the open questions. Code references were checked against `main` at 158ecbf on 2026-11-16. The backlog keys (for example `SEC-03`) map to GitHub issues, and the table at the end lists every item.
+> Historical research for contributors. For current behavior and supported settings, see the [User Guide](../USER-GUIDE.md).
+
+This report consolidates six design studies (trust and cleanup, measurement, output and noise, rules and gating, agentic architecture, learning and local review) into one backlog for the agent delivery factory. It records the competitor evidence behind each design, the design chosen for AutoReview, the maintainer's decisions and every default chosen during consolidation, and the open questions. Code references were checked against `main` at 158ecbf on 2026-11-16. The backlog keys (for example `SEC-03`) map to GitHub issues, and the table at the end lists every item.
 
 ## How the backlog is ordered
 
@@ -41,7 +43,7 @@ New or changed threats: **T3a** PR-supplied config disables or narrows its own r
 
 ### What leaders do
 
-PR-Agent computes its merge recommendation deterministically and lets the model only make it more cautious ([PR-Agent /review](https://docs.pr-agent.ai/commands/review/)). Macroscope approves only when eligibility and a zero-issue review both pass. cubic offers a shadow mode. Greptile approves low-risk PRs after a clean review ([Greptile changelog](https://www.greptile.com/docs/changelog)). CodeRabbit's automatic approvals are blocked by error-mode checks ([CodeRabbit pre-merge checks](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks)). Bugbot and Claude Code Review never approve. auto_review today approves every review without an Error finding (`crates/ar-review/src/mapping.rs:18-27`).
+PR-Agent computes its merge recommendation deterministically and lets the model only make it more cautious ([PR-Agent /review](https://docs.pr-agent.ai/commands/review/)). Macroscope approves only when eligibility and a zero-issue review both pass. cubic offers a shadow mode. Greptile approves low-risk PRs after a clean review ([Greptile changelog](https://www.greptile.com/docs/changelog)). CodeRabbit's automatic approvals are blocked by error-mode checks ([CodeRabbit pre-merge checks](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks)). Bugbot and Claude Code Review never approve. AutoReview today approves every review without an Error finding (`crates/ar-review/src/mapping.rs:18-27`).
 
 ### Chosen design
 
@@ -178,11 +180,11 @@ The landscape report lists four drifts. The severity-floor doc comment is fixed 
 
 ### Chosen design
 
-- A Decision tier ([#164](https://github.com/jwilger/auto_review/issues/164)) speaks `/v1/systemone` to hosted Jev or Ollama. It is on by default with `nimble` at the shared LLM base URL; `LLM_DECISION_MODEL=off` disables it.
+- A Decision tier ([#164](https://github.com/10krco/10kr-00008-auto-review/issues/164)) speaks `/v1/systemone` to hosted Jev or Ollama. It is on by default with `nimble` at the shared LLM base URL; `LLM_DECISION_MODEL=off` disables it.
 - Every site calls a shared `decide()` helper. Off, unavailable, error, too-large input or confidence below the site's threshold falls back to today's Cheap-tier path, counted by reason.
-- A labelled eval harness ([#165](https://github.com/jwilger/auto_review/issues/165)) applies one adoption rule per site. In at least 2 of 3 runs: Decision accuracy at least Cheap accuracy minus 2 points; at least 95% precision on the cases it decides at the chosen threshold; no worse than Cheap on an adversarial subset with planted instructions; lower p95 latency. A site that fails stays on the Cheap tier, with results recorded.
+- A labelled eval harness ([#165](https://github.com/10krco/10kr-00008-auto-review/issues/165)) applies one adoption rule per site. In at least 2 of 3 runs: Decision accuracy at least Cheap accuracy minus 2 points; at least 95% precision on the cases it decides at the chosen threshold; no worse than Cheap on an adversarial subset with planted instructions; lower p95 latency. A site that fails stays on the Cheap tier, with results recorded.
 - Sites are limited to decisions where a steered answer is low-stakes or bounded by a deterministic rule: chat intent, override-reason yes/no, PR metadata pass/fail with fixed reason codes, finding ordering for the comment cap, addressed judging, reply feedback and target, category promotion into never-suppress classes only, automatic effort with a floor, file ranking for fan-out, paraphrased-duplicate detection, suppression-match confirmation, learning applicability, pre-merge checks and linked-issue criteria when the input fits, and benchmark matching.
-- Not adopted: injection flags ([#124](https://github.com/jwilger/auto_review/issues/124)), because that is exactly where decision models fail; the agentic verifier's tool loop and review generation, which need generated text; and dropping findings on the decision model alone.
+- Not adopted: injection flags ([#124](https://github.com/10krco/10kr-00008-auto-review/issues/124)), because that is exactly where decision models fail; the agentic verifier's tool loop and review generation, which need generated text; and dropping findings on the decision model alone.
 
 ### Security impact
 
@@ -275,23 +277,23 @@ Defaults chosen during consolidation, where the notes disagreed or left a decisi
 
 Decisions made on 2026-11-16 to make the human-gated items agent-runnable:
 
-23. **GitHub check runs** ([#141](https://github.com/jwilger/auto_review/issues/141)) are built now and on by default (`AR_GITHUB_CHECK_RUNS=true`). The maintainer adds `Checks: Read & write` to the production App; a 403 falls back to the per-check commit status.
-24. **GitHub live verification** ([#142](https://github.com/jwilger/auto_review/issues/142)) runs on the sandbox repository `jwilger/auto-review-sandbox`. The agent forces reviews with `@auto-review re-review` and observes results only through the GitHub API, and never changes App settings. auto_review is self-hosted, so there is no shared App: each operator creates their own per docs/GITHUB.md, and #141/#142 add `Checks: Read & write` and the Pull request event subscription to that documented setup. The maintainer has no GitHub deployment yet, so [#161](https://github.com/jwilger/auto_review/issues/161) (not ready, maintainer) creates the App and gateway, the sandbox repository and its installation, and [#142](https://github.com/jwilger/auto_review/issues/142) is blocked by it.
-25. **LLM defaults and agent access.** Every LLM setting gets a local-Ollama default in auto_review itself ([#160](https://github.com/jwilger/auto_review/issues/160)): `LLM_BASE_URL=http://127.0.0.1:11434`, no API key, `LLM_REASONING_MODEL=qwen3-coder:30b`, `LLM_CHEAP_MODEL=qwen3:8b`, `LLM_EMBEDDING_MODEL=qwen3-embedding:0.6b`. The gateway stops requiring `LLM_BASE_URL`, the Cheap and Embedding tiers turn on by default, and `off` disables a tier. Factory agents use the same defaults; `$HOME/.config/auto_review/agent-llm.env` is optional and only overrides them (values are never printed or committed). `AR_STATS_METRICS_URL` defaults to `http://127.0.0.1:8080/metrics`. The qwen3 family replaces the older qwen2.5-coder default. Ollama's OpenAI-compatible endpoint cannot set `num_ctx`, so operators set `OLLAMA_CONTEXT_LENGTH` (at least 32768) or a Modelfile `num_ctx`, which the docs explain. An unreachable endpoint or missing model blocks the item for the maintainer.
-26. **Bench rules G1–G3** ([#144](https://github.com/jwilger/auto_review/issues/144), [#145](https://github.com/jwilger/auto_review/issues/145), [#146](https://github.com/jwilger/auto_review/issues/146)) are run and applied by an agent exactly as written, with 3-run aggregates posted on the issue. G2's cost limit is a mean of $0.50 per review. The 2-week opt-in guard on G2 is dropped; the addressed-rate metric shows any regression after the flip.
-27. **Feedback suppression default** ([#147](https://github.com/jwilger/auto_review/issues/147)) is decided by rule: `enforce` becomes the default when at least 50 evaluated would-suppress findings exist and their addressed rate is at most 10%, read from `auto_review_feedback_shadow_outcomes_total` ([#158](https://github.com/jwilger/auto_review/issues/158)) at `AR_STATS_METRICS_URL`. With fewer findings the item blocks as "insufficient shadow data".
-28. **MCP server** ([#148](https://github.com/jwilger/auto_review/issues/148)) is built now, after local review.
-29. **Forgejo verification is split.** [#143](https://github.com/jwilger/auto_review/issues/143) verifies v17 behavior on a throwaway container from the E2E runbook, with a gateway built from the branch. [#157](https://github.com/jwilger/auto_review/issues/157) holds the v18 suggestion, reply and resolve checks and stays not ready until Forgejo v18 is released.
-30. **Decision tier on by default.** `LLM_DECISION_MODEL` defaults to `nimble` at the shared LLM base URL (consistent with [#160](https://github.com/jwilger/auto_review/issues/160)), and `off` disables it. Every site falls back to its Cheap-tier path when the tier is unavailable, the input does not fit, or confidence is below the site's threshold.
-31. **Mechanical adoption per site.** A site switches to the Decision tier only when its labelled eval passes the rule in [#165](https://github.com/jwilger/auto_review/issues/165); otherwise it stays on the Cheap tier, behind `AR_DECISION_SITES`, with the results recorded in docs/BENCHMARKS.md.
+23. **GitHub check runs** ([#141](https://github.com/10krco/10kr-00008-auto-review/issues/141)) are built now and on by default (`AR_GITHUB_CHECK_RUNS=true`). The maintainer adds `Checks: Read & write` to the production App; a 403 falls back to the per-check commit status.
+24. **GitHub live verification** ([#142](https://github.com/10krco/10kr-00008-auto-review/issues/142)) runs on the sandbox repository `jwilger/auto-review-sandbox`. The agent forces reviews with `@auto-review re-review` and observes results only through the GitHub API, and never changes App settings. AutoReview is self-hosted, so there is no shared App: each operator creates their own per docs/GITHUB.md, and #141/#142 add `Checks: Read & write` and the Pull request event subscription to that documented setup. The maintainer has no GitHub deployment yet, so [#161](https://github.com/10krco/10kr-00008-auto-review/issues/161) (not ready, maintainer) creates the App and gateway, the sandbox repository and its installation, and [#142](https://github.com/10krco/10kr-00008-auto-review/issues/142) is blocked by it.
+25. **LLM defaults and agent access.** Every LLM setting gets a local-Ollama default in AutoReview itself ([#160](https://github.com/10krco/10kr-00008-auto-review/issues/160)): `LLM_BASE_URL=http://127.0.0.1:11434`, no API key, `LLM_REASONING_MODEL=qwen3-coder:30b`, `LLM_CHEAP_MODEL=qwen3:8b`, `LLM_EMBEDDING_MODEL=qwen3-embedding:0.6b`. The gateway stops requiring `LLM_BASE_URL`, the Cheap and Embedding tiers turn on by default, and `off` disables a tier. Factory agents use the same defaults; `$HOME/.config/auto_review/agent-llm.env` is optional and only overrides them (values are never printed or committed). `AR_STATS_METRICS_URL` defaults to `http://127.0.0.1:8080/metrics`. The qwen3 family replaces the older qwen2.5-coder default. Ollama's OpenAI-compatible endpoint cannot set `num_ctx`, so operators set `OLLAMA_CONTEXT_LENGTH` (at least 32768) or a Modelfile `num_ctx`, which the docs explain. An unreachable endpoint or missing model blocks the item for the maintainer.
+26. **Bench rules G1–G3** ([#144](https://github.com/10krco/10kr-00008-auto-review/issues/144), [#145](https://github.com/10krco/10kr-00008-auto-review/issues/145), [#146](https://github.com/10krco/10kr-00008-auto-review/issues/146)) are run and applied by an agent exactly as written, with 3-run aggregates posted on the issue. G2's cost limit is a mean of $0.50 per review. The 2-week opt-in guard on G2 is dropped; the addressed-rate metric shows any regression after the flip.
+27. **Feedback suppression default** ([#147](https://github.com/10krco/10kr-00008-auto-review/issues/147)) is decided by rule: `enforce` becomes the default when at least 50 evaluated would-suppress findings exist and their addressed rate is at most 10%, read from `auto_review_feedback_shadow_outcomes_total` ([#158](https://github.com/10krco/10kr-00008-auto-review/issues/158)) at `AR_STATS_METRICS_URL`. With fewer findings the item blocks as "insufficient shadow data".
+28. **MCP server** ([#148](https://github.com/10krco/10kr-00008-auto-review/issues/148)) is built now, after local review.
+29. **Forgejo verification is split.** [#143](https://github.com/10krco/10kr-00008-auto-review/issues/143) verifies v17 behavior on a throwaway container from the E2E runbook, with a gateway built from the branch. [#157](https://github.com/10krco/10kr-00008-auto-review/issues/157) holds the v18 suggestion, reply and resolve checks and stays not ready until Forgejo v18 is released.
+30. **Decision tier on by default.** `LLM_DECISION_MODEL` defaults to `nimble` at the shared LLM base URL (consistent with [#160](https://github.com/10krco/10kr-00008-auto-review/issues/160)), and `off` disables it. Every site falls back to its Cheap-tier path when the tier is unavailable, the input does not fit, or confidence is below the site's threshold.
+31. **Mechanical adoption per site.** A site switches to the Decision tier only when its labelled eval passes the rule in [#165](https://github.com/10krco/10kr-00008-auto-review/issues/165); otherwise it stays on the Cheap tier, behind `AR_DECISION_SITES`, with the results recorded in docs/BENCHMARKS.md.
 32. **Decision models never make a call that steering could turn against the user.** They only rank, promote, confirm, or decide behind an existing authorization or deterministic check. Injection flags, review generation, the agentic verifier's tool loop and finding drops stay with LLMs and deterministic code.
 
 ## Unverified and unresolved
 
-- Whether a non-admin Forgejo token may dismiss reviews, and whether GitHub's "restrict who can dismiss" blocks Apps ([#142](https://github.com/jwilger/auto_review/issues/142), [#143](https://github.com/jwilger/auto_review/issues/143)).
-- The GitHub App permission needed for `resolveReviewThread` and for review-comment reactions. The App must also be subscribed to Pull request events ([#142](https://github.com/jwilger/auto_review/issues/142)).
-- Whether Forgejo creates a new review record per inline thread reply (MEAS-02), renders `<details>` in reviews, treats `warning` as satisfying a required status, and supports `pull_request: types: [closed]` in Actions ([#143](https://github.com/jwilger/auto_review/issues/143)).
-- The Forgejo v18 release date. The suggestion, reply and resolve paths are written against main's swagger and verified by [#157](https://github.com/jwilger/auto_review/issues/157) after release.
+- Whether a non-admin Forgejo token may dismiss reviews, and whether GitHub's "restrict who can dismiss" blocks Apps ([#142](https://github.com/10krco/10kr-00008-auto-review/issues/142), [#143](https://github.com/10krco/10kr-00008-auto-review/issues/143)).
+- The GitHub App permission needed for `resolveReviewThread` and for review-comment reactions. The App must also be subscribed to Pull request events ([#142](https://github.com/10krco/10kr-00008-auto-review/issues/142)).
+- Whether Forgejo creates a new review record per inline thread reply (MEAS-02), renders `<details>` in reviews, treats `warning` as satisfying a required status, and supports `pull_request: types: [closed]` in Actions ([#143](https://github.com/10krco/10kr-00008-auto-review/issues/143)).
+- The Forgejo v18 release date. The suggestion, reply and resolve paths are written against main's swagger and verified by [#157](https://github.com/10krco/10kr-00008-auto-review/issues/157) after release.
 - Whether OpenAI-compatible backends enforce `maxLength` under strict mode (so lengths are enforced in Rust).
 - No vendor publishes a suppression threshold, rule-retirement thresholds or agent turn budgets. All of them are defaults tuned in shadow mode or on the bench.
 - **Unresolved:** `PrKey` has no provider, so the same `owner/repo` on Forgejo and GitHub share review history. It needs a maintainer decision.
@@ -300,147 +302,147 @@ Decisions made on 2026-11-16 to make the human-gated items agent-runnable:
 
 | Key | Issue | Title | Ready | Blocked by |
 |---|---|---|---|---|
-| SEC-01 | [#34](https://github.com/jwilger/auto_review/issues/34) | fix(review): remove the clone credential from the workspace git config | yes | — |
-| SEC-02 | [#35](https://github.com/jwilger/auto_review/issues/35) | fix(review): deny credential files and .git to workspace tools | yes | SEC-01 |
-| SEC-03 | [#36](https://github.com/jwilger/auto_review/issues/36) | fix(review): read repo config from the PR base branch | yes | — |
-| SEC-04 | [#37](https://github.com/jwilger/auto_review/issues/37) | fix(prompts): fence untrusted text in review prompts | yes | — |
-| SEC-05 | [#38](https://github.com/jwilger/auto_review/issues/38) | fix(chat): only override approvers can obtain an approval through chat | yes | SEC-03 |
-| SEC-06 | [#39](https://github.com/jwilger/auto_review/issues/39) | fix(index): scope learnings and chat forget to the repository | yes | — |
-| SEC-07 | [#40](https://github.com/jwilger/auto_review/issues/40) | fix(index): key the vector store by repository | yes | SEC-06 |
-| SEC-08 | [#41](https://github.com/jwilger/auto_review/issues/41) | feat(review): withhold credential-file contents from review prompts | yes | SEC-02 |
-| SEC-09 | [#42](https://github.com/jwilger/auto_review/issues/42) | feat(review): note when a PR changes .auto_review.yaml | yes | SEC-03 |
-| SEC-10 | [#43](https://github.com/jwilger/auto_review/issues/43) | feat(cli): manage unscoped legacy learnings | yes | SEC-06 |
-| OUT-01 | [#44](https://github.com/jwilger/auto_review/issues/44) | feat(forge): report host capabilities and the bot identity | yes | — |
-| RULE-01 | [#45](https://github.com/jwilger/auto_review/issues/45) | feat(review): compute a deterministic merge recommendation | yes | SEC-03, OUT-01 |
-| RULE-02 | [#46](https://github.com/jwilger/auto_review/issues/46) | feat(forge): dismiss the bot's stale change request | yes | OUT-01 |
-| RULE-03 | [#47](https://github.com/jwilger/auto_review/issues/47) | feat(review): make approval an opt-in policy with shadow mode as the default | yes | RULE-01, RULE-02, SEC-05 |
-| MEAS-01 | [#48](https://github.com/jwilger/auto_review/issues/48) | test(gateway): pin Prometheus rules and Grafana dashboard to exposed metrics | yes | — |
-| MEAS-02 | [#49](https://github.com/jwilger/auto_review/issues/49) | fix(gateway): poll Forgejo inline review-thread replies for mentions | yes | — |
-| OUT-02 | [#50](https://github.com/jwilger/auto_review/issues/50) | feat(prompts): add category and title to review findings | yes | — |
-| MEAS-03 | [#51](https://github.com/jwilger/auto_review/issues/51) | feat(review): give each posted finding a stable id and fingerprint marker | yes | OUT-02 |
-| MEAS-04 | [#52](https://github.com/jwilger/auto_review/issues/52) | feat(index): persist posted findings and review runs in a findings store | yes | MEAS-03 |
-| MEAS-05 | [#53](https://github.com/jwilger/auto_review/issues/53) | feat(gateway): export review cost, findings per review and findings by severity and category | yes | MEAS-01, OUT-02 |
-| OUT-03 | [#54](https://github.com/jwilger/auto_review/issues/54) | feat(forge): list inline review comments with anchors | yes | OUT-01 |
-| MEAS-06 | [#55](https://github.com/jwilger/auto_review/issues/55) | feat(review): bind posted inline comment ids to stored findings | yes | MEAS-04, OUT-03 |
-| MEAS-07 | [#56](https://github.com/jwilger/auto_review/issues/56) | feat(orchestrator): classify untouched findings as not addressed from the final diff | yes | MEAS-04 |
-| MEAS-08 | [#57](https://github.com/jwilger/auto_review/issues/57) | feat(review): judge touched findings with the cheap model | yes | MEAS-07, SEC-04 |
-| MEAS-09 | [#58](https://github.com/jwilger/auto_review/issues/58) | feat(gateway): evaluate finding outcomes when a pull request closes | yes | MEAS-08 |
-| MEAS-10 | [#59](https://github.com/jwilger/auto_review/issues/59) | feat(chat): record addressed, won't-fix and incorrect feedback on findings | yes | MEAS-04 |
-| MEAS-11 | [#60](https://github.com/jwilger/auto_review/issues/60) | feat(gateway): export finding outcome and feedback metrics with an addressed-rate rule | yes | MEAS-09, MEAS-10, MEAS-05 |
-| MEAS-12 | [#61](https://github.com/jwilger/auto_review/issues/61) | refactor(review): extract a host-free review core from review_pull_request | yes | — |
-| MEAS-13 | [#62](https://github.com/jwilger/auto_review/issues/62) | test(bench): run bench fixtures through the review core with workspace snapshots and cost | yes | MEAS-12 |
-| MEAS-14 | [#63](https://github.com/jwilger/auto_review/issues/63) | test(bench): add cross-file labelled fixtures and a findings-replay mode | yes | MEAS-13 |
-| MEAS-15 | [#64](https://github.com/jwilger/auto_review/issues/64) | feat(cli): import the Martian Code Review Bench offline set on demand | yes | MEAS-13 |
-| MEAS-16 | [#65](https://github.com/jwilger/auto_review/issues/65) | feat(cli): score benchmark fixtures with an LLM judge and Martian profiles | yes | MEAS-15, OUT-02 |
-| MEAS-17 | [#66](https://github.com/jwilger/auto_review/issues/66) | feat(chat): infer the target finding from the reply thread | yes | MEAS-10, MEAS-06, MEAS-02 |
-| MEAS-18 | [#67](https://github.com/jwilger/auto_review/issues/67) | feat(forge): read emoji reactions on findings at evaluation time | yes | MEAS-06, MEAS-09 |
-| MEAS-19 | [#68](https://github.com/jwilger/auto_review/issues/68) | feat(cli): add an auto-review stats report over the findings store | yes | MEAS-08, MEAS-10, MEAS-18 |
-| MEAS-20 | [#69](https://github.com/jwilger/auto_review/issues/69) | feat(index): add a DynamoDB findings store for AgentCore | yes | MEAS-04 |
-| MEAS-21 | [#70](https://github.com/jwilger/auto_review/issues/70) | feat(agentcore): accept outcome-evaluation invocations on pull request close | yes | MEAS-09, MEAS-20 |
-| MEAS-22 | [#71](https://github.com/jwilger/auto_review/issues/71) | feat(cli): adjudicate unlisted benchmark findings instead of counting them as false positives | yes | MEAS-16, MEAS-03 |
-| CLEAN-01 | [#72](https://github.com/jwilger/auto_review/issues/72) | fix(chat): use host-neutral wording in chat prompts and replies | yes | SEC-04 |
-| CLEAN-02 | [#73](https://github.com/jwilger/auto_review/issues/73) | feat(chat): retire the docstring command | yes | — |
-| CLEAN-03 | [#74](https://github.com/jwilger/auto_review/issues/74) | chore: remove the unused co-change graph and LLM triage modules | yes | — |
-| CLEAN-04 | [#75](https://github.com/jwilger/auto_review/issues/75) | chore(factory): sync AGENTS.md with the retired docstring command and removed modules | yes | CLEAN-02, CLEAN-03 |
-| OUT-04 | [#76](https://github.com/jwilger/auto_review/issues/76) | feat(review): suppress unwanted finding categories by repo config | yes | SEC-03, OUT-02 |
-| OUT-05 | [#77](https://github.com/jwilger/auto_review/issues/77) | feat(review): cap inline comments per review and move the overflow into the summary | yes | OUT-04 |
-| OUT-06 | [#78](https://github.com/jwilger/auto_review/issues/78) | feat(prompts): keep finding titles and messages concise | yes | OUT-02 |
-| OUT-07 | [#79](https://github.com/jwilger/auto_review/issues/79) | feat(review): add review profiles quiet, standard and thorough | yes | OUT-05, SEC-03 |
-| OUT-08 | [#80](https://github.com/jwilger/auto_review/issues/80) | feat(review): post multi-line findings as multi-line review comments | yes | OUT-01 |
-| OUT-09 | [#81](https://github.com/jwilger/auto_review/issues/81) | feat(review): attach committable suggestion blocks to concrete findings | yes | OUT-08, OUT-05 |
-| OUT-10 | [#82](https://github.com/jwilger/auto_review/issues/82) | feat(review): show file:line evidence for why a finding was flagged | yes | OUT-02, SEC-02 |
-| OUT-11 | [#83](https://github.com/jwilger/auto_review/issues/83) | feat(review): add Prompt for AI agents blocks to findings and the summary | yes | OUT-09, OUT-05, SEC-04 |
-| OUT-12 | [#84](https://github.com/jwilger/auto_review/issues/84) | feat(review): skip re-posting findings that are still open | yes | MEAS-03, MEAS-04, OUT-03, OUT-05 |
-| OUT-13 | [#85](https://github.com/jwilger/auto_review/issues/85) | feat(forge): edit issue and review comments | yes | — |
-| OUT-14 | [#86](https://github.com/jwilger/auto_review/issues/86) | feat(review): keep one persistent summary comment per PR and edit it in place | yes | OUT-13, OUT-01 |
-| OUT-15 | [#87](https://github.com/jwilger/auto_review/issues/87) | feat(review): skip posting a new review when nothing changed for reviewers | yes | OUT-14, RULE-02, RULE-03 |
-| OUT-16 | [#88](https://github.com/jwilger/auto_review/issues/88) | feat(review): acknowledge findings addressed by later commits | yes | OUT-12, OUT-13, MEAS-06, MEAS-08 |
-| OUT-17 | [#89](https://github.com/jwilger/auto_review/issues/89) | feat(review): reply to and resolve addressed threads where the host allows it | yes | OUT-16, OUT-01 |
-| OUT-18 | [#90](https://github.com/jwilger/auto_review/issues/90) | feat(review): put a verdict line and noise counts at the top of the summary | yes | OUT-14, OUT-05, OUT-12, RULE-03 |
-| OUT-19 | [#91](https://github.com/jwilger/auto_review/issues/91) | feat(review): add a collapsed per-file change table to the summary | yes | OUT-14 |
-| OUT-20 | [#92](https://github.com/jwilger/auto_review/issues/92) | feat(prompts): show a review-effort estimate in the summary | yes | OUT-14 |
-| OUT-21 | [#93](https://github.com/jwilger/auto_review/issues/93) | feat(gateway): count suppressed, deduplicated and addressed findings | yes | MEAS-05, OUT-04, OUT-05, OUT-06, OUT-12, OUT-15, OUT-16, OUT-17 |
-| RULE-04 | [#94](https://github.com/jwilger/auto_review/issues/94) | feat(review): include nearest AGENTS.md and CLAUDE.md from the base branch | yes | SEC-01, SEC-03, SEC-04 |
-| RULE-05 | [#95](https://github.com/jwilger/auto_review/issues/95) | feat(review): honor REVIEW.md and .cursor/BUGBOT.md review instructions | yes | RULE-04 |
-| RULE-06 | [#96](https://github.com/jwilger/auto_review/issues/96) | feat(review): apply Copilot instruction files with applyTo scoping | yes | RULE-04 |
-| RULE-07 | [#97](https://github.com/jwilger/auto_review/issues/97) | feat(review): extract Code Review Rules sections from AGENTS.md | yes | RULE-04 |
-| RULE-08 | [#98](https://github.com/jwilger/auto_review/issues/98) | feat(config): add path_instructions to .auto_review.yaml | yes | RULE-04 |
-| RULE-09 | [#99](https://github.com/jwilger/auto_review/issues/99) | feat(review): list the guidelines and learnings applied in the summary | yes | RULE-04, OUT-14, OUT-07, SEC-06 |
-| RULE-10 | [#100](https://github.com/jwilger/auto_review/issues/100) | feat(chat): honor approval mode on for chat approval requests | yes | RULE-03, SEC-05 |
-| RULE-11 | [#101](https://github.com/jwilger/auto_review/issues/101) | feat(gateway): count approval decisions | yes | RULE-03, MEAS-05 |
-| RULE-12 | [#102](https://github.com/jwilger/auto_review/issues/102) | feat(review): re-check PR metadata without a full re-review | yes | SEC-03, RULE-02, RULE-03 |
-| RULE-13 | [#103](https://github.com/jwilger/auto_review/issues/103) | feat(gateway): re-check metadata when a Forgejo PR title or body is edited | yes | RULE-12, MEAS-09 |
-| RULE-14 | [#104](https://github.com/jwilger/auto_review/issues/104) | feat(gateway): re-check metadata when a GitHub PR title or body is edited | yes | RULE-12, MEAS-09 |
-| RULE-15 | [#105](https://github.com/jwilger/auto_review/issues/105) | feat(forge): fetch issues through ReviewHost on Forgejo and GitHub | yes | — |
-| RULE-16 | [#106](https://github.com/jwilger/auto_review/issues/106) | feat(review): add linked issues to the review prompt | yes | RULE-15, SEC-03, SEC-04 |
-| AGENT-01 | [#107](https://github.com/jwilger/auto_review/issues/107) | refactor(review): extract a reusable bounded agent loop and shared LLM test fakes | yes | — |
-| AGENT-02 | [#108](https://github.com/jwilger/auto_review/issues/108) | feat(review): add list_dir and find_symbol workspace tools with untrusted framing and an output budget | yes | AGENT-01, SEC-02, SEC-04 |
-| AGENT-03 | [#109](https://github.com/jwilger/auto_review/issues/109) | feat(index): extract call sites with tree-sitter and expose find_callers and find_references tools | yes | AGENT-02 |
-| AGENT-04 | [#110](https://github.com/jwilger/auto_review/issues/110) | feat(llm): enforce a per-review cost budget with a soft limit | yes | AGENT-01 |
-| AGENT-05 | [#111](https://github.com/jwilger/auto_review/issues/111) | feat(review): post verified findings with a budget-exhausted note when the cost cap is hit | yes | AGENT-04, RULE-03 |
-| AGENT-06 | [#112](https://github.com/jwilger/auto_review/issues/112) | feat(review): run agentic review generation behind AR_AGENTIC_GENERATION_TURNS | yes | AGENT-02, AGENT-04, MEAS-12, OUT-10 |
-| LEARN-01 | [#113](https://github.com/jwilger/auto_review/issues/113) | feat(index): store finding embeddings in the findings store | yes | MEAS-04, MEAS-20, MEAS-10, OUT-02 |
-| LEARN-02 | [#114](https://github.com/jwilger/auto_review/issues/114) | feat(review): run feedback suppression in shadow mode with similarity logging | yes | LEARN-01, MEAS-05, SEC-03 |
-| LEARN-03 | [#115](https://github.com/jwilger/auto_review/issues/115) | feat(review): suppress findings that match repeatedly dismissed feedback | yes | LEARN-02, OUT-14 |
-| RULE-17 | [#116](https://github.com/jwilger/auto_review/issues/116) | feat(review): evaluate custom natural-language pre-merge checks | yes | SEC-03, SEC-04, MEAS-05, RULE-03 |
-| RULE-18 | [#117](https://github.com/jwilger/auto_review/issues/117) | feat(review): post one commit status per pre-merge check | yes | RULE-17 |
-| RULE-19 | [#118](https://github.com/jwilger/auto_review/issues/118) | refactor(review): run the PR metadata gate as a built-in pre-merge check | yes | RULE-18, RULE-12 |
-| RULE-20 | [#119](https://github.com/jwilger/auto_review/issues/119) | feat(review): assess linked-issue acceptance criteria as a pre-merge check | yes | RULE-16, RULE-18 |
-| RULE-21 | [#120](https://github.com/jwilger/auto_review/issues/120) | feat(chat): let override approvers waive a failing pre-merge check | yes | RULE-18, SEC-05 |
-| RULE-22 | [#121](https://github.com/jwilger/auto_review/issues/121) | feat(config): define structured review agents with checklists | yes | SEC-03, SEC-04 |
-| RULE-23 | [#122](https://github.com/jwilger/auto_review/issues/122) | feat(review): attribute findings to the review agent that raised them | yes | RULE-22, OUT-02 |
-| RULE-24 | [#123](https://github.com/jwilger/auto_review/issues/123) | feat(review): flag newly added images and binary files for human inspection | yes | SEC-04, RULE-01 |
-| RULE-25 | [#124](https://github.com/jwilger/auto_review/issues/124) | feat(review): flag instruction-like text in agent-config and docs files | yes | RULE-24 |
-| RULE-26 | [#125](https://github.com/jwilger/auto_review/issues/125) | feat(prompts): add a security advisory when agent-config files change | yes | RULE-25 |
-| AGENT-07 | [#126](https://github.com/jwilger/auto_review/issues/126) | feat(review): add effort tiers quick, standard and deep | yes | AGENT-05, AGENT-06, SEC-03, OUT-07 |
-| AGENT-08 | [#127](https://github.com/jwilger/auto_review/issues/127) | feat(chat): accept an effort argument on re-review | yes | AGENT-07 |
-| LEARN-04 | [#128](https://github.com/jwilger/auto_review/issues/128) | feat(cli): review local changes with auto-review review local | yes | MEAS-12, SEC-02 |
-| LEARN-05 | [#129](https://github.com/jwilger/auto_review/issues/129) | feat(cli): add JSON output and severity-gate exit codes to local review | yes | LEARN-04 |
-| LEARN-06 | [#130](https://github.com/jwilger/auto_review/issues/130) | feat(cli): add repo context and agentic verification to local review, limited to tracked files | yes | LEARN-04, SEC-02, SEC-06 |
-| AGENT-09 | [#131](https://github.com/jwilger/auto_review/issues/131) | feat(llm): cap in-flight LLM requests per process | yes | — |
-| AGENT-10 | [#132](https://github.com/jwilger/auto_review/issues/132) | perf(review): verify findings concurrently in the agentic verifier | yes | AGENT-01, AGENT-09 |
-| AGENT-11 | [#133](https://github.com/jwilger/auto_review/issues/133) | feat(review): add a hypothesis planner and parallel investigators in shadow mode | yes | AGENT-07, AGENT-10 |
-| AGENT-12 | [#134](https://github.com/jwilger/auto_review/issues/134) | feat(review): merge, dedupe and rank investigator findings into deep reviews | yes | AGENT-11 |
-| LEARN-07 | [#135](https://github.com/jwilger/auto_review/issues/135) | feat(index): give learnings a lifecycle status and provenance | yes | SEC-06 |
-| LEARN-08 | [#136](https://github.com/jwilger/auto_review/issues/136) | feat(chat): gate remember, forget and learning lifecycle commands behind approvers | yes | LEARN-07, SEC-03 |
-| LEARN-09 | [#137](https://github.com/jwilger/auto_review/issues/137) | feat(review): attribute findings to learnings and track per-rule acceptance | yes | LEARN-07, MEAS-04, MEAS-10 |
-| LEARN-10 | [#138](https://github.com/jwilger/auto_review/issues/138) | feat(review): draft candidate rules from repeatedly dismissed findings | yes | LEARN-01, LEARN-08, MEAS-10 |
-| LEARN-11 | [#139](https://github.com/jwilger/auto_review/issues/139) | feat(review): auto-disable learned rules that stop helping | yes | LEARN-09, LEARN-10 |
-| CLEAN-05 | [#140](https://github.com/jwilger/auto_review/issues/140) | chore(factory): update AGENTS.md and path rules for the new review stages | yes | AGENT-06, OUT-14, LEARN-03, RULE-17, MEAS-09, RULE-04, AGENT-11 |
-| RULE-27 | [#141](https://github.com/jwilger/auto_review/issues/141) | feat(github): publish pre-merge checks as check runs | yes | RULE-18 |
-| CLEAN-06 | [#142](https://github.com/jwilger/auto_review/issues/142) | chore(ops): verify GitHub App behavior live on the sandbox repository | yes | MEAS-09, RULE-14, RULE-02, OUT-17, MEAS-18, CLEAN-10 |
-| CLEAN-07 | [#143](https://github.com/jwilger/auto_review/issues/143) | chore(ops): verify Forgejo v17 host behavior on a throwaway instance | yes | MEAS-02, RULE-02, RULE-18, MEAS-21, OUT-17, LEARN-03, OUT-13 |
-| CLEAN-08 | [#157](https://github.com/jwilger/auto_review/issues/157) | chore(ops): verify Forgejo v18 suggestion, reply and resolve paths live | no | OUT-09, OUT-17, CLEAN-07 |
-| CLEAN-09 | [#160](https://github.com/jwilger/auto_review/issues/160) | feat(config): default every LLM setting to a local Ollama setup (qwen3) | yes | — |
-| CLEAN-10 | [#161](https://github.com/jwilger/auto_review/issues/161) | chore(ops): deploy a GitHub App and gateway for the sandbox repository | no | — |
-| DEC-F1 | [#164](https://github.com/jwilger/auto_review/issues/164) | feat(llm): add a Decision tier that speaks the /v1/systemone API | yes | #160 |
-| DEC-F2 | [#165](https://github.com/jwilger/auto_review/issues/165) | test(bench): add a labelled eval harness for decision sites | yes | #164 |
-| DEC-S1 | [#166](https://github.com/jwilger/auto_review/issues/166) | feat(chat): classify directed comments with the Decision tier | yes | #164, #165, #38 |
-| DEC-S2 | [#167](https://github.com/jwilger/auto_review/issues/167) | feat(chat): judge override reasons with the Decision tier | yes | #164, #165, #38 |
-| DEC-S3 | [#168](https://github.com/jwilger/auto_review/issues/168) | feat(review): decide PR metadata quality with the Decision tier | yes | #164, #165, #118 |
-| DEC-S4 | [#169](https://github.com/jwilger/auto_review/issues/169) | feat(review): rank findings by decision-model validity for the comment cap | yes | #164, #165, #77 |
-| DEC-S5 | [#170](https://github.com/jwilger/auto_review/issues/170) | feat(review): judge addressed findings with the Decision tier first | yes | #164, #165, #57 |
-| DEC-S6 | [#171](https://github.com/jwilger/auto_review/issues/171) | feat(chat): classify finding replies and their target with the Decision tier | yes | #164, #165, #59, #66 |
-| DEC-S7 | [#172](https://github.com/jwilger/auto_review/issues/172) | feat(review): double-check finding categories with the Decision tier | yes | #164, #165, #50, #76 |
-| DEC-S8 | [#173](https://github.com/jwilger/auto_review/issues/173) | feat(review): add review.effort: auto chosen by the Decision tier | yes | #164, #165, #126, #45 |
-| DEC-S9 | [#174](https://github.com/jwilger/auto_review/issues/174) | feat(review): prioritise files for hypothesis fan-out with the Decision tier | yes | #164, #165, #133 |
-| DEC-S10 | [#175](https://github.com/jwilger/auto_review/issues/175) | feat(review): detect paraphrased duplicate findings with the Decision tier | yes | #164, #165, #84, #134 |
-| DEC-S11 | [#176](https://github.com/jwilger/auto_review/issues/176) | feat(review): confirm feedback-suppression matches with the Decision tier | yes | #164, #165, #114 |
-| DEC-S12 | [#177](https://github.com/jwilger/auto_review/issues/177) | feat(review): filter retrieved learnings by applicability with the Decision tier | yes | #164, #165, #39 |
-| DEC-S13 | [#178](https://github.com/jwilger/auto_review/issues/178) | feat(review): evaluate pre-merge checks with the Decision tier when they fit | yes | #164, #165, #116 |
-| DEC-S14 | [#179](https://github.com/jwilger/auto_review/issues/179) | feat(review): assess linked-issue criteria with the Decision tier | yes | #164, #165, #119 |
-| DEC-S15 | [#180](https://github.com/jwilger/auto_review/issues/180) | feat(cli): match benchmark findings to golden comments with the Decision tier | yes | #164, #165, #65 |
-| AGENT-13 | [#144](https://github.com/jwilger/auto_review/issues/144) | chore(review): make the agentic verifier the default for standard effort if bench rule G1 passes | yes | MEAS-14, AGENT-07, AGENT-10 |
-| AGENT-14 | [#145](https://github.com/jwilger/auto_review/issues/145) | chore(review): enable agentic generation for standard effort if bench rule G2 passes | yes | MEAS-14, AGENT-06, AGENT-07, SEC-02 |
-| AGENT-15 | [#146](https://github.com/jwilger/auto_review/issues/146) | chore(review): post fan-out findings for deep effort if bench rule G3 passes | yes | MEAS-14, AGENT-12 |
-| LEARN-14 | [#158](https://github.com/jwilger/auto_review/issues/158) | feat(gateway): export outcomes of findings shadow suppression would have hidden | yes | LEARN-02, MEAS-09, MEAS-11 |
-| LEARN-12 | [#147](https://github.com/jwilger/auto_review/issues/147) | chore(review): make feedback suppression enforce by default if shadow outcomes pass the rule | yes | LEARN-03, LEARN-14 |
-| LEARN-13 | [#148](https://github.com/jwilger/auto_review/issues/148) | feat(cli): add an MCP stdio server exposing review_diff | yes | LEARN-05, LEARN-06 |
-| SEC-EPIC | [#149](https://github.com/jwilger/auto_review/issues/149) | chore: track trust and security fixes | no | — |
-| MEAS-EPIC | [#150](https://github.com/jwilger/auto_review/issues/150) | chore: track measurement and benchmark work | no | — |
-| OUT-EPIC | [#151](https://github.com/jwilger/auto_review/issues/151) | chore: track review output and noise work | no | — |
-| RULE-EPIC | [#152](https://github.com/jwilger/auto_review/issues/152) | chore: track rules, requirements and gating work | no | — |
-| AGENT-EPIC | [#153](https://github.com/jwilger/auto_review/issues/153) | chore: track agentic review, effort and cost work | no | — |
-| LEARN-EPIC | [#154](https://github.com/jwilger/auto_review/issues/154) | chore: track learning loop and local review work | no | — |
-| CLEAN-EPIC | [#155](https://github.com/jwilger/auto_review/issues/155) | chore: track cleanup, drift fixes and live verification | no | — |
-| DEC-EPIC | [#181](https://github.com/jwilger/auto_review/issues/181) | chore: track decision-model adoption | no | — |
+| SEC-01 | [#34](https://github.com/10krco/10kr-00008-auto-review/issues/34) | fix(review): remove the clone credential from the workspace git config | yes | — |
+| SEC-02 | [#35](https://github.com/10krco/10kr-00008-auto-review/issues/35) | fix(review): deny credential files and .git to workspace tools | yes | SEC-01 |
+| SEC-03 | [#36](https://github.com/10krco/10kr-00008-auto-review/issues/36) | fix(review): read repo config from the PR base branch | yes | — |
+| SEC-04 | [#37](https://github.com/10krco/10kr-00008-auto-review/issues/37) | fix(prompts): fence untrusted text in review prompts | yes | — |
+| SEC-05 | [#38](https://github.com/10krco/10kr-00008-auto-review/issues/38) | fix(chat): only override approvers can obtain an approval through chat | yes | SEC-03 |
+| SEC-06 | [#39](https://github.com/10krco/10kr-00008-auto-review/issues/39) | fix(index): scope learnings and chat forget to the repository | yes | — |
+| SEC-07 | [#40](https://github.com/10krco/10kr-00008-auto-review/issues/40) | fix(index): key the vector store by repository | yes | SEC-06 |
+| SEC-08 | [#41](https://github.com/10krco/10kr-00008-auto-review/issues/41) | feat(review): withhold credential-file contents from review prompts | yes | SEC-02 |
+| SEC-09 | [#42](https://github.com/10krco/10kr-00008-auto-review/issues/42) | feat(review): note when a PR changes .auto_review.yaml | yes | SEC-03 |
+| SEC-10 | [#43](https://github.com/10krco/10kr-00008-auto-review/issues/43) | feat(cli): manage unscoped legacy learnings | yes | SEC-06 |
+| OUT-01 | [#44](https://github.com/10krco/10kr-00008-auto-review/issues/44) | feat(forge): report host capabilities and the bot identity | yes | — |
+| RULE-01 | [#45](https://github.com/10krco/10kr-00008-auto-review/issues/45) | feat(review): compute a deterministic merge recommendation | yes | SEC-03, OUT-01 |
+| RULE-02 | [#46](https://github.com/10krco/10kr-00008-auto-review/issues/46) | feat(forge): dismiss the bot's stale change request | yes | OUT-01 |
+| RULE-03 | [#47](https://github.com/10krco/10kr-00008-auto-review/issues/47) | feat(review): make approval an opt-in policy with shadow mode as the default | yes | RULE-01, RULE-02, SEC-05 |
+| MEAS-01 | [#48](https://github.com/10krco/10kr-00008-auto-review/issues/48) | test(gateway): pin Prometheus rules and Grafana dashboard to exposed metrics | yes | — |
+| MEAS-02 | [#49](https://github.com/10krco/10kr-00008-auto-review/issues/49) | fix(gateway): poll Forgejo inline review-thread replies for mentions | yes | — |
+| OUT-02 | [#50](https://github.com/10krco/10kr-00008-auto-review/issues/50) | feat(prompts): add category and title to review findings | yes | — |
+| MEAS-03 | [#51](https://github.com/10krco/10kr-00008-auto-review/issues/51) | feat(review): give each posted finding a stable id and fingerprint marker | yes | OUT-02 |
+| MEAS-04 | [#52](https://github.com/10krco/10kr-00008-auto-review/issues/52) | feat(index): persist posted findings and review runs in a findings store | yes | MEAS-03 |
+| MEAS-05 | [#53](https://github.com/10krco/10kr-00008-auto-review/issues/53) | feat(gateway): export review cost, findings per review and findings by severity and category | yes | MEAS-01, OUT-02 |
+| OUT-03 | [#54](https://github.com/10krco/10kr-00008-auto-review/issues/54) | feat(forge): list inline review comments with anchors | yes | OUT-01 |
+| MEAS-06 | [#55](https://github.com/10krco/10kr-00008-auto-review/issues/55) | feat(review): bind posted inline comment ids to stored findings | yes | MEAS-04, OUT-03 |
+| MEAS-07 | [#56](https://github.com/10krco/10kr-00008-auto-review/issues/56) | feat(orchestrator): classify untouched findings as not addressed from the final diff | yes | MEAS-04 |
+| MEAS-08 | [#57](https://github.com/10krco/10kr-00008-auto-review/issues/57) | feat(review): judge touched findings with the cheap model | yes | MEAS-07, SEC-04 |
+| MEAS-09 | [#58](https://github.com/10krco/10kr-00008-auto-review/issues/58) | feat(gateway): evaluate finding outcomes when a pull request closes | yes | MEAS-08 |
+| MEAS-10 | [#59](https://github.com/10krco/10kr-00008-auto-review/issues/59) | feat(chat): record addressed, won't-fix and incorrect feedback on findings | yes | MEAS-04 |
+| MEAS-11 | [#60](https://github.com/10krco/10kr-00008-auto-review/issues/60) | feat(gateway): export finding outcome and feedback metrics with an addressed-rate rule | yes | MEAS-09, MEAS-10, MEAS-05 |
+| MEAS-12 | [#61](https://github.com/10krco/10kr-00008-auto-review/issues/61) | refactor(review): extract a host-free review core from review_pull_request | yes | — |
+| MEAS-13 | [#62](https://github.com/10krco/10kr-00008-auto-review/issues/62) | test(bench): run bench fixtures through the review core with workspace snapshots and cost | yes | MEAS-12 |
+| MEAS-14 | [#63](https://github.com/10krco/10kr-00008-auto-review/issues/63) | test(bench): add cross-file labelled fixtures and a findings-replay mode | yes | MEAS-13 |
+| MEAS-15 | [#64](https://github.com/10krco/10kr-00008-auto-review/issues/64) | feat(cli): import the Martian Code Review Bench offline set on demand | yes | MEAS-13 |
+| MEAS-16 | [#65](https://github.com/10krco/10kr-00008-auto-review/issues/65) | feat(cli): score benchmark fixtures with an LLM judge and Martian profiles | yes | MEAS-15, OUT-02 |
+| MEAS-17 | [#66](https://github.com/10krco/10kr-00008-auto-review/issues/66) | feat(chat): infer the target finding from the reply thread | yes | MEAS-10, MEAS-06, MEAS-02 |
+| MEAS-18 | [#67](https://github.com/10krco/10kr-00008-auto-review/issues/67) | feat(forge): read emoji reactions on findings at evaluation time | yes | MEAS-06, MEAS-09 |
+| MEAS-19 | [#68](https://github.com/10krco/10kr-00008-auto-review/issues/68) | feat(cli): add an auto-review stats report over the findings store | yes | MEAS-08, MEAS-10, MEAS-18 |
+| MEAS-20 | [#69](https://github.com/10krco/10kr-00008-auto-review/issues/69) | feat(index): add a DynamoDB findings store for AgentCore | yes | MEAS-04 |
+| MEAS-21 | [#70](https://github.com/10krco/10kr-00008-auto-review/issues/70) | feat(agentcore): accept outcome-evaluation invocations on pull request close | yes | MEAS-09, MEAS-20 |
+| MEAS-22 | [#71](https://github.com/10krco/10kr-00008-auto-review/issues/71) | feat(cli): adjudicate unlisted benchmark findings instead of counting them as false positives | yes | MEAS-16, MEAS-03 |
+| CLEAN-01 | [#72](https://github.com/10krco/10kr-00008-auto-review/issues/72) | fix(chat): use host-neutral wording in chat prompts and replies | yes | SEC-04 |
+| CLEAN-02 | [#73](https://github.com/10krco/10kr-00008-auto-review/issues/73) | feat(chat): retire the docstring command | yes | — |
+| CLEAN-03 | [#74](https://github.com/10krco/10kr-00008-auto-review/issues/74) | chore: remove the unused co-change graph and LLM triage modules | yes | — |
+| CLEAN-04 | [#75](https://github.com/10krco/10kr-00008-auto-review/issues/75) | chore(factory): sync AGENTS.md with the retired docstring command and removed modules | yes | CLEAN-02, CLEAN-03 |
+| OUT-04 | [#76](https://github.com/10krco/10kr-00008-auto-review/issues/76) | feat(review): suppress unwanted finding categories by repo config | yes | SEC-03, OUT-02 |
+| OUT-05 | [#77](https://github.com/10krco/10kr-00008-auto-review/issues/77) | feat(review): cap inline comments per review and move the overflow into the summary | yes | OUT-04 |
+| OUT-06 | [#78](https://github.com/10krco/10kr-00008-auto-review/issues/78) | feat(prompts): keep finding titles and messages concise | yes | OUT-02 |
+| OUT-07 | [#79](https://github.com/10krco/10kr-00008-auto-review/issues/79) | feat(review): add review profiles quiet, standard and thorough | yes | OUT-05, SEC-03 |
+| OUT-08 | [#80](https://github.com/10krco/10kr-00008-auto-review/issues/80) | feat(review): post multi-line findings as multi-line review comments | yes | OUT-01 |
+| OUT-09 | [#81](https://github.com/10krco/10kr-00008-auto-review/issues/81) | feat(review): attach committable suggestion blocks to concrete findings | yes | OUT-08, OUT-05 |
+| OUT-10 | [#82](https://github.com/10krco/10kr-00008-auto-review/issues/82) | feat(review): show file:line evidence for why a finding was flagged | yes | OUT-02, SEC-02 |
+| OUT-11 | [#83](https://github.com/10krco/10kr-00008-auto-review/issues/83) | feat(review): add Prompt for AI agents blocks to findings and the summary | yes | OUT-09, OUT-05, SEC-04 |
+| OUT-12 | [#84](https://github.com/10krco/10kr-00008-auto-review/issues/84) | feat(review): skip re-posting findings that are still open | yes | MEAS-03, MEAS-04, OUT-03, OUT-05 |
+| OUT-13 | [#85](https://github.com/10krco/10kr-00008-auto-review/issues/85) | feat(forge): edit issue and review comments | yes | — |
+| OUT-14 | [#86](https://github.com/10krco/10kr-00008-auto-review/issues/86) | feat(review): keep one persistent summary comment per PR and edit it in place | yes | OUT-13, OUT-01 |
+| OUT-15 | [#87](https://github.com/10krco/10kr-00008-auto-review/issues/87) | feat(review): skip posting a new review when nothing changed for reviewers | yes | OUT-14, RULE-02, RULE-03 |
+| OUT-16 | [#88](https://github.com/10krco/10kr-00008-auto-review/issues/88) | feat(review): acknowledge findings addressed by later commits | yes | OUT-12, OUT-13, MEAS-06, MEAS-08 |
+| OUT-17 | [#89](https://github.com/10krco/10kr-00008-auto-review/issues/89) | feat(review): reply to and resolve addressed threads where the host allows it | yes | OUT-16, OUT-01 |
+| OUT-18 | [#90](https://github.com/10krco/10kr-00008-auto-review/issues/90) | feat(review): put a verdict line and noise counts at the top of the summary | yes | OUT-14, OUT-05, OUT-12, RULE-03 |
+| OUT-19 | [#91](https://github.com/10krco/10kr-00008-auto-review/issues/91) | feat(review): add a collapsed per-file change table to the summary | yes | OUT-14 |
+| OUT-20 | [#92](https://github.com/10krco/10kr-00008-auto-review/issues/92) | feat(prompts): show a review-effort estimate in the summary | yes | OUT-14 |
+| OUT-21 | [#93](https://github.com/10krco/10kr-00008-auto-review/issues/93) | feat(gateway): count suppressed, deduplicated and addressed findings | yes | MEAS-05, OUT-04, OUT-05, OUT-06, OUT-12, OUT-15, OUT-16, OUT-17 |
+| RULE-04 | [#94](https://github.com/10krco/10kr-00008-auto-review/issues/94) | feat(review): include nearest AGENTS.md and CLAUDE.md from the base branch | yes | SEC-01, SEC-03, SEC-04 |
+| RULE-05 | [#95](https://github.com/10krco/10kr-00008-auto-review/issues/95) | feat(review): honor REVIEW.md and .cursor/BUGBOT.md review instructions | yes | RULE-04 |
+| RULE-06 | [#96](https://github.com/10krco/10kr-00008-auto-review/issues/96) | feat(review): apply Copilot instruction files with applyTo scoping | yes | RULE-04 |
+| RULE-07 | [#97](https://github.com/10krco/10kr-00008-auto-review/issues/97) | feat(review): extract Code Review Rules sections from AGENTS.md | yes | RULE-04 |
+| RULE-08 | [#98](https://github.com/10krco/10kr-00008-auto-review/issues/98) | feat(config): add path_instructions to .auto_review.yaml | yes | RULE-04 |
+| RULE-09 | [#99](https://github.com/10krco/10kr-00008-auto-review/issues/99) | feat(review): list the guidelines and learnings applied in the summary | yes | RULE-04, OUT-14, OUT-07, SEC-06 |
+| RULE-10 | [#100](https://github.com/10krco/10kr-00008-auto-review/issues/100) | feat(chat): honor approval mode on for chat approval requests | yes | RULE-03, SEC-05 |
+| RULE-11 | [#101](https://github.com/10krco/10kr-00008-auto-review/issues/101) | feat(gateway): count approval decisions | yes | RULE-03, MEAS-05 |
+| RULE-12 | [#102](https://github.com/10krco/10kr-00008-auto-review/issues/102) | feat(review): re-check PR metadata without a full re-review | yes | SEC-03, RULE-02, RULE-03 |
+| RULE-13 | [#103](https://github.com/10krco/10kr-00008-auto-review/issues/103) | feat(gateway): re-check metadata when a Forgejo PR title or body is edited | yes | RULE-12, MEAS-09 |
+| RULE-14 | [#104](https://github.com/10krco/10kr-00008-auto-review/issues/104) | feat(gateway): re-check metadata when a GitHub PR title or body is edited | yes | RULE-12, MEAS-09 |
+| RULE-15 | [#105](https://github.com/10krco/10kr-00008-auto-review/issues/105) | feat(forge): fetch issues through ReviewHost on Forgejo and GitHub | yes | — |
+| RULE-16 | [#106](https://github.com/10krco/10kr-00008-auto-review/issues/106) | feat(review): add linked issues to the review prompt | yes | RULE-15, SEC-03, SEC-04 |
+| AGENT-01 | [#107](https://github.com/10krco/10kr-00008-auto-review/issues/107) | refactor(review): extract a reusable bounded agent loop and shared LLM test fakes | yes | — |
+| AGENT-02 | [#108](https://github.com/10krco/10kr-00008-auto-review/issues/108) | feat(review): add list_dir and find_symbol workspace tools with untrusted framing and an output budget | yes | AGENT-01, SEC-02, SEC-04 |
+| AGENT-03 | [#109](https://github.com/10krco/10kr-00008-auto-review/issues/109) | feat(index): extract call sites with tree-sitter and expose find_callers and find_references tools | yes | AGENT-02 |
+| AGENT-04 | [#110](https://github.com/10krco/10kr-00008-auto-review/issues/110) | feat(llm): enforce a per-review cost budget with a soft limit | yes | AGENT-01 |
+| AGENT-05 | [#111](https://github.com/10krco/10kr-00008-auto-review/issues/111) | feat(review): post verified findings with a budget-exhausted note when the cost cap is hit | yes | AGENT-04, RULE-03 |
+| AGENT-06 | [#112](https://github.com/10krco/10kr-00008-auto-review/issues/112) | feat(review): run agentic review generation behind AR_AGENTIC_GENERATION_TURNS | yes | AGENT-02, AGENT-04, MEAS-12, OUT-10 |
+| LEARN-01 | [#113](https://github.com/10krco/10kr-00008-auto-review/issues/113) | feat(index): store finding embeddings in the findings store | yes | MEAS-04, MEAS-20, MEAS-10, OUT-02 |
+| LEARN-02 | [#114](https://github.com/10krco/10kr-00008-auto-review/issues/114) | feat(review): run feedback suppression in shadow mode with similarity logging | yes | LEARN-01, MEAS-05, SEC-03 |
+| LEARN-03 | [#115](https://github.com/10krco/10kr-00008-auto-review/issues/115) | feat(review): suppress findings that match repeatedly dismissed feedback | yes | LEARN-02, OUT-14 |
+| RULE-17 | [#116](https://github.com/10krco/10kr-00008-auto-review/issues/116) | feat(review): evaluate custom natural-language pre-merge checks | yes | SEC-03, SEC-04, MEAS-05, RULE-03 |
+| RULE-18 | [#117](https://github.com/10krco/10kr-00008-auto-review/issues/117) | feat(review): post one commit status per pre-merge check | yes | RULE-17 |
+| RULE-19 | [#118](https://github.com/10krco/10kr-00008-auto-review/issues/118) | refactor(review): run the PR metadata gate as a built-in pre-merge check | yes | RULE-18, RULE-12 |
+| RULE-20 | [#119](https://github.com/10krco/10kr-00008-auto-review/issues/119) | feat(review): assess linked-issue acceptance criteria as a pre-merge check | yes | RULE-16, RULE-18 |
+| RULE-21 | [#120](https://github.com/10krco/10kr-00008-auto-review/issues/120) | feat(chat): let override approvers waive a failing pre-merge check | yes | RULE-18, SEC-05 |
+| RULE-22 | [#121](https://github.com/10krco/10kr-00008-auto-review/issues/121) | feat(config): define structured review agents with checklists | yes | SEC-03, SEC-04 |
+| RULE-23 | [#122](https://github.com/10krco/10kr-00008-auto-review/issues/122) | feat(review): attribute findings to the review agent that raised them | yes | RULE-22, OUT-02 |
+| RULE-24 | [#123](https://github.com/10krco/10kr-00008-auto-review/issues/123) | feat(review): flag newly added images and binary files for human inspection | yes | SEC-04, RULE-01 |
+| RULE-25 | [#124](https://github.com/10krco/10kr-00008-auto-review/issues/124) | feat(review): flag instruction-like text in agent-config and docs files | yes | RULE-24 |
+| RULE-26 | [#125](https://github.com/10krco/10kr-00008-auto-review/issues/125) | feat(prompts): add a security advisory when agent-config files change | yes | RULE-25 |
+| AGENT-07 | [#126](https://github.com/10krco/10kr-00008-auto-review/issues/126) | feat(review): add effort tiers quick, standard and deep | yes | AGENT-05, AGENT-06, SEC-03, OUT-07 |
+| AGENT-08 | [#127](https://github.com/10krco/10kr-00008-auto-review/issues/127) | feat(chat): accept an effort argument on re-review | yes | AGENT-07 |
+| LEARN-04 | [#128](https://github.com/10krco/10kr-00008-auto-review/issues/128) | feat(cli): review local changes with auto-review review local | yes | MEAS-12, SEC-02 |
+| LEARN-05 | [#129](https://github.com/10krco/10kr-00008-auto-review/issues/129) | feat(cli): add JSON output and severity-gate exit codes to local review | yes | LEARN-04 |
+| LEARN-06 | [#130](https://github.com/10krco/10kr-00008-auto-review/issues/130) | feat(cli): add repo context and agentic verification to local review, limited to tracked files | yes | LEARN-04, SEC-02, SEC-06 |
+| AGENT-09 | [#131](https://github.com/10krco/10kr-00008-auto-review/issues/131) | feat(llm): cap in-flight LLM requests per process | yes | — |
+| AGENT-10 | [#132](https://github.com/10krco/10kr-00008-auto-review/issues/132) | perf(review): verify findings concurrently in the agentic verifier | yes | AGENT-01, AGENT-09 |
+| AGENT-11 | [#133](https://github.com/10krco/10kr-00008-auto-review/issues/133) | feat(review): add a hypothesis planner and parallel investigators in shadow mode | yes | AGENT-07, AGENT-10 |
+| AGENT-12 | [#134](https://github.com/10krco/10kr-00008-auto-review/issues/134) | feat(review): merge, dedupe and rank investigator findings into deep reviews | yes | AGENT-11 |
+| LEARN-07 | [#135](https://github.com/10krco/10kr-00008-auto-review/issues/135) | feat(index): give learnings a lifecycle status and provenance | yes | SEC-06 |
+| LEARN-08 | [#136](https://github.com/10krco/10kr-00008-auto-review/issues/136) | feat(chat): gate remember, forget and learning lifecycle commands behind approvers | yes | LEARN-07, SEC-03 |
+| LEARN-09 | [#137](https://github.com/10krco/10kr-00008-auto-review/issues/137) | feat(review): attribute findings to learnings and track per-rule acceptance | yes | LEARN-07, MEAS-04, MEAS-10 |
+| LEARN-10 | [#138](https://github.com/10krco/10kr-00008-auto-review/issues/138) | feat(review): draft candidate rules from repeatedly dismissed findings | yes | LEARN-01, LEARN-08, MEAS-10 |
+| LEARN-11 | [#139](https://github.com/10krco/10kr-00008-auto-review/issues/139) | feat(review): auto-disable learned rules that stop helping | yes | LEARN-09, LEARN-10 |
+| CLEAN-05 | [#140](https://github.com/10krco/10kr-00008-auto-review/issues/140) | chore(factory): update AGENTS.md and path rules for the new review stages | yes | AGENT-06, OUT-14, LEARN-03, RULE-17, MEAS-09, RULE-04, AGENT-11 |
+| RULE-27 | [#141](https://github.com/10krco/10kr-00008-auto-review/issues/141) | feat(github): publish pre-merge checks as check runs | yes | RULE-18 |
+| CLEAN-06 | [#142](https://github.com/10krco/10kr-00008-auto-review/issues/142) | chore(ops): verify GitHub App behavior live on the sandbox repository | yes | MEAS-09, RULE-14, RULE-02, OUT-17, MEAS-18, CLEAN-10 |
+| CLEAN-07 | [#143](https://github.com/10krco/10kr-00008-auto-review/issues/143) | chore(ops): verify Forgejo v17 host behavior on a throwaway instance | yes | MEAS-02, RULE-02, RULE-18, MEAS-21, OUT-17, LEARN-03, OUT-13 |
+| CLEAN-08 | [#157](https://github.com/10krco/10kr-00008-auto-review/issues/157) | chore(ops): verify Forgejo v18 suggestion, reply and resolve paths live | no | OUT-09, OUT-17, CLEAN-07 |
+| CLEAN-09 | [#160](https://github.com/10krco/10kr-00008-auto-review/issues/160) | feat(config): default every LLM setting to a local Ollama setup (qwen3) | yes | — |
+| CLEAN-10 | [#161](https://github.com/10krco/10kr-00008-auto-review/issues/161) | chore(ops): deploy a GitHub App and gateway for the sandbox repository | no | — |
+| DEC-F1 | [#164](https://github.com/10krco/10kr-00008-auto-review/issues/164) | feat(llm): add a Decision tier that speaks the /v1/systemone API | yes | #160 |
+| DEC-F2 | [#165](https://github.com/10krco/10kr-00008-auto-review/issues/165) | test(bench): add a labelled eval harness for decision sites | yes | #164 |
+| DEC-S1 | [#166](https://github.com/10krco/10kr-00008-auto-review/issues/166) | feat(chat): classify directed comments with the Decision tier | yes | #164, #165, #38 |
+| DEC-S2 | [#167](https://github.com/10krco/10kr-00008-auto-review/issues/167) | feat(chat): judge override reasons with the Decision tier | yes | #164, #165, #38 |
+| DEC-S3 | [#168](https://github.com/10krco/10kr-00008-auto-review/issues/168) | feat(review): decide PR metadata quality with the Decision tier | yes | #164, #165, #118 |
+| DEC-S4 | [#169](https://github.com/10krco/10kr-00008-auto-review/issues/169) | feat(review): rank findings by decision-model validity for the comment cap | yes | #164, #165, #77 |
+| DEC-S5 | [#170](https://github.com/10krco/10kr-00008-auto-review/issues/170) | feat(review): judge addressed findings with the Decision tier first | yes | #164, #165, #57 |
+| DEC-S6 | [#171](https://github.com/10krco/10kr-00008-auto-review/issues/171) | feat(chat): classify finding replies and their target with the Decision tier | yes | #164, #165, #59, #66 |
+| DEC-S7 | [#172](https://github.com/10krco/10kr-00008-auto-review/issues/172) | feat(review): double-check finding categories with the Decision tier | yes | #164, #165, #50, #76 |
+| DEC-S8 | [#173](https://github.com/10krco/10kr-00008-auto-review/issues/173) | feat(review): add review.effort: auto chosen by the Decision tier | yes | #164, #165, #126, #45 |
+| DEC-S9 | [#174](https://github.com/10krco/10kr-00008-auto-review/issues/174) | feat(review): prioritise files for hypothesis fan-out with the Decision tier | yes | #164, #165, #133 |
+| DEC-S10 | [#175](https://github.com/10krco/10kr-00008-auto-review/issues/175) | feat(review): detect paraphrased duplicate findings with the Decision tier | yes | #164, #165, #84, #134 |
+| DEC-S11 | [#176](https://github.com/10krco/10kr-00008-auto-review/issues/176) | feat(review): confirm feedback-suppression matches with the Decision tier | yes | #164, #165, #114 |
+| DEC-S12 | [#177](https://github.com/10krco/10kr-00008-auto-review/issues/177) | feat(review): filter retrieved learnings by applicability with the Decision tier | yes | #164, #165, #39 |
+| DEC-S13 | [#178](https://github.com/10krco/10kr-00008-auto-review/issues/178) | feat(review): evaluate pre-merge checks with the Decision tier when they fit | yes | #164, #165, #116 |
+| DEC-S14 | [#179](https://github.com/10krco/10kr-00008-auto-review/issues/179) | feat(review): assess linked-issue criteria with the Decision tier | yes | #164, #165, #119 |
+| DEC-S15 | [#180](https://github.com/10krco/10kr-00008-auto-review/issues/180) | feat(cli): match benchmark findings to golden comments with the Decision tier | yes | #164, #165, #65 |
+| AGENT-13 | [#144](https://github.com/10krco/10kr-00008-auto-review/issues/144) | chore(review): make the agentic verifier the default for standard effort if bench rule G1 passes | yes | MEAS-14, AGENT-07, AGENT-10 |
+| AGENT-14 | [#145](https://github.com/10krco/10kr-00008-auto-review/issues/145) | chore(review): enable agentic generation for standard effort if bench rule G2 passes | yes | MEAS-14, AGENT-06, AGENT-07, SEC-02 |
+| AGENT-15 | [#146](https://github.com/10krco/10kr-00008-auto-review/issues/146) | chore(review): post fan-out findings for deep effort if bench rule G3 passes | yes | MEAS-14, AGENT-12 |
+| LEARN-14 | [#158](https://github.com/10krco/10kr-00008-auto-review/issues/158) | feat(gateway): export outcomes of findings shadow suppression would have hidden | yes | LEARN-02, MEAS-09, MEAS-11 |
+| LEARN-12 | [#147](https://github.com/10krco/10kr-00008-auto-review/issues/147) | chore(review): make feedback suppression enforce by default if shadow outcomes pass the rule | yes | LEARN-03, LEARN-14 |
+| LEARN-13 | [#148](https://github.com/10krco/10kr-00008-auto-review/issues/148) | feat(cli): add an MCP stdio server exposing review_diff | yes | LEARN-05, LEARN-06 |
+| SEC-EPIC | [#149](https://github.com/10krco/10kr-00008-auto-review/issues/149) | chore: track trust and security fixes | no | — |
+| MEAS-EPIC | [#150](https://github.com/10krco/10kr-00008-auto-review/issues/150) | chore: track measurement and benchmark work | no | — |
+| OUT-EPIC | [#151](https://github.com/10krco/10kr-00008-auto-review/issues/151) | chore: track review output and noise work | no | — |
+| RULE-EPIC | [#152](https://github.com/10krco/10kr-00008-auto-review/issues/152) | chore: track rules, requirements and gating work | no | — |
+| AGENT-EPIC | [#153](https://github.com/10krco/10kr-00008-auto-review/issues/153) | chore: track agentic review, effort and cost work | no | — |
+| LEARN-EPIC | [#154](https://github.com/10krco/10kr-00008-auto-review/issues/154) | chore: track learning loop and local review work | no | — |
+| CLEAN-EPIC | [#155](https://github.com/10krco/10kr-00008-auto-review/issues/155) | chore: track cleanup, drift fixes and live verification | no | — |
+| DEC-EPIC | [#181](https://github.com/10krco/10kr-00008-auto-review/issues/181) | chore: track decision-model adoption | no | — |

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for considering a contribution to `auto_review`. See
+Thanks for considering a contribution to AutoReview. See
 [Engineering standards](docs/engineering.md) for what changes must satisfy,
 what we prefer, and what evidence to bring to review.
 
@@ -93,7 +93,7 @@ blocks every pull request. GitHub does not read the file, so after a change
 to it merges, a repository admin applies it:
 
 ```sh
-gh api --method PUT repos/jwilger/auto_review/rulesets/18404081 \
+gh api --method PUT repos/10krco/10kr-00008-auto-review/rulesets/18404081 \
   --input .github/rulesets/require-pr.json
 ```
 
@@ -107,34 +107,24 @@ gh label create factory:approved \
   --description 'maintainer approval for the factory to merge' --color 0E8A16
 ```
 
-For non-draft pull requests into `main`, the `Semantic review` job waits for
-its verification jobs in `.github/workflows/ci.yml` before requesting a review
-through the published action (`deploy/github-action`). CodeQL runs in a
-separate workflow: it is required for merging but is not a prerequisite of
-this job. A failed or skipped `Semantic review` check does not block merging;
-the ruleset still requires existing review threads to be resolved.
+### Review and merge
 
-The reviewer reads the project's [rubric](.auto_review.yaml) from the PR's
-base branch. A change to it takes effect after merge; validate it locally
-with `auto-review config validate --strict .auto_review.yaml`.
+The installed GitHub App reviews eligible pull requests. It reads the
+[review rubric](.auto_review.yaml) from the base branch. Validate changes
+with `auto-review config validate --strict .auto_review.yaml`. They take
+effect after merge. See [GitHub setup](docs/GITHUB.md) for webhook events
+and optional check prerequisites.
 
-Until both settings below are present (and on pull requests from forks,
-which get no secrets) the job finishes successfully with one notice and
-sends no request. It needs:
+Keep your branch current with `main`. Resolve review conversations and
+obtain approval from an eligible reviewer other than the last pusher.
+A skipped automated review (for example, a lockfile-only change) may
+require a separate reviewer. Squash approved changes into `main`.
+The maintainer merges changes to the [factory](factory/policy.md)
+and controls releases.
 
-- Repository variable `AUTO_REVIEW_GATEWAY_URL`: the gateway's base URL.
-- Repository secret `AUTO_REVIEW_ACTION_TOKEN`: the bearer token matching
-  the gateway's `AR_CI_REVIEW_TOKEN`.
-- The gateway's GitHub App installed on `jwilger/auto_review`; the gateway
-  posts reviews as that App, not with the workflow's `GITHUB_TOKEN`.
-
-A repository admin sets them; each command reads the value from a prompt or
-standard input, so it never lands in shell history:
-
-```sh
-gh variable set AUTO_REVIEW_GATEWAY_URL --repo jwilger/auto_review
-gh secret set AUTO_REVIEW_ACTION_TOKEN --repo jwilger/auto_review
-```
+The mutation workflow tests changed Rust lines on PRs and runs across the
+workspace nightly. Review missed mutations for gaps in test coverage.
+Mutation testing runs in GitHub Actions separately from `just ci`.
 
 Workflows pin every action to a full commit SHA with the release tag in a
 trailing `# vX.Y.Z` comment; Dependabot (`.github/dependabot.yml`) opens
@@ -245,7 +235,7 @@ Crate-level navigation is centralized in `docs/CRATES.md`. The summary table:
 | `ar-prompts` | Prompt templates + JSON schemas + validation |
 | `ar-review` | Pipeline activities (review, verify, self-heal, RAG context, repo config) |
 | `ar-cli` | Operator CLI (`auto-review`; see `docs/CLI.md`) |
-| `ar-chat` | Agentic `@auto_review` chat handler (7 specific commands + freeform fallback) |
+| `ar-chat` | PR chat commands and freeform questions on both hosts |
 | `ar-index` | Tree-sitter symbols, embeddings, learnings store |
 
 ## Adding a new CLI subcommand
@@ -313,43 +303,21 @@ contract at the test site.
 
 ## Adding a new chat command
 
-Chat commands live in `crates/ar-chat/`. The pattern matches the
-existing 7 commands.
+Start in `crates/ar-chat/src/`. Follow the existing `Remember` command for
+an example that accepts an argument.
 
-1. **Add the variant** to `ChatCommand` in
-   `crates/ar-chat/src/command.rs`:
-   ```rust
-   pub enum ChatCommand {
-       // ... existing
-       Frobnicate(String),
-   }
-   ```
-
-2. **Extend the parser** in `parse_chat_command` to recognise
-   `@<bot> frobnicate <args>`. Mention parsing strips
-   case-sensitivity; the keyword should be lowercase ASCII.
-
-3. **Implement the handler branch** in
-   `crates/ar-chat/src/handler.rs::ChatHandler::handle`:
-   ```rust
-   ChatCommand::Frobnicate(text) => self.handle_frobnicate(ctx, text).await,
-   ```
-   Helpers like `post_issue_comment(ctx, body)` are already
-   available; reach for them rather than touching the Forgejo
-   client directly.
-
-4. **Update the help text** in the `ChatCommand::Help` branch so
-   `@<bot> help` lists the new command.
-
-5. **Add tests**:
-   - Parser tests: positive (recognised), negative (similar-
-     looking-but-different commands don't match).
-   - Handler tests with `wiremock`-stubbed Forgejo and a
-     `CannedProvider` for any LLM call.
-
-Document the new command in `docs/USER-GUIDE.md` (the table of chat commands
-with one-line descriptions) and update `docs/CRATES.md` if the public surface
-summary changes.
+1. Write parser tests in `command.rs` for a valid mention, missing arguments
+   and a similar word that should fall through to freeform chat.
+2. Add a `ChatCommand` variant and extend `classify`. Exercise the public
+   `parse_chat_command` entry point with a custom bot name.
+3. In `handler.rs`, update `resolve_route` and `handle_resolved_observed`.
+   Use `self.post` for replies and the shared `ReviewHost` interface for
+   repository operations. Test the handler through `ChatHandler::handle`.
+4. Add the command to `HELP_TEXT` and the exhaustive
+   `help_text_documents_every_user_facing_command` test. Run
+   `cargo nextest run -p ar-chat`.
+5. Update the command table in the [User Guide](docs/USER-GUIDE.md) and
+   the [crate map](docs/CRATES.md) if the public API changes.
 
 ## Commit messages
 

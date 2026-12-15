@@ -7,7 +7,7 @@ instructions live in [Quickstart](./QUICKSTART.md) and [Deployment](./DEPLOYMENT
 | Crate | Responsibility |
 |---|---|
 | `ar-agentcore` | AWS Bedrock AgentCore-compatible HTTP runtime surface, including `/ping` health handling, provider-neutral `/invocations` payload parsing, handler-backed serving, in-memory and DynamoDB invocation idempotency, semantic-review dispatch, and stale-head rejection. |
-| `ar-gateway` | HTTP server, Forgejo HMAC and GitHub `X-Hub-Signature-256` verification, Forgejo and GitHub App webhook intake, provider-routed CI-triggered dispatch, Forgejo chat poller, health/readiness/info/metrics routes. |
+| `ar-gateway` | HTTP server, Forgejo HMAC and GitHub `X-Hub-Signature-256` verification, Forgejo and GitHub App webhook intake, Forgejo CI callback dispatch, Forgejo chat poller, health/readiness/info/metrics routes. |
 | `ar-orchestrator` | `JobDispatcher`, production `SpawningDispatcher`, in-memory/SQLite/DynamoDB review history, one pull-request fetch per job to resolve the base branch that repo config is read from, review diff and changed-file list computed locally in the workspace from the merge base (host diff as fallback), incremental diff computed locally from the previously reviewed commit (compare-diff as fallback), changed-file triage, and status calls, and per-PR lifecycle observations for metrics. |
 | `ar-forge` | Provider-neutral repository-host DTOs, host error type, `HostCapabilities`, and `ReviewHost` trait for clone URLs, PR summaries, diffs, reviews, issue comments, repo config reads, issue lookups (`get_issue` returning `IssueSummary`, `None` on 404, with an `is_pull_request` marker telling PRs from issues), PR metadata, statuses, host capabilities, and the bot login, shared by Forgejo and GitHub adapters. See [Host capabilities](#host-capabilities) for the per-version matrix. `list_inline_review_comments` returns line ranges, diff sides and author logins for all reviewers. Forgejo requires pagination metadata to distinguish hidden pending reviews from the end of the listing. Callers can filter by `bot_login()`. Forgejo exposes resolution and GitHub REST exposes reply IDs. Comment editing goes through `edit_issue_comment` and `edit_review_comment`, whose default implementations return a `HostError`. |
 | `ar-forgejo` | Forgejo REST client, webhook DTOs, review/comment/status/webhook APIs, Basic-auth bootstrap client, server-version capability probe and bot-login lookup (see [Host capabilities](#host-capabilities)). `edit_issue_comment` and `edit_review_comment` both `PATCH issues/comments/{id}` (Forgejo v11+ edits inline code comments there too); a `204 No Content` reply means the comment was not edited and is an error. |
@@ -22,7 +22,7 @@ instructions live in [Quickstart](./QUICKSTART.md) and [Deployment](./DEPLOYMENT
 ## Runtime pipeline
 
 ```text
-Forgejo or GitHub App webhook / CI trigger
+Forgejo or GitHub App webhook / Forgejo CI callback
   -> ar-gateway
   -> ar-orchestrator job dispatch (one dispatcher per provider)
   -> ar-review workspace/context/review/self-heal/filter/verify pipeline
@@ -152,7 +152,7 @@ force push) or no merge base was found.
 ## `ar-orchestrator` review diff source
 
 `ReviewJob::base_sha` carries the pull request's base commit when the intake
-has it: `ReviewJob::from(&PullRequestEvent)` and the gateway's `/reviews/ci`
+has it: `ReviewJob::from(&PullRequestEvent)` and the gateway's Forgejo `/reviews/ci`
 endpoint fill it; chat `re-review`, the poller, the CLI and AgentCore leave it
 `None`. `run_review_job` uses it, or else the base SHA of the pull request it
 fetches, to prepare the workspace with
@@ -178,7 +178,7 @@ size limit are not used. Without a workspace, or when the previous commit is
 not in it, they log the reason at info level (a force push removing the
 reviewed commit is expected) and fall back to `ReviewHost::get_compare_diff`,
 and when that fails too, to a full review as before. The same-SHA, trivial-files and
-disabled-by-config skips still run before the clone. `auto-review review-once`
+disabled-by-config skips still run before the clone. `auto-review review once`
 reviews through `run_review_job` and gets the same behaviour; its `--dry-run`
 prompt stays on the Forgejo API diff, which has no file limit. The chat
 commands that read the pull request diff have no workspace and stay on

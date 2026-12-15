@@ -2,7 +2,7 @@
 
 ## Why this exists
 
-`auto_review` is published under AGPL-3.0-or-later, but the
+AutoReview is published under AGPL-3.0-or-later, but the
 copyright holder (John Wilger) wants to retain the option to
 relicense the codebase or use it in projects under different
 licensing terms. The AGPL governs how downstream users receive

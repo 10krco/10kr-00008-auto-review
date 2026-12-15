@@ -1,4 +1,4 @@
-# auto_review Architecture
+# AutoReview Architecture
 
 This document is the current architecture projection derived from the ADR event
 stream. It describes the architecture new and updated code should follow. It is
@@ -6,7 +6,7 @@ not a rationale log; historical context and supersession details live in the ADR
 
 ## System shape
 
-`auto_review` is a single-tenant pull-request review bot implemented as a Rust
+AutoReview is a single-tenant pull-request review bot implemented as a Rust
 Cargo workspace of single-purpose crates. Forgejo and GitHub (through a GitHub
 App) are the implemented repository hosts. The review pipeline depends on
 provider-neutral host DTOs and a `ReviewHost` boundary rather than on either
@@ -317,14 +317,14 @@ while `nix develop` provides the pinned tool environment used by the project. Ni
 also remains responsible for production package assembly, embedded OCI/rootfs
 runtime packaging, and NixOS module/service support.
 
-Forgejo PR CI should run focused jobs built around the `just` recipes. CI may use
+GitHub Actions runs focused jobs built around the `just` recipes. CI may use
 Nix to provision tools, but `nix flake check` is not the primary orchestration
 interface for routine checks.
 
 ## Distribution and runtime isolation
 
 The official out-of-the-box Linux distribution artifact is the signed
-`auto-review` binary archive published through Forgejo releases. Release assets
+`auto-review` binary archive published through GitHub Releases. Release assets
 must include checksums, signatures, signing material, SBOM/provenance metadata,
 and verification instructions. Direct binary releases are temporarily Linux
 `x86_64` only until a trusted Linux `aarch64` build and provenance path exists.

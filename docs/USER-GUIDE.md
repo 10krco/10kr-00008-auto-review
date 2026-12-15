@@ -1,14 +1,15 @@
-# User Guide
+# Using AutoReview on pull requests
 
-Audience: developers whose PRs are reviewed by an `auto_review` bot
-on a Forgejo instance. If you're operating the bot, see
-[OPERATIONS.md](./OPERATIONS.md) instead.
+If AutoReview is installed on your repository, ask the bot for help in a
+PR comment with `@auto-review help`. On GitHub, substitute the configured
+App handle. For installation, see the [Quickstart](QUICKSTART.md).
 
 ## What the bot does
 
-When you open or update a pull request, the bot accepts the Forgejo webhook but
-waits for your project's CI workflow to trigger semantic review after its
-configured prerequisites pass. Once review is triggered, the bot:
+On GitHub, opening a non-draft PR or pushing a new commit normally starts
+review automatically. On Forgejo, CI requests review by default. Repositories
+can opt into webhook review on Forgejo. Both hosts support waiting for named
+checks. Once review starts, AutoReview takes these steps.
 
 1. Clones your branch at the head SHA into an isolated workspace.
 2. Gathers review context from the diff, changed-file list, repo
@@ -24,7 +25,7 @@ configured prerequisites pass. Once review is triggered, the bot:
    summary in a review instead.
 
 If the bot asks you to improve the title or description, edit it directly
-on the open, non-draft Forgejo PR. When Forgejo sends the edit webhook,
+on the open, non-draft PR. When GitHub or Forgejo sends the edit webhook,
 the bot rechecks the metadata if it has already reviewed the current commit
 and the repository enables metadata checks. You don't need to comment or
 rerun CI. This check can clear a metadata-only block or flag a new problem.
@@ -33,7 +34,7 @@ In webhook mode, the edit can also trigger the normal follow-up review.
 The status badge `auto_review` on the commit reflects the result:
 **success** = review completed (including summary-only updates), **failure** =
 the bot couldn't complete the review (LLM unhealable, etc.),
-**error** = transport-level failure (Forgejo / workspace).
+**error** = transport-level failure (host API or workspace).
 
 The bot **does not auto-merge or auto-close**. Repository branch protection
 controls whether its review is required for merge.
@@ -261,9 +262,9 @@ appear in the review summary.
 ## Talking to the bot
 
 The bot listens for `@<bot_name>` mentions on the PR conversation.
-The default mention handle is `auto-review`; `auto_review` is still accepted as
-a compatibility alias. Operators can rename the bot, so check the bot's account
-in your Forgejo instance for the exact handle.
+On GitHub, mention the App slug, for example `@my-review-app help`.
+On Forgejo, the default is `@auto-review`, with `@auto_review` accepted as
+a compatibility alias. Operators can override either handle.
 
 | Command | What it does |
 |---------|--------------|
@@ -774,7 +775,7 @@ The bot cannot
 
 - **Run code.** The review runtime no longer executes bundled
   linters or repo-controlled tool configuration. Deterministic
-  linters/tests/builds should run in CI before `auto_review` is
+  linters/tests/builds should run in CI before AutoReview is
   triggered. Findings come from semantic LLM review plus verifier
   checks against the diff and read-only workspace context.
 - **Read credential-like files.** Review and chat replace diff contents
@@ -789,7 +790,7 @@ The bot cannot
   pasted into PR discussions can still reach a model.
 
 If you want the bot to run a *test suite* against your PR, the
-operator needs to wire CI separately — auto_review is a code
+operator needs to wire CI separately — AutoReview is a code
 reviewer, not a test runner.
 
 ## See also

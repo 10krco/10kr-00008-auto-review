@@ -1,6 +1,6 @@
 # Operations Runbook
 
-Day-2 operations for `auto_review` after the [Quickstart](./QUICKSTART.md)
+Day-2 operations for AutoReview after the [Quickstart](./QUICKSTART.md)
 walks you through the first deploy. Audience: the on-call engineer or
 operator running the bot.
 
@@ -18,10 +18,10 @@ keep it healthy.
 | `webhook_payload_failures_total` increasing                  | Forgejo upgraded; payload schema may have shifted      | §2.2    |
 | Reviews failing with `LLM` errors                            | Provider down or model unloaded                        | §3.1    |
 | Reviews failing with `Workspace` errors                      | Disk full / network egress blocked / token revoked     | §3.2    |
-| Bot replies to itself in a chat thread                       | `AR_BOT_LOGIN` mismatch                                | §4.1    |
-| Bot ignores `@<name>` mentions                               | `AR_BOT_NAME` mismatch                                 | §4.1    |
+| Bot replies to itself in a chat thread                       | Check Forgejo `AR_BOT_LOGIN` or GitHub `GITHUB_BOT_LOGIN`                                | §4.1    |
+| Bot ignores `@<name>` mentions                               | Check Forgejo `AR_BOT_NAME` or GitHub `GITHUB_BOT_NAME`                                 | §4.1    |
 | Reviewer host high CPU / memory                              | Too many concurrent reviews / large workspaces          | §5.1    |
-| Same PR reviewed in a loop                                   | Bot self-detection broken; check `AR_BOT_LOGIN`        | §4.1    |
+| Same PR reviewed in a loop                                   | Check the configured bot login for the affected host        | §4.1    |
 
 ---
 
@@ -72,12 +72,12 @@ already wired:
 | Probe       | Path       | Semantics                                                |
 |-------------|------------|----------------------------------------------------------|
 | liveness    | `/healthz` | Process is up. Restart the pod when it fails.            |
-| readiness   | `/readyz`  | Forgejo is reachable. Removes pod from service rotation. |
+| readiness   | `/readyz`  | Every enabled host passes its check. |
 
-`/readyz` caches its check (default 10s) so probes don't hammer
-Forgejo. If Forgejo is briefly unreachable, the pod is taken out of
-the service mesh's rotation but **not** restarted — that's the
-correct k8s semantics for transient downstream failures.
+`/readyz` checks the Forgejo version endpoint and GitHub App authentication
+for the hosts you enabled. A dual-host gateway needs both checks to pass.
+Results are cached for 10 seconds by default. Kubernetes removes an unready
+pod from service rotation while the liveness probe continues independently.
 
 Tune the cache with `AR_READINESS_TTL_SECS` (set to 0 effectively
 disables caching, but typical values are 10-30s).
@@ -124,7 +124,7 @@ jobs:
     needs: [fmt, clippy, test]
     if: ${{ github.event_name == 'pull_request' }}
     steps:
-      - uses: https://github.com/jwilger/auto_review/deploy/forgejo-action@main
+      - uses: https://github.com/10krco/10kr-00008-auto-review/deploy/forgejo-action@main
         with:
           gateway-url: https://reviewer.example.com
           action-token: ${{ secrets.AR_CI_REVIEW_TOKEN }}
@@ -167,16 +167,16 @@ waiting-for-CI/action-triggered lifecycle.
 
 ## 0.4 Project release automation credentials
 
-Maintainers of `10krco/auto_review` configure release credentials in GitHub
+Maintainers of `10krco/10kr-00008-auto-review` configure release credentials in GitHub
 Actions and 1Password, separately from gateway deployment credentials.
 
 1. Register a private GitHub App owned by `10krco` with webhooks disabled and
    repository **Contents** and **Pull requests** permissions set to **Read and write**.
-   Install it on `auto_review` only and leave the repository rulesets in force.
+   Install it on `10kr-00008-auto-review` only and leave the repository rulesets in force.
 2. Set the repository Actions variable `RELEASE_GITHUB_APP_CLIENT_ID` to the
    GitHub App's client ID. Generate an App private key and store the PEM in the
    `10krco` organization Actions secret `RELEASE_GITHUB_APP_PRIVATE_KEY`. Set
-   the secret to **Selected repositories** and select only `auto_review`.
+   the secret to **Selected repositories** and select only `10kr-00008-auto-review`.
 3. After the workflow change lands, confirm that release prepare opens or
    updates a metadata-only PR from current `main` with a verified App commit
    and that normal PR CI starts. Confirm publication on the next
@@ -506,9 +506,13 @@ dispatches reviews.
 
 ## 4. Bot identity
 
-### 4.1 `AR_BOT_LOGIN` and `AR_BOT_NAME`
+### 4.1 Bot identity and mentions
 
-Two separate things:
+On GitHub, check `GITHUB_BOT_LOGIN` (normally `<app-slug>[bot]`) and
+`GITHUB_BOT_NAME` (normally `<app-slug>`). See [App setup](GITHUB.md#2-configure-the-gateway).
+
+On Forgejo, check these settings before restarting the gateway.
+
 - `AR_BOT_LOGIN` — the Forgejo username the bot authenticates as.
   Used for self-loop detection (don't act on the bot's own
   comments).
@@ -532,7 +536,7 @@ lookup, so its Forgejo token needs read access to `GET /api/v1/user`.
 
 ### 4.2 Forgejo capability probe warnings
 
-auto_review reads `GET /api/v1/version` to decide which review-thread
+AutoReview reads `GET /api/v1/version` to decide which review-thread
 features the Forgejo server supports (see
 [Repository host versions](./DEPLOYMENT.md#repository-host-versions)).
 Two warnings mean it fell back to none of them:
@@ -547,7 +551,7 @@ that `curl -s "$FORGEJO_BASE_URL/api/v1/version"` returns
 **`unparseable Forgejo version`.** The server answered with a version
 string that does not start with a numeric major version (for example a
 reverse proxy rewriting the response). This result is cached until
-auto_review restarts. Fix the response, then restart the service.
+AutoReview restarts. Fix the response, then restart the service.
 
 ---
 
@@ -555,7 +559,7 @@ auto_review restarts. Fix the response, then restart the service.
 
 ### 5.1 Runtime review pressure
 
-`auto_review` no longer runs bundled linters during review jobs. CI owns
+AutoReview no longer runs bundled linters during review jobs. CI owns
 deterministic linters, tests, and builds; the gateway handles clone/context
 preparation, semantic LLM review, verification, and posting. Host CPU/memory
 pressure now usually means too many concurrent reviews, large workspaces, or
@@ -681,6 +685,7 @@ Generate a new value (`openssl rand -hex 32`). Update both:
 2. Every Forgejo webhook configured against this gateway. Audit
    them with:
    ```bash
+   export FORGEJO_TOKEN="$AR_FORGEJO_TOKEN"
    auto-review webhook list --owner <O> --repo <R>
    ```
    Then either patch each one in Forgejo's webhook UI, or remove
@@ -892,7 +897,7 @@ for the models used. Set `AR_REVIEW_COST_FOOTER=false` to keep recording
 The gateway shows a short finding ID and reply instructions on each inline
 comment by default. Set `AR_FINDING_FEEDBACK_HINT=false` to hide this line.
 The hidden finding marker remains available on both GitHub and Forgejo.
-This version identifies findings but does not record the disposition of replies.
+Hiding the hint leaves [feedback commands](USER-GUIDE.md#talking-to-the-bot) enabled.
 
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
@@ -1055,7 +1060,7 @@ artifact or host backup. When restoring a version that predates repository
 scoping, follow the [vector cache downgrade steps](#81-symbol-vector-cache)
 before restarting. Restart the gateway and file an issue.
 
-After upgrading **Forgejo** (not auto_review), restart auto_review too: it
+After upgrading **Forgejo** (not AutoReview), restart AutoReview too: it
 keeps the Forgejo version it probed at first use for the life of the process,
 so new review-thread capabilities (for example suggestion blocks on v18) are
 picked up only after a restart.
@@ -1099,7 +1104,7 @@ CSRF and requires a browser session cookie.
 Automatic review-thread reconciliation requires Forgejo 18 or newer and
 uses PAT-based API authentication. If the native API cannot establish which
 of the bot's blocking threads are still open or confirm a resolution,
-`auto_review` requests changes rather than approving. Updating a comment's
+AutoReview requests changes rather than approving. Updating a comment's
 text or resolving it in the web UI is not a substitute for API confirmation.
 On older instances, use the web UI for manual resolution and upgrade Forgejo
 to enable automatic approval with thread verification.

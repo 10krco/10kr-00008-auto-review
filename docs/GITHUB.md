@@ -2,9 +2,9 @@
 
 The gateway service reviews GitHub pull requests through a **GitHub App**. It
 can serve GitHub alone, or GitHub alongside Forgejo from the same process.
-Review behavior, chat commands, repo config (`.auto_review.yaml`), learnings,
-and review history are the same as on Forgejo; only the repository-host adapter
-differs.
+Both hosts share repository configuration (`.auto_review.yaml`), chat commands,
+learnings and review history. GitHub starts reviews from App events by default.
+Forgejo defaults to a CI callback.
 
 ```text
 GitHub App webhook ──> POST /webhooks/github ──> chat commands
@@ -53,7 +53,7 @@ After creating the App, note its **App ID** and generate a **private key**
 ### Enable thread resolution on an existing App
 
 If the App already has **Contents: Read & write** and the installation has
-accepted that grant, no permissions change is needed. Upgrade auto_review to
+accepted that grant, no permissions change is needed. Upgrade AutoReview to
 use the grant for thread resolution; older versions used a **Contents: read**
 token even when the App had write access.
 
@@ -71,7 +71,7 @@ If the grant is missing or has not been accepted:
 [GitHub treats resolving a review thread as a merge-level operation][resolve-permission].
 The App-level grant is broader than thread resolution: **Contents: write** can
 also modify repository contents. Limit the installation to repositories you
-intend to grant that access to. auto_review still requests **Contents: read**
+intend to grant that access to. AutoReview still requests **Contents: read**
 for normal review and uses a separate, single-repository **Contents: write**
 token for the native `resolveReviewThread` mutation. For an addressed finding,
 it first uses that same token to check `viewerCanResolve` on the identified
@@ -83,7 +83,7 @@ for `could not confirm bot thread resolution`. If the token request was denied
 or `ResolveThread` returned `FORBIDDEN`, verify the installation accepted the
 permissions above before asking for another review. The logs distinguish those
 failures from `could not inventory bot review threads` and `could not recheck
-bot review threads before approval`. auto_review does not approve while
+bot review threads before approval`. AutoReview does not approve while
 resolution remains unverified.
 
 [app-permissions]: https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration#changing-the-permissions-of-a-github-app
