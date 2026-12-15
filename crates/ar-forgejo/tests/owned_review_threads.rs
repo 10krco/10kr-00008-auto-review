@@ -250,6 +250,83 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "require the complete conversation")]
+    async fn thread_order_uses_utc_seconds_then_comment_ids_across_calendar_boundaries() {
+        for (previous, today) in [
+            ("1900-02-28", "1900-03-01"),
+            ("2000-02-29", "2000-03-01"),
+            ("2024-02-29", "2024-03-01"),
+            ("1900-12-31", "1901-01-01"),
+            ("2000-12-31", "2001-01-01"),
+            ("2024-12-31", "2025-01-01"),
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "1")
+                    .set_body_json(json!([{"id":1, "comments_count":4}])),
+            )
+            .await;
+            // IDs 10, 11 and 12 denote the same instant. The smallest ID is one second later.
+            let mut rows = Vec::new();
+            for (id, time, body) in [
+                (9, format!("{today}T00:01:00Z"), "later"),
+                (12, format!("{today}T23:59:59+23:59"), "east"),
+                (11, format!("{previous}T00:01:59-23:59"), "west"),
+            ] {
+                let mut reply = comment(1, id, 51, 8, &time);
+                reply["body"] = json!(body);
+                rows.push(reply);
+            }
+            rows.push(comment(1, 10, 42, 8, &format!("{today}T00:00:59Z")));
+            review_comments(&server, 1, json!(rows)).await;
+
+            let threads = client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await
+                .expect("valid calendar boundary");
+            assert_eq!(threads.len(), 1, "{today}");
+            assert_eq!(threads[0].id, "10", "{today}");
+            assert_eq!(threads[0].replies, ["west", "east", "later"], "{today}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_comment_timestamps_fail_the_whole_inventory() {
+        for time in [
+            "0000-01-01T00:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-01-00T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T00:60:00Z",
+            "2024-01-01T00:00:60Z",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00-00:60",
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "1")
+                    .set_body_json(json!([{"id":1, "comments_count":2}])),
+            )
+            .await;
+            review_comments(&server, 1, json!([root(), comment(1, 11, 51, 9, time)])).await;
+            let inventory = client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await;
+            assert!(inventory.is_err(), "accepted {time}");
+        }
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::expect_used,
         reason = "require a verified inventory before asserting roots"
