@@ -571,7 +571,9 @@ or `inconclusive:`. Requiring it on GitHub cannot enforce that policy.
 Remove the requirement before renaming, disabling or deleting a check.
 Off and skipped checks publish no status, which can leave a required check
 waiting. If a status write fails, the review still completes and the
-service logs a warning.
+service logs a warning. On a rerun of the same commit, a failed write can
+leave an earlier success visible. Check the latest review and rerun it
+once status updates work again.
 
 ### Review profiles
 

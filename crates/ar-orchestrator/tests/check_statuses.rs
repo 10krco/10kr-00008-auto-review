@@ -131,9 +131,15 @@ pre_merge_checks:
             .map(|request| request.body_json().expect("status"))
             .collect();
         assert_eq!(statuses.len(), 8, "{statuses:?}");
+        // On a same-head rerun the previous check results can still be green.
+        // Keep the aggregate pending until all new results have been attempted.
+        let pending = statuses.first().expect("initial status");
+        let complete = statuses.last().expect("final status");
+        assert_eq!(pending["context"], "auto_review");
+        assert_eq!(pending["state"], "pending");
+        assert_eq!(complete["context"], "auto_review");
+        assert_eq!(complete["state"], "success");
         for (context, state, prefix) in [
-            ("auto_review", "pending", ""),
-            ("auto_review", "success", ""),
             ("auto_review/check/first", "success", ""),
             ("auto_review/check/docs", "failure", ""),
             ("auto_review/check/tests", "error", "could not evaluate"),

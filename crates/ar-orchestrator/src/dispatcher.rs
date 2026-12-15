@@ -1243,6 +1243,10 @@ async fn run_review_input(
                 findings_count: outcome.findings_count,
                 verifier_dropped: outcome.verifier_dropped,
             });
+            // Keep the aggregate pending while replacing prior results on a same-head rerun.
+            for status in &outcome.check_statuses {
+                post_status(forgejo, &job, status).await;
+            }
             CommitStatus {
                 state: CommitStatusState::Success,
                 target_url: String::new(),
@@ -1267,9 +1271,6 @@ async fn run_review_input(
     // Best-effort: a record failure just means the next review
     // will be a full one (same effective behaviour).
     if let Ok(outcome) = result.as_ref() {
-        for status in &outcome.check_statuses {
-            post_status(forgejo, &job, status).await;
-        }
         if let Some(store) = findings {
             findings::record(
                 store,
