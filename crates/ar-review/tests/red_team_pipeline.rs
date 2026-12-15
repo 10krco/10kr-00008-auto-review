@@ -7651,7 +7651,7 @@ async fn custom_check_spend_keeps_exhausted_review_partial() {
     reason = "public timeout and concurrency behavior"
 )]
 async fn custom_checks_time_out_in_waves_of_four() {
-    let checks = (u8::MIN..8)
+    let checks = (u8::MIN..10)
         .map(|index| format!("{{name: rule-{index}, mode: error, instructions: Require docs}}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -7662,10 +7662,10 @@ async fn custom_checks_time_out_in_waves_of_four() {
     };
     let started = Instant::now();
     let (host, _, _, _) = submit_to(fixture, &yaml, vec![]).await;
-    assert_eq!(started.elapsed().as_secs(), 120);
+    assert_eq!(started.elapsed().as_secs(), 180);
     assert_eq!(
         host.summary().matches("| error | inconclusive |").count(),
-        8
+        10
     );
 }
 
@@ -7739,6 +7739,10 @@ pre_merge_checks:
     assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
     assert!(body.contains("Needs human review"), "{body}");
     assert!(body.contains("Invalid pre_merge_checks"), "{body}");
+    assert!(
+        body.contains("`auto-review config validate --strict .auto_review.yaml`"),
+        "{body}"
+    );
     assert_eq!(outcome.publication.pre_merge_checks.len(), 0);
     assert_eq!(cheap.call_count(), 0);
 }
