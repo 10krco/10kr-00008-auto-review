@@ -483,35 +483,20 @@ fn sanitize_oci_setup_detail(detail: &str) -> String {
 }
 
 /// Redact secret path suffixes from an OCI setup diagnostic.
-#[expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    clippy::string_slice,
-    reason = "Offsets stay within the string and slices end at ASCII delimiters or the string boundary"
-)]
 fn redact_run_secrets_path_suffix(detail: &str) -> String {
     const SECRET_PATH_PREFIX: &str = "/run/secrets/";
     let mut sanitized = String::with_capacity(detail.len());
-    let mut cursor = 0;
+    let mut remaining = detail;
 
-    while let Some(relative_start) = detail[cursor..].find(SECRET_PATH_PREFIX) {
-        let start = cursor + relative_start;
-        sanitized.push_str(&detail[cursor..start]);
-
-        let mut end = start + SECRET_PATH_PREFIX.len();
-        while end < detail.len() {
-            let byte = detail.as_bytes()[end];
-            if byte.is_ascii_whitespace() || matches!(byte, b';' | b',' | b')' | b']' | b'}') {
-                break;
-            }
-            end += 1;
-        }
-
+    while let Some((context, suffix)) = remaining.split_once(SECRET_PATH_PREFIX) {
+        sanitized.push_str(context);
         sanitized.push_str("[redacted]");
-        cursor = end;
+        remaining = suffix.trim_start_matches(|ch: char| {
+            !ch.is_ascii_whitespace() && !matches!(ch, ';' | ',' | ')' | ']' | '}')
+        });
     }
 
-    sanitized.push_str(&detail[cursor..]);
+    sanitized.push_str(remaining);
     sanitized
 }
 
@@ -4311,6 +4296,19 @@ mod tests {
             !staged_bundle.exists() && !staged_bundle.join("config.json").exists(),
             "failed staged OCI config write must remove any partial secret-bearing config.json"
         );
+    }
+
+    #[test]
+    fn oci_setup_display_preserves_delimiters_between_redacted_paths() {
+        for delimiter in [' ', '\t', '\n', '\r', '\x0c', ';', ',', ')', ']', '}'] {
+            let diagnostic = OciSetupDiagnostic::new(format!(
+                "échec: /run/secrets/clé\u{a0}privée{delimiter}/run/secrets/二"
+            ));
+            assert_eq!(
+                diagnostic.to_string(),
+                format!("échec: [redacted]{delimiter}[redacted]")
+            );
+        }
     }
 
     #[test]
