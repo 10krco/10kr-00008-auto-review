@@ -54,7 +54,16 @@ pub async fn record(
             message_excerpt: item.message_excerpt.clone(),
         })
         .collect();
-    if let Err(err) = store.record_findings(&run, &posted).await {
+    let embeddings = outcome
+        .posted
+        .iter()
+        .map(|item| item.embedding.clone())
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if let Err(err) = store
+        .record_embedded_findings(&run, &posted, &embeddings)
+        .await
+    {
         tracing::warn!(error = %err, provider, review_id = run.review_id, "failed to record review findings");
         return;
     }

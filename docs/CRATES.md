@@ -88,6 +88,30 @@ the filtered changed paths. `ar-prompts` fences and budgets the YAML
 guidelines first and each selected file in order. Debug logs record
 the source disposition and fetched revision.
 
+## Posted findings
+
+With an embedding tier, `ar-review` batches the posted inline findings once
+per review. Each input combines the category and full message as
+`<category>: <message>`. Mapping adds no file or line metadata.
+`ar-orchestrator` persists the optional vectors from `PostedFinding` alongside
+the run. A missing tier or failed batch leaves the findings unembedded.
+
+In `ar-index`, `FindingStore::dismissal_neighbours` ranks the newest 5,000
+findings within a provider, owner and repository by cosine similarity.
+Within that window, only addressed, won’t-fix and incorrect outcomes younger
+than the age limit with a matching model and dimension qualify. SQLite uses
+a repository and posting-time index. DynamoDB uses a reverse Query over
+`RECENT#` items in the repository partition. Each posting stores its optional
+embedding there. Updates and purges maintain the outcome in the same transaction
+as the finding marker. Existing unembedded findings need no backfill.
+The query does not suppress review comments.
+
+For a shared DynamoDB table, drain older readers and writers before deploying
+this version, including feedback handlers and purge jobs. The new reader accepts
+legacy runs. Earlier readers cannot decode the added run metadata, and earlier
+writers cannot maintain the chronological index. After new postings, use a
+reader and writer that support this format for any rollback.
+
 ## `ar-review` local pull-request diff
 
 `prepare_workspace_from_clone_url(clone_url, head_sha, base_sha,

@@ -16,10 +16,12 @@ use crate::threads::{comparison_footer, stamp_comparison, ThreadStatus};
 
 use crate::workspace_tools::{check_relative_path, has_evidence_line};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
+use ar_index::findings::FindingEmbedding;
 use ar_prompts::markdown::{append_suggestion, escape_fences};
 use ar_prompts::validate::{shorten_message, shorten_title};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
+use core::mem::take;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -102,13 +104,15 @@ impl<'review> Posting<'review> {
 }
 
 /// One inline finding in the order submitted to the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct PostedFinding {
     /// Model classification.
     pub category: ar_prompts::FindingCategory,
     /// Host comment identifier when readback matched this finding.
     pub comment_id: Option<u64>,
+    /// Model input and vector when the optional batch succeeded.
+    pub embedding: Option<FindingEmbedding>,
     /// Versioned code fingerprint.
     pub fp_anchor: String,
     /// Versioned description fingerprint.
@@ -136,6 +140,8 @@ pub struct MappedFindings {
     counts: Counts,
     /// Candidates collapsed by exact message and anchor.
     duplicates: usize,
+    /// Full messages for the embedding tier, in inline submission order.
+    embed_texts: Vec<String>,
     /// Byte position of the end of each complete finding.
     ends: Vec<(usize, ReviewSeverity, FindingCategory)>,
     /// End of the optional leading details block, relative to sections.
@@ -199,6 +205,11 @@ impl MappedFindings {
         publication.suppressed_by_category = suppressed.by_category();
         self.counts.open = open;
         self.counts.addressed = publication.addressed;
+    }
+
+    /// Consume the full messages in the same order as the posted comments.
+    pub(crate) fn take_embedding_texts(&mut self) -> Vec<String> {
+        take(&mut self.embed_texts)
     }
 }
 
@@ -305,6 +316,7 @@ fn stamp(
     PostedFinding {
         category: finding.category,
         comment_id: None,
+        embedding: None,
         fp_anchor: anchor,
         fp_text: text,
         id,
@@ -635,6 +647,11 @@ fn inline_comments<'finding>(
         if labels.uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
         }
+        mapped.embed_texts.push(format!(
+            "{}: {}",
+            finding.category.as_str(),
+            finding.message
+        ));
         mapped.posted.push(stamp(
             &mut comment,
             finding,

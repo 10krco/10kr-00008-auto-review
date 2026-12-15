@@ -1,9 +1,7 @@
 //! SQLite-backed [`LearningsStore`] for persistent storage of
 //! repo-specific guidance across gateway restarts.
 //!
-//! Embeddings are stored as raw `f32` byte slices (host byte order —
-//! the database file isn't expected to be portable across endianness;
-//! all known production hosts are little-endian). Cosine similarity
+//! Embeddings are stored as little-endian `f32` byte slices. Cosine similarity
 //! is computed in Rust over a full table scan; for the tens-to-low-
 //! thousands of rows a typical repo accumulates this is fine. A
 //! `LanceDB` backing for ANN search at higher scale is still pending.
@@ -294,7 +292,8 @@ async fn backfill_legacy_scopes(pool: &Pool<Sqlite>) -> Result<(), LearningsErro
     reason = "stored embedding BLOBs are little-endian f32; reading them any other way would \
               misdecode existing databases"
 )]
-fn bytes_to_vec_f32(bytes: &[u8]) -> Vec<f32> {
+#[expect(clippy::pub_with_shorthand, reason = "crate-internal embedding codec")]
+pub(crate) fn bytes_to_vec_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
         .0
@@ -373,7 +372,8 @@ fn source_to_str(source: LearningSource) -> &'static str {
     reason = "stored embedding BLOBs are little-endian f32; writing them any other way would \
               make existing databases unreadable"
 )]
-fn vec_f32_to_bytes(values: &[f32]) -> Vec<u8> {
+#[expect(clippy::pub_with_shorthand, reason = "crate-internal embedding codec")]
+pub(crate) fn vec_f32_to_bytes(values: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 4);
     for value in values {
         out.extend_from_slice(&value.to_le_bytes());

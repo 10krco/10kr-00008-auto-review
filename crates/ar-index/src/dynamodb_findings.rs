@@ -5,26 +5,44 @@
     reason = "Destructure borrowed enum variants without ref bindings, which clippy::ref_patterns forbids"
 )]
 use crate::findings::{
-    Evaluation, EvaluationSource, Feedback, FeedbackVerb, Finding, FindingKey, FindingPr,
-    FindingStore, ReviewRun, StoredFinding, Verdict,
+    rank, validate_embeddings, Candidate, Evaluation, EvaluationSource, Feedback, FeedbackVerb,
+    Finding, FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+    Verdict, FINDING_WINDOW,
 };
 
+use crate::sqlite_learnings::vec_f32_to_bytes;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::fmt::Debug;
+use core::mem::size_of_val;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::Error;
 
-/// Eight full-size items leave room for control keys under the 4 MiB limit.
-const BATCH: usize = 8;
+/// Four markers, four chronological items and one run at 400 KiB each
+/// leave over 400 KiB for small control and retention keys under 4 MiB.
+const BATCH: usize = 4;
+
+/// Chronological item on a reverse query page. The outcome is the payload.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "transport implementations supply all attributes"
+)]
+pub struct Recent {
+    pub embedding: Option<Vec<u8>>,
+    pub embedding_model: Option<String>,
+    pub outcome: String,
+    pub sk: String,
+}
 
 /// Compare-and-swap for a single table item. Missing payload denotes absence.
 #[non_exhaustive]
 pub struct Change {
     pub after: Option<String>,
     pub before: Option<String>,
+    /// Only present on a new chronological item, never repeated on outcome edits.
+    pub embedding: Option<FindingEmbedding>,
     pub pk: String,
     pub sk: String,
 }
@@ -39,6 +57,15 @@ pub trait DynamoDbFindingStoreClient: Send + Sync {
         pk: &str,
         prefix: &str,
     ) -> Result<BTreeMap<String, String>, Error>;
+    /// One strongly consistent page of the newest repository postings and run headers.
+    async fn recent(
+        &self,
+        table: &str,
+        pk: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Recent>, Option<String>), Error>;
+
     /// Commit all changes together. Return false for a failed comparison.
     async fn write(&self, table: &str, changes: Vec<Change>) -> Result<bool, Error>;
 }
@@ -54,8 +81,14 @@ pub struct DynamoDbFindingStore {
 /// A posted finding with the state needed to adjudicate concurrent updates.
 #[derive(Serialize, Deserialize)]
 struct Posting {
+    /// Transient input for the initial write. Vectors are never serialized into marker JSON.
+    #[serde(skip)]
+    embedding: Option<FindingEmbedding>,
     /// Position within the posted review.
     position: usize,
+    /// Absent on markers written before the chronological index existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recent_key: Option<String>,
     /// Public projection of this posting.
     row: StoredFinding,
     /// Reserved heads, optionally with a cached judgment.
@@ -74,7 +107,11 @@ enum Item {
     /// Revision serializing run registration, evaluations, reservations and purge.
     Revision(u64, Option<Observation>),
     /// Metadata for every posted review, including empty ones.
-    Run(ReviewRun, Phase),
+    Run(
+        ReviewRun,
+        Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")] Option<String>,
+    ),
 }
 
 /// A single atomic registration covers every run published by this revision.
@@ -216,6 +253,49 @@ impl FindingStore for DynamoDbFindingStore {
         .await
     }
     #[inline]
+    async fn dismissal_neighbours(
+        &self,
+        provider: &str,
+        owner: &str,
+        repo: &str,
+        query: &[f32],
+        model: &str,
+        min_similarity: f32,
+        max_age: i64,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, u64, String, f32)>, Error> {
+        let pk = format!("REPO#{provider}#{owner}/{repo}");
+        let mut candidates = Vec::new();
+        let mut cursor = None;
+        let mut hidden = None;
+        let mut remaining = FINDING_WINDOW;
+        loop {
+            let (page, next) = self
+                .client
+                .recent(&self.table, &pk, cursor.as_deref(), remaining)
+                .await?;
+            for item in page {
+                if let Some(candidate) = candidate(item, &mut hidden, &mut remaining)? {
+                    candidates.push(candidate);
+                }
+            }
+            if next.is_none() || remaining == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(rank(
+            candidates,
+            query,
+            model,
+            min_similarity,
+            max_age,
+            now,
+            limit,
+        ))
+    }
+    #[inline]
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, Error> {
         Ok(ordered(&decode(&self.snapshot(pr).await?)?))
     }
@@ -238,7 +318,7 @@ impl FindingStore for DynamoDbFindingStore {
             else {
                 continue;
             };
-            let Item::Run(run, phase) = serde_json::from_str(&payload).map_err(invalid)? else {
+            let Item::Run(run, phase, _) = serde_json::from_str(&payload).map_err(invalid)? else {
                 return Err(invalid(()));
             };
             if run.posted_at >= cutoff && phase != Phase::Deleting {
@@ -299,6 +379,110 @@ impl FindingStore for DynamoDbFindingStore {
     }
 
     #[inline]
+    async fn record_embedded_findings(
+        &self,
+        run: &ReviewRun,
+        findings: &[Finding],
+        embeddings: &[FindingEmbedding],
+    ) -> Result<(), Error> {
+        validate_embeddings(findings, embeddings)?;
+        let base = prefix(&run.pr);
+        let Some(review_id) = run.review_id else {
+            if !findings.is_empty() {
+                return Err(invalid(()));
+            }
+            return self
+                .edit(&run.pr, None, |rows| {
+                    let version = revision(rows, &run.pr).0.saturating_add(1);
+                    rows.insert(
+                        format!("{base}RUN#summary#{version}"),
+                        Item::Run(run.clone(), Phase::Published(version), None),
+                    );
+                    Ok(())
+                })
+                .await;
+        };
+        let run_key = format!("{base}RUN#{review_id}");
+        // Keep every posting even if optional provider data would exceed
+        // DynamoDB's 400 KiB item limit. Reserve 2 KiB + 1 KiB for both
+        // keys and another KiB for attribute names and any future outcome.
+        // Decide before staging so all batches use the same retry identity.
+        let accepted = if embeddings.iter().any(|entry| {
+            entry
+                .embed_text
+                .len()
+                .saturating_add(entry.embedding_model.len())
+                .saturating_add(size_of_val(entry.embedding.as_slice()))
+                > 396 * 1024
+        }) {
+            tracing::warn!(
+                "DynamoDB finding embedding too large, recording review without vectors"
+            );
+            &[]
+        } else {
+            embeddings
+        };
+        let digest = upload_digest(run, findings, accepted)?;
+        let mut started = false;
+        loop {
+            let done = self
+                .edit(&run.pr, None, |rows| {
+                    // A retention pass can remove a staging run between
+                    // batches. Only the current run knows its saved position.
+                    let start = match rows.get(&run_key) {
+                        Some(Item::Run(_, Phase::Published(_), _)) => return Ok(true),
+                        Some(Item::Run(_, Phase::Staging(previous, count), _)) => {
+                            if *previous != digest {
+                                return Err(Error::Protocol(
+                                    "mismatched DynamoDB review retry".into(),
+                                ));
+                            }
+                            *count
+                        }
+                        Some(Item::Run(_, Phase::Deleting, _)) => {
+                            return Err(Error::Protocol("review retention in progress".into()))
+                        }
+                        None if !started => 0,
+                        _ => return Err(Error::Protocol("run purged during upload".into())),
+                    };
+                    let end = start.saturating_add(BATCH).min(findings.len());
+                    let batch = findings.get(start..end).ok_or_else(|| invalid(()))?;
+                    for (offset, finding) in batch.iter().enumerate() {
+                        let position = start.saturating_add(offset);
+                        let sk = format!("{base}FINDING#{}", finding.finding_id);
+                        let Item::Findings(group) =
+                            rows.entry(sk).or_insert_with(|| Item::Findings(Vec::new()))
+                        else {
+                            return Err(invalid(()));
+                        };
+                        if !group.iter().any(|entry| entry.row.review_id == review_id) {
+                            group.push(pending(
+                                run,
+                                review_id,
+                                finding,
+                                position,
+                                accepted.get(position),
+                            ));
+                        }
+                    }
+                    let phase = if end == findings.len() {
+                        Phase::Published(revision(rows, &run.pr).0.saturating_add(1))
+                    } else {
+                        Phase::Staging(digest, end)
+                    };
+                    let header = (!findings.is_empty())
+                        .then(|| format!("{}RUN", recent_prefix(run, review_id)));
+                    rows.insert(run_key.clone(), Item::Run(run.clone(), phase, header));
+                    Ok(end == findings.len())
+                })
+                .await?;
+            if done {
+                return Ok(());
+            }
+            started = true;
+        }
+    }
+    #[inline]
     async fn record_feedback(&self, key: &FindingKey, feedback: &Feedback) -> Result<bool, Error> {
         let pr = &key.pr;
         let sk = format!(
@@ -339,78 +523,6 @@ impl FindingStore for DynamoDbFindingStore {
             Ok(true)
         })
         .await
-    }
-    #[inline]
-    async fn record_findings(&self, run: &ReviewRun, findings: &[Finding]) -> Result<(), Error> {
-        let base = prefix(&run.pr);
-        let Some(review_id) = run.review_id else {
-            if !findings.is_empty() {
-                return Err(invalid(()));
-            }
-            return self
-                .edit(&run.pr, None, |rows| {
-                    let version = revision(rows, &run.pr).0.saturating_add(1);
-                    rows.insert(
-                        format!("{base}RUN#summary#{version}"),
-                        Item::Run(run.clone(), Phase::Published(version)),
-                    );
-                    Ok(())
-                })
-                .await;
-        };
-        let run_key = format!("{base}RUN#{review_id}");
-        let digest: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&(run, findings)).map_err(invalid)?).into();
-        let mut started = false;
-        loop {
-            let done = self
-                .edit(&run.pr, None, |rows| {
-                    // A retention pass can remove a staging run between
-                    // batches. Only the current run knows its saved position.
-                    let start = match rows.get(&run_key) {
-                        Some(Item::Run(_, Phase::Published(_))) => return Ok(true),
-                        Some(Item::Run(_, Phase::Staging(previous, count))) => {
-                            if *previous != digest {
-                                return Err(Error::Protocol(
-                                    "mismatched DynamoDB review retry".into(),
-                                ));
-                            }
-                            *count
-                        }
-                        Some(Item::Run(_, Phase::Deleting)) => {
-                            return Err(Error::Protocol("review retention in progress".into()))
-                        }
-                        None if !started => 0,
-                        _ => return Err(Error::Protocol("run purged during upload".into())),
-                    };
-                    let end = start.saturating_add(BATCH).min(findings.len());
-                    let batch = findings.get(start..end).ok_or_else(|| invalid(()))?;
-                    for (offset, finding) in batch.iter().enumerate() {
-                        let position = start.saturating_add(offset);
-                        let sk = format!("{base}FINDING#{}", finding.finding_id);
-                        let Item::Findings(group) =
-                            rows.entry(sk).or_insert_with(|| Item::Findings(Vec::new()))
-                        else {
-                            return Err(invalid(()));
-                        };
-                        if !group.iter().any(|entry| entry.row.review_id == review_id) {
-                            group.push(pending(run, review_id, finding, position));
-                        }
-                    }
-                    let phase = if end == findings.len() {
-                        Phase::Published(revision(rows, &run.pr).0.saturating_add(1))
-                    } else {
-                        Phase::Staging(digest, end)
-                    };
-                    rows.insert(run_key.clone(), Item::Run(run.clone(), phase));
-                    Ok(end == findings.len())
-                })
-                .await?;
-            if done {
-                return Ok(());
-            }
-            started = true;
-        }
     }
     #[inline]
     async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, Error> {
@@ -539,7 +651,7 @@ fn decode(items: &BTreeMap<String, String>) -> Result<Rows, Error> {
 fn published(rows: &Rows, pr: &FindingPr, id: u64) -> bool {
     matches!(
         rows.get(&format!("{}RUN#{id}", prefix(pr))),
-        Some(Item::Run(_, Phase::Published(_)))
+        Some(Item::Run(_, Phase::Published(_), _))
     )
 }
 
@@ -570,7 +682,7 @@ fn ordered(rows: &Rows) -> Vec<StoredFinding> {
                     }
                     if let Some((state, through)) = current.prior.get(head) {
                         if matches!(rows.get(&format!("{}RUN#{}", prefix(&row.pr), row.review_id)),
-                            Some(Item::Run(_, Phase::Published(version))) if version <= through)
+                            Some(Item::Run(_, Phase::Published(version), _)) if version <= through)
                         {
                             row.pr_state_at_eval = Some(state.clone());
                         }
@@ -641,9 +753,16 @@ fn diff(
         if before.as_ref() == Some(&after) {
             continue;
         }
-        if let (None, Item::Run(run, _)) = (before.as_ref(), value) {
+        let previous = before
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(invalid)?;
+        project(&pk, previous.as_ref(), Some(value), &mut changes);
+        if let (None, Item::Run(run, _, _)) = (before.as_ref(), value) {
             let (index_sk, data) = retention_index(run, sk)?;
             changes.push(Change {
+                embedding: None,
                 pk: "RUNS".into(),
                 sk: index_sk,
                 before: None,
@@ -651,6 +770,7 @@ fn diff(
             });
         }
         changes.push(Change {
+            embedding: None,
             pk: pk.clone(),
             sk: sk.clone(),
             before,
@@ -658,9 +778,12 @@ fn diff(
         });
     }
     for (sk, before) in old {
-        if let Item::Run(run, _) = serde_json::from_str(&before).map_err(invalid)? {
+        let previous = serde_json::from_str(&before).map_err(invalid)?;
+        project(&pk, Some(&previous), None, &mut changes);
+        if let Item::Run(run, _, _) = previous {
             let (index_sk, data) = retention_index(&run, &sk)?;
             changes.push(Change {
+                embedding: None,
                 pk: "RUNS".into(),
                 sk: index_sk,
                 before: Some(data),
@@ -668,6 +791,7 @@ fn diff(
             });
         }
         changes.push(Change {
+            embedding: None,
             pk: pk.clone(),
             sk,
             before: Some(before),
@@ -678,8 +802,20 @@ fn diff(
 }
 
 /// Start a new posting without inheriting an earlier review's feedback.
-fn pending(run: &ReviewRun, review_id: u64, finding: &Finding, position: usize) -> Posting {
+fn pending(
+    run: &ReviewRun,
+    review_id: u64,
+    finding: &Finding,
+    position: usize,
+    embedding: Option<&FindingEmbedding>,
+) -> Posting {
     Posting {
+        embedding: embedding.cloned(),
+        recent_key: Some(format!(
+            "{}F{}",
+            recent_prefix(run, review_id),
+            finding.finding_id
+        )),
         position,
         winner: None,
         slots: BTreeMap::new(),
@@ -784,7 +920,7 @@ fn revision<'rows>(rows: &'rows Rows, pr: &FindingPr) -> (u64, Option<&'rows Obs
 
 /// Don't apply an older evaluation to newly published findings.
 fn observation<'rows>(rows: &'rows Rows, pr: &FindingPr, id: u64) -> Option<&'rows Observation> {
-    let Some(Item::Run(_, Phase::Published(version))) =
+    let Some(Item::Run(_, Phase::Published(version), _)) =
         rows.get(&format!("{}RUN#{id}", prefix(pr)))
     else {
         return None;
@@ -844,7 +980,7 @@ fn observe(rows: &mut Rows, pr: &FindingPr, requested_head: &str, requested_stat
 /// Hide a run in the first transaction. Retain its index until the last
 /// batch so a later purge resumes even after an interrupted invocation.
 fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, Error> {
-    let Some(Item::Run(run, phase)) = rows.get_mut(sk) else {
+    let Some(Item::Run(run, phase, _)) = rows.get_mut(sk) else {
         return Ok(Some(false));
     };
     if run.posted_at >= cutoff && *phase != Phase::Deleting {
@@ -871,7 +1007,7 @@ fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, E
                 count = count.saturating_add(usize::from(replies.remove(&id).is_some()));
                 !replies.is_empty()
             }
-            Item::Run(_, _) | Item::Revision(_, _) => true,
+            Item::Run(_, _, _) | Item::Revision(_, _) => true,
         }
     });
     if count >= BATCH {
@@ -879,4 +1015,130 @@ fn purge_batch(rows: &mut Rows, sk: &str, cutoff: i64) -> Result<Option<bool>, E
     }
     rows.remove(sk).ok_or_else(|| invalid(()))?;
     Ok(Some(true))
+}
+
+/// Run headers sort before their markers in descending order, even across pages.
+fn candidate(
+    item: Recent,
+    hidden: &mut Option<(i64, u64, u64)>,
+    remaining: &mut usize,
+) -> Result<Option<Candidate>, Error> {
+    let mut parts = item.sk.splitn(5, '#');
+    if parts.next() != Some("RECENT") {
+        return Err(invalid(()));
+    }
+    let mut number = || {
+        parts
+            .next()
+            .ok_or_else(|| invalid(()))?
+            .parse::<u64>()
+            .map_err(invalid)
+    };
+    let posted_at = i64::MIN
+        .checked_add_unsigned(number()?)
+        .ok_or_else(|| invalid(()))?;
+    let pr_number = number()?;
+    let run = (posted_at, pr_number, number()?);
+    let suffix = parts.next().ok_or_else(|| invalid(()))?;
+    if suffix == "RUN" {
+        *hidden = (item.outcome != "published").then_some(run);
+        return Ok(None);
+    }
+    // Budget postings before filtering. A staged upload can span many pages.
+    *remaining = remaining.saturating_sub(1);
+    if *hidden == Some(run) {
+        return Ok(None);
+    }
+    Ok(Some(Candidate {
+        finding_id: suffix.strip_prefix('F').ok_or_else(|| invalid(()))?.into(),
+        pr_number,
+        posted_at,
+        outcome: item.outcome,
+        embedding_model: item.embedding_model,
+        embedding: item.embedding,
+    }))
+}
+
+/// An unsigned offset and fixed widths preserve the SQL ordering, including
+/// timestamps before 1970. RUN sorts before F... on a descending query.
+fn recent_prefix(run: &ReviewRun, review_id: u64) -> String {
+    format!(
+        "RECENT#{:020}#{:020}#{review_id:020}#",
+        run.posted_at.abs_diff(i64::MIN),
+        run.pr.pr_number
+    )
+}
+
+/// Only project the outcome. Identity lives in the sort key, while the
+/// marker remains authoritative for all decisions, comparisons and feedback.
+fn projections(item: Option<&Item>) -> BTreeMap<&str, (&str, Option<&FindingEmbedding>)> {
+    match item {
+        Some(Item::Findings(postings)) => postings
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.recent_key.as_deref()?,
+                    (entry.row.outcome.as_str(), entry.embedding.as_ref()),
+                ))
+            })
+            .collect(),
+        Some(Item::Run(_, phase, Some(key))) => {
+            let status = match phase {
+                Phase::Published(_) => "published",
+                Phase::Staging(_, _) => "staging",
+                Phase::Deleting => "deleting",
+            };
+            BTreeMap::from([(key.as_str(), (status, None))])
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Derive both sides from the conditional marker or run edit. This handles
+/// every outcome writer, repeated markers and partial removal in one place.
+fn project(pk: &str, old: Option<&Item>, new: Option<&Item>, changes: &mut Vec<Change>) {
+    let mut previous = projections(old);
+    for (key, (outcome, embedding)) in projections(new) {
+        let before = previous.remove(key).map(|value| value.0);
+        if before != Some(outcome) {
+            changes.push(Change {
+                pk: pk.into(),
+                sk: key.into(),
+                before: before.map(String::from),
+                after: Some(outcome.into()),
+                embedding: embedding.cloned(),
+            });
+        }
+    }
+    for (key, (outcome, _)) in previous {
+        changes.push(Change {
+            pk: pk.into(),
+            sk: key.into(),
+            before: Some(outcome.into()),
+            after: None,
+            embedding: None,
+        });
+    }
+}
+
+/// Keep the original digest for unembedded uploads. Fixed-size digests separate
+/// fields and postings so retries must carry the same ordered batch.
+fn upload_digest(
+    run: &ReviewRun,
+    findings: &[Finding],
+    embeddings: &[FindingEmbedding],
+) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(run, findings)).map_err(invalid)?);
+    for entry in embeddings {
+        let bytes = vec_f32_to_bytes(&entry.embedding);
+        for field in [
+            entry.embed_text.as_bytes(),
+            entry.embedding_model.as_bytes(),
+            bytes.as_slice(),
+        ] {
+            hash.update(Sha256::digest(field));
+        }
+    }
+    Ok(hash.finalize().into())
 }

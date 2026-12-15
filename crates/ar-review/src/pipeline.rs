@@ -35,6 +35,7 @@ use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
 use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
+use ar_index::findings::FindingEmbedding;
 use ar_llm::pricing::PriceTable;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -2002,6 +2003,66 @@ async fn check_budget(
     Err(ReviewError::BudgetExhausted { spent_usd, cap_usd })
 }
 
+/// Embed only accepted inline findings, outside the publication lock.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "add the tier-priced batch to previously estimated USD"
+)]
+async fn embed_findings(
+    llm: &LlmRouter,
+    texts: Vec<String>,
+    posted: &mut [PostedFinding],
+    total: &mut f64,
+) {
+    use core::time::Duration;
+    use tokio::time::timeout;
+    let Ok(provider) = llm.provider(ModelTier::Embedding) else {
+        return;
+    };
+    if texts.is_empty() || texts.len() != posted.len() {
+        return;
+    }
+    let (embedder, usage) = router_with_usage_log(llm);
+    let Ok(Ok(vectors)) = timeout(
+        Duration::from_secs(5),
+        embedder.embed(ModelTier::Embedding, &texts),
+    )
+    .await
+    else {
+        // Provider errors may include private request or response text.
+        tracing::warn!("finding embedding failed, continuing review without vectors");
+        return;
+    };
+    // Include the batch in stored spend without editing the published cost footer.
+    if let Ok(entries) = usage.lock() {
+        if let Some(entry) = entries.last() {
+            *total += llm
+                .prices()
+                .estimate_call_usd(entry.0, &entry.1, &entry.2, entry.3, entry.4)
+                .unwrap_or_default();
+        }
+    }
+    // A missing vector could shift every subsequent association.
+    let dimensions = vectors.first().map_or(0, Vec::len);
+    if vectors.len() != texts.len()
+        || dimensions == 0
+        || vectors.iter().any(|vector| {
+            vector.len() != dimensions || vector.iter().any(|value| !value.is_finite())
+        })
+    {
+        tracing::warn!("invalid finding embedding batch, continuing review without vectors");
+        return;
+    }
+    let model = provider.embedding_model_name();
+    for ((finding, embed_text), embedding) in posted.iter_mut().zip(texts).zip(vectors) {
+        finding.embedding = Some(FindingEmbedding {
+            embed_text,
+            embedding,
+            embedding_model: model.clone(),
+        });
+    }
+}
+
 /// A caller supplying a standalone compare patch can request incremental
 /// guidance. Full review callers may know the previous head for history alone.
 async fn review_with_walkthrough(
@@ -2019,8 +2080,7 @@ async fn review_with_walkthrough(
     let changed_files = review_files(&input).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
     let paths = review_paths(&changed_files, input.ignored_paths);
-    let (diff, withheld_paths, pruned_increment) =
-        prepare_diffs(&raw_diff, increment, input.ignored_paths);
+    let (diff, withheld, pruned) = prepare_diffs(&raw_diff, increment, input.ignored_paths);
     let repo_full = format!("{}/{}", input.owner, input.repo);
     // Snapshot before model calls. A newer decision must survive this review.
     let bot_login = input.host.bot_login().await.unwrap_or_default();
@@ -2034,7 +2094,7 @@ async fn review_with_walkthrough(
         (&posting, &paths),
         workspace,
         (walkthrough_base, &prior_discussion, &fence_nonce),
-        pruned_increment.as_deref(),
+        pruned.as_deref(),
     )
     .await?;
     let live = metadata_snapshot(&input).await;
@@ -2060,7 +2120,7 @@ async fn review_with_walkthrough(
         metadata_blocker.is_some(),
         labels,
         &thread_status,
-        withheld_paths,
+        withheld,
         (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
@@ -2071,7 +2131,7 @@ async fn review_with_walkthrough(
     let target = summary_target(args.host, args.owner, args.repo, args.pr_number, &bot_login).await;
     let selected = select_approval(&args, policy.mode, rec, &mut req);
     let (decision, _) = clear_request(&args, reviewer, policy.mode, selected, &mut req).await;
-    let (footer, estimated_total_cost_usd) = cost_footer(&usage, llm.prices());
+    let (footer, mut cost_usd) = cost_footer(&usage, llm.prices());
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let (since, open, mut publication) =
         history::later::since(&history, &args, store, fixes, &reconciled, labels).await;
@@ -2087,6 +2147,7 @@ async fn review_with_walkthrough(
         suppressed: &draft.suppressed,
         verdict: &review_verdict(&req.body, None, metadata_blocker.as_ref()),
     };
+    let texts = mapped.take_embedding_texts();
     let (body, fallback, mut findings) =
         summary::render(&reconciled, &header, &since, mapped, &footer, &notice);
     let review_id = submit_with_summary(
@@ -2102,6 +2163,7 @@ async fn review_with_walkthrough(
     drop(guard);
     bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
+    embed_findings(&llm, texts, &mut findings.posted, &mut cost_usd).await;
 
     Ok(review_outcome(
         review_id,
@@ -2110,7 +2172,7 @@ async fn review_with_walkthrough(
         findings,
         publication,
         &draft,
-        estimated_total_cost_usd,
+        cost_usd,
     ))
 }
 

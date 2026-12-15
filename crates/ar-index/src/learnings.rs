@@ -11,6 +11,7 @@
 //! backing or LanceDB-backed store can swap in by implementing the
 //! `LearningsStore` trait.
 
+use crate::embed::cosine_similarity;
 use crate::repo_scope::RepoScope;
 use async_trait::async_trait;
 use core::cmp::Ordering;
@@ -290,31 +291,6 @@ impl LearningsStore for InMemoryLearningsStore {
         state.records.remove(index);
         Ok(())
     }
-}
-
-/// Cosine similarity of two equal-length vectors; 0.0 when the lengths
-/// differ, either is empty, or either has zero magnitude.
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "pub(crate) is the spelling rustfmt and the Rust reference use; the restriction \
-              group also enables the opposite pub_without_shorthand, so one spelling must carry \
-              an expectation"
-)]
-#[expect(
-    clippy::float_arithmetic,
-    reason = "cosine similarity over f32 embeddings is inherently float arithmetic"
-)]
-pub(crate) fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
-    if left.len() != right.len() || left.is_empty() {
-        return 0.0;
-    }
-    let dot: f32 = left.iter().zip(right.iter()).map(|(x, y)| x * y).sum();
-    let norm_a = left.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b = right.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return 0.0;
-    }
-    dot / (norm_a * norm_b)
 }
 
 /// Rank `records` scoped to `scope` by cosine similarity to `query`
