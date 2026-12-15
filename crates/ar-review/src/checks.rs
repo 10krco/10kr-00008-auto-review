@@ -4,6 +4,7 @@
     reason = "rustfmt normalizes restricted visibility"
 )]
 use crate::pipeline::ReviewArgs;
+use ar_forge::{CommitStatus, CommitStatusState};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{fence_untrusted, schema::PRE_MERGE_CHECK, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES};
 use core::fmt::Write as _;
@@ -89,6 +90,33 @@ struct Reply {
 }
 
 impl CheckOutcome<'_> {
+    /// Keep model text in the review. Status descriptions use only fixed phrases
+    /// and the validated repository slug (at most 50 ASCII characters).
+    pub(crate) fn commit_status(&self) -> Option<CommitStatus> {
+        let (state, description) = match (self.check.mode, self.result) {
+            (CheckMode::Off, _) => return None,
+            (_, CheckResult::Pass) => (CommitStatusState::Success, "passed"),
+            (CheckMode::Error, CheckResult::Fail) => (CommitStatusState::Failure, "failed"),
+            (CheckMode::Error, CheckResult::Inconclusive) => {
+                (CommitStatusState::Error, "could not evaluate")
+            }
+            (CheckMode::Warning, CheckResult::Fail) => {
+                (CommitStatusState::Advisory, "warning: failed")
+            }
+            (CheckMode::Warning, CheckResult::Inconclusive) => (
+                CommitStatusState::Advisory,
+                "inconclusive: could not evaluate",
+            ),
+        };
+        let name = &self.check.name;
+        Some(CommitStatus {
+            context: format!("auto_review/check/{name}"),
+            description: format!("{description} {name}"),
+            state,
+            target_url: String::new(),
+        })
+    }
+
     /// Only bounded labels reach metrics.
     pub(crate) const fn labels(&self) -> (&'static str, &'static str) {
         let mode = match self.check.mode {

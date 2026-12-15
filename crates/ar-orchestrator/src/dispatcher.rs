@@ -1243,6 +1243,10 @@ async fn run_review_input(
                 findings_count: outcome.findings_count,
                 verifier_dropped: outcome.verifier_dropped,
             });
+            // Keep the aggregate pending while replacing prior results on a same-head rerun.
+            for status in &outcome.check_statuses {
+                post_check_status(forgejo, &job, status).await;
+            }
             CommitStatus {
                 state: CommitStatusState::Success,
                 target_url: String::new(),
@@ -1253,7 +1257,7 @@ async fn run_review_input(
         Err(err) => incomplete_review_status(&job, err, started_at.elapsed(), &observe),
     };
 
-    post_review_status(forgejo, &job, final_status.state, final_status.description).await;
+    post_status(forgejo, &job, &final_status).await;
 
     // Record the SHA only on successful review. Recording a SHA we
     // never successfully reviewed would mean the NEXT incremental
@@ -1813,12 +1817,38 @@ async fn post_review_status(
         description,
         context: STATUS_CONTEXT.into(),
     };
+    post_status(host, job, &status).await;
+}
+
+/// On a rejected blocking result, try to invalidate any earlier pass on the
+/// same commit. The aggregate still reports completion of the review itself.
+async fn post_check_status(host: &dyn ReviewHost, job: &ReviewJob, status: &CommitStatus) {
+    if !post_status(host, job, status).await
+        && matches!(
+            status.state,
+            CommitStatusState::Failure | CommitStatusState::Error
+        )
+    {
+        let pending = CommitStatus {
+            state: CommitStatusState::Pending,
+            description: "Blocking result could not be published. Check the review and rerun."
+                .into(),
+            ..status.clone()
+        };
+        post_status(host, job, &pending).await;
+    }
+}
+
+/// A rejected status must not prevent other writes or discard review history.
+async fn post_status(host: &dyn ReviewHost, job: &ReviewJob, status: &CommitStatus) -> bool {
     if let Err(err) = host
-        .post_commit_status(&job.owner, &job.repo, &job.head_sha, &status)
+        .post_commit_status(&job.owner, &job.repo, &job.head_sha, status)
         .await
     {
-        tracing::warn!(error = %err, "failed to post commit status");
+        tracing::warn!(context = %status.context, error = %err, "failed to post commit status");
+        return false;
     }
+    true
 }
 
 /// A skip still publishes a status, so it must use the current snapshot.
@@ -7021,6 +7051,7 @@ path_instructions:
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
             approval: (Mode::Shadow, Decision::NotEligible),
+            check_statuses: Vec::new(),
             deduplicated_count: 0,
             agent_tool_calls: 0,
             agent_turn_budget_exhausted: false,
