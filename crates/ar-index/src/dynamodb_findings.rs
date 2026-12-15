@@ -15,11 +15,13 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::fmt::Debug;
+use core::mem::size_of_val;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::Error;
 
-/// Four marker and four chronological items leave room for control keys under 4 MiB.
+/// Four markers, four chronological items and one run at 400 KiB each
+/// leave over 400 KiB for small control and retention keys under 4 MiB.
 const BATCH: usize = 4;
 
 /// Chronological item on a reverse query page. The outcome is the payload.
@@ -401,7 +403,26 @@ impl FindingStore for DynamoDbFindingStore {
                 .await;
         };
         let run_key = format!("{base}RUN#{review_id}");
-        let digest = upload_digest(run, findings, embeddings)?;
+        // Keep every posting even if optional provider data would exceed
+        // DynamoDB's 400 KiB item limit. Reserve 2 KiB + 1 KiB for both
+        // keys and another KiB for attribute names and any future outcome.
+        // Decide before staging so all batches use the same retry identity.
+        let accepted = if embeddings.iter().any(|entry| {
+            entry
+                .embed_text
+                .len()
+                .saturating_add(entry.embedding_model.len())
+                .saturating_add(size_of_val(entry.embedding.as_slice()))
+                > 396 * 1024
+        }) {
+            tracing::warn!(
+                "DynamoDB finding embedding too large, recording review without vectors"
+            );
+            &[]
+        } else {
+            embeddings
+        };
+        let digest = upload_digest(run, findings, accepted)?;
         let mut started = false;
         loop {
             let done = self
@@ -440,7 +461,7 @@ impl FindingStore for DynamoDbFindingStore {
                                 review_id,
                                 finding,
                                 position,
-                                embeddings.get(position),
+                                accepted.get(position),
                             ));
                         }
                     }

@@ -392,3 +392,33 @@ async fn legacy_reviews_remain_readable_and_purgeable() -> Result<(), Box<dyn Er
     assert_eq!(store.purge_older_than(11).await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert fallback preserves all postings and writes no partial vectors"
+)]
+async fn oversized_embeddings_preserve_the_whole_review() -> Result<(), Box<dyn Error>> {
+    use alloc::sync::Arc;
+    use ar_index::{findings::Finding, DynamoDbFindingStore, FindingStore as _};
+
+    let fake = Arc::new(Fake::default());
+    let store = DynamoDbFindingStore::from_parts(Arc::<Fake>::clone(&fake), "findings");
+    let (mut run, [finding]) = super::fixture();
+    run.findings_posted = 9;
+    let findings: Vec<_> = (0..run.findings_posted)
+        .map(|n| Finding {
+            finding_id: format!("m{n}"),
+            ..finding.clone()
+        })
+        .collect();
+    let mut vectors = vec![super::vector(vec![1.0; 3072]); findings.len()];
+    // Only the last item overflows, and only when keys and attribute names count.
+    vectors.last_mut().ok_or("last")?.embed_text = "x".repeat(400 * 1024 - 3072 * 4 - 64);
+    store
+        .record_embedded_findings(&run, &findings, &vectors)
+        .await?;
+    assert_eq!(store.findings_for_pr(&run.pr).await?.len(), findings.len());
+    assert!(fake.vectors.lock().await.is_empty());
+    Ok(())
+}
