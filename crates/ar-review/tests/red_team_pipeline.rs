@@ -2846,6 +2846,7 @@ fn concise_findings_preserve_punctuation_and_bound_paths() {
 #[tokio::test]
 #[expect(clippy::tests_outside_test_module, reason = "public prototype policy")]
 async fn prototype_impact() {
+    let line_start: u32 = 1;
     for (message, expected) in [
         ("Day grouping undoes marked-first ordering", 0),
         ("Skip completed tasks when choosing cover", 0),
@@ -2857,7 +2858,7 @@ async fn prototype_impact() {
     ] {
         let finding = serde_json::json!({
             "category":"correctness", "severity":"error", "title":"Review",
-            "message":message, "path":"src/lib.rs", "line_start":1u32
+            "message":message, "path":"src/lib.rs", "line_start":line_start
         });
         let (_, result, _, _) =
             submit_candidates("review: {profile: prototype}", vec![finding]).await;
