@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.11.0] - 2026-12-15
+
+### Added
+
+- *(review)* publish a commit status per custom check (#536)
+- *(review)* label inline findings from configured checklists
+
+### Other
+
+- *(index)* cover incomplete and size-limit embedding batches
+- *(gateway)* consume OCI diagnostic paths without byte offsets
+- *(forges)* stop waiting when dismissal skips HTTP
+- *(review)* verify finding IDs and detect stalled searches
+- *(review)* verify stable history ties and detect matching cycles
+
 ## [1.10.0] - 2026-12-15
 
 ### Added
