@@ -202,10 +202,11 @@ mod tests {
                 0,
             ),
         ] {
-            let policy = effective_policy(
-                &serde_yaml::from_str(yaml).expect("valid review settings"),
-                env,
-            );
+            let settings = serde_yaml::from_str(yaml).expect("valid review settings");
+            let mut instructions = String::new();
+            append_instructions(&mut instructions, &settings);
+            assert_eq!(instructions.contains(PROTOTYPE), yaml.contains("prototype"));
+            let policy = effective_policy(&settings, env);
             assert_eq!(
                 (policy.floor, policy.max_inline_comments),
                 (floor, cap),

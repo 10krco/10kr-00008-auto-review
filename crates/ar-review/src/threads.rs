@@ -320,9 +320,10 @@ async fn assess_thread(
     restored: Option<&str>,
     prototype: bool,
 ) -> bool {
-    for (index, concern) in thread.findings().enumerate() {
+    let mut root_edit = restored;
+    for concern in thread.findings() {
         // The historical anchor belongs to the root finding only.
-        let evidence = if index == 0 { restored } else { None };
+        let evidence = root_edit.take();
         if !assess(router, thread, concern, diff, nonce, evidence, prototype).await {
             return false;
         }

@@ -3319,12 +3319,16 @@ mod tests {
         suffix: &str,
         deny_resolution: bool,
     ) -> CreateReviewRequest {
-        run_follow_up(anchor, addressed, suffix, deny_resolution, None).await
+        run_follow_up(anchor, addressed, suffix, deny_resolution, None, None).await
     }
 
-    fn follow_up_router(addressed: bool, token_cap: Option<u64>) -> Router {
+    fn follow_up_router(addressed: bool, token_cap: Option<u64>, quote: Option<&str>) -> Router {
         use ar_llm::testing::ScriptedProvider;
-        let assessment = if addressed {
+        let quoted =
+            serde_json::json!({"addressed":true, "source":"finding","evidence":quote}).to_string();
+        let assessment = if quote.is_some() {
+            quoted.as_str()
+        } else if addressed {
             r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
         } else {
             r#"{"addressed":false,"source":"reply","evidence":""}"#
@@ -3357,7 +3361,7 @@ mod tests {
     async fn review_budget_keeps_verified_error_when_assessing_prior_threads() {
         for token_cap in [2000, 3000] {
             let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
-            let posted = run_follow_up(Some(anchor), false, "", false, Some(token_cap)).await;
+            let posted = run_follow_up(Some(anchor), false, "", false, Some(token_cap), None).await;
             assert_eq!(posted.event, ReviewEvent::RequestChanges);
             assert!(
                 posted.comments.is_empty(),
@@ -3381,6 +3385,7 @@ mod tests {
         suffix: &str,
         deny_resolution: bool,
         token_cap: Option<u64>,
+        scope: Option<(ReviewSettings, &str)>,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
         let concern =
@@ -3399,9 +3404,11 @@ mod tests {
             threads: Mutex::new(vec![thread]),
             ..FakeReviewHost::default()
         };
-        let llm = follow_up_router(addressed, token_cap);
+        let (settings, quote) = scope.unzip();
+        let review = settings.unwrap_or_default();
+        let llm = follow_up_router(addressed, token_cap, quote);
         let result = review_pull_request(ReviewArgs {
-            review: ReviewSettings::default(),
+            review,
             provider: "forgejo",
             finding_feedback_hint: true,
             approval: Ok(ApprovalPolicy::default()),
@@ -3470,11 +3477,27 @@ mod tests {
             .expect("posted reviews")
             .pop()
             .expect("follow-up review");
-        assert_eq!(
-            outcome.deduplicated_count,
-            usize::from(posted.comments.is_empty())
-        );
+        if quote.is_none() {
+            assert_eq!(
+                outcome.deduplicated_count,
+                usize::from(posted.comments.is_empty())
+            );
+        }
         posted
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixed profile fixture")]
+    async fn quoted_scope_requires_prototype_and_actual_concern() {
+        for (profile, quote, resolved) in [
+            ("prototype", "Handle the returned error.", true),
+            ("prototype", "Unrelated finding", false),
+            ("standard", "Handle the returned error.", false),
+        ] {
+            let settings = serde_yaml::from_str(&format!("profile: {profile}")).expect("profile");
+            let _posted =
+                run_follow_up(None, resolved, "", false, None, Some((settings, quote))).await;
+        }
     }
 
     #[tokio::test]
