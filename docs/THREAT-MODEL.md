@@ -221,6 +221,12 @@ metadata-check prompt, the PR title and body. The agentic verifier labels
 each tool result (including errors) with the tool name, wraps it with
 `fence_untrusted` and instructs the model never to follow instructions
 inside results. Each investigation has a 32 KiB tool output budget.
+Optional generation tools can also return instructions embedded in source,
+paths or errors. Generation fences those results with the review nonce,
+limits file reads to 8 KiB and admits at most 48 KiB of framed results.
+The model can still be misled. The verifier receives no investigation
+transcript, the path guard drops off-diff paths and the application chooses
+the review event from severity and approval policy.
 The repository name, PR
 number, changed-files list and unified diff stay outside any fence. One
 nonce per review run, derived by `fence_nonce` from the head SHA and a

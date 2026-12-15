@@ -44,7 +44,7 @@ pub async fn generate_with_self_heal(
     user_prompt: &str,
     config: HealConfig,
 ) -> Result<ReviewOutput, ReviewError> {
-    generate_counted(router, system, user_prompt, config)
+    generate_with_self_heal_from(router, system, vec![Message::user(user_prompt)], config)
         .await
         .map(|(output, _)| output)
 }
@@ -54,14 +54,12 @@ pub async fn generate_with_self_heal(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes pub(in crate) to pub(crate)"
 )]
-pub(crate) async fn generate_counted(
+pub(crate) async fn generate_with_self_heal_from(
     router: &Router,
     system: &str,
-    user_prompt: &str,
+    mut messages: Vec<Message>,
     config: HealConfig,
 ) -> Result<(ReviewOutput, usize), ReviewError> {
-    let mut messages: Vec<Message> = vec![Message::user(user_prompt)];
-
     // Clamp at-least-one so a misconfigured `max_attempts: 0` still
     // makes one attempt and reports `Unhealable { attempts: 1 }`.
     let max_attempts = config.max_attempts.max(1);

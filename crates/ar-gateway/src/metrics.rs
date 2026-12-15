@@ -95,6 +95,10 @@ const LOCAL_DIFF_FALLBACK_REASONS: [&str; 7] = [
 )]
 #[derive(Default)]
 pub struct Metrics {
+    /// Tools run by generation on completed reviews.
+    agent_tool_calls: AtomicU64,
+    /// Reviews using all generation turns without a finish action.
+    agent_turn_budget_exhausted: AtomicU64,
     pub webhooks_pull_request: AtomicU64,
     pub webhooks_issue_comment: AtomicU64,
     pub webhooks_ping: AtomicU64,
@@ -601,6 +605,16 @@ impl Metrics {
                 &self.reviews_succeeded,
             ),
             (
+                "auto_review_agent_tool_calls_total",
+                "Workspace tools called during generation on successful reviews.",
+                &self.agent_tool_calls,
+            ),
+            (
+                "auto_review_agent_turn_budget_exhausted_total",
+                "Successful reviews that used all exploration turns before finish.",
+                &self.agent_turn_budget_exhausted,
+            ),
+            (
                 "auto_review_reviews_budget_exhausted_total",
                 "Review jobs left pending after reaching a cost or token cap.",
                 &self.reviews_budget_exhausted,
@@ -944,6 +958,8 @@ impl ReviewObserver for MetricsObserver {
                 category_counts,
                 publication,
                 deduplicated_count,
+                agent_tool_calls,
+                agent_turn_budget_exhausted,
                 truncated_count,
                 errors,
                 estimated_cost_usd,
@@ -961,6 +977,11 @@ impl ReviewObserver for MetricsObserver {
                     counter.fetch_add(count as u64, Ordering::Relaxed);
                 }
                 for (counter, count) in [
+                    (&self.metrics.agent_tool_calls, agent_tool_calls),
+                    (
+                        &self.metrics.agent_turn_budget_exhausted,
+                        usize::from(agent_turn_budget_exhausted),
+                    ),
                     (&self.metrics.finding_messages_truncated, truncated_count),
                     (&self.metrics.findings_addressed, publication.addressed),
                     (&self.metrics.findings_deduplicated, deduplicated_count),
@@ -1123,6 +1144,8 @@ mod tests {
             approval: Some(approval),
             publication: Box::default(),
             deduplicated_count: 0,
+            agent_tool_calls: 0,
+            agent_turn_budget_exhausted: false,
             truncated_count: 0,
             duration: Duration::from_millis(millis),
             category_counts: FindingCategory::ALL.map(|category| {
@@ -1153,6 +1176,8 @@ mod tests {
         // The list is alphabetised for easy diff review when
         // counters are added.
         const EXPECTED: &[&str] = &[
+            "auto_review_agent_tool_calls_total",
+            "auto_review_agent_turn_budget_exhausted_total",
             "auto_review_chat_commands_received_total",
             "auto_review_chat_handler_unconfigured_total",
             "auto_review_finding_messages_truncated_total",
@@ -1333,6 +1358,8 @@ mod tests {
                 publication,
                 category_counts: [0; FindingCategory::ALL.len()],
                 deduplicated_count: 6,
+                agent_tool_calls: 3,
+                agent_turn_budget_exhausted: true,
                 truncated_count: 7,
                 duration: Duration::ZERO,
                 estimated_cost_usd: f64::default(),
@@ -1358,6 +1385,8 @@ mod tests {
             "threads_resolved_total 4",
             "thread_resolve_failures_total 6",
             "reviews_skipped_redundant_total 1",
+            "agent_tool_calls_total 6",
+            "agent_turn_budget_exhausted_total 2",
             "finding_messages_truncated_total 14",
         ] {
             let expected = format!("auto_review_{suffix}");
@@ -1382,6 +1411,8 @@ mod tests {
                 approval: Some((Mode::Shadow, Decision::WouldApprove)),
                 publication: Box::default(),
                 deduplicated_count: 0,
+                agent_tool_calls: 0,
+                agent_turn_budget_exhausted: false,
                 truncated_count: 0,
                 duration: Duration::ZERO,
                 category_counts: FindingCategory::ALL.map(|value| {

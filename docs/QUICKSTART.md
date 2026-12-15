@@ -266,6 +266,7 @@ The review budget controls below require a build newer than v1.9.0.
 | `AR_EMBED_INPUT_CAP_BYTES` / `AR_EMBED_BATCH_SIZE` / `AR_EMBED_NUM_CTX` | implementation defaults | Embedding request shaping and local-model context controls |
 | `AR_PRICE_TABLE_PATH` | — | JSON price override file loaded at startup for LLM cost estimates |
 | `AR_REVIEW_COST_CAP_USD` | unset | Dollar limit per review, overridden by `review.cost_cap_usd` |
+| `AR_AGENTIC_GENERATION_TURNS` | 0 | Read-only exploration turns before review when a workspace exists. At 2 turns expect about 3× the initial prompt tokens plus repeated results if both turns run. |
 | `AR_REVIEW_TOKEN_CAP` | unset | Token limit per review including unpriced models, overridden by `review.token_cap` |
 | `AR_REVIEW_COST_SOFT_FRACTION` | `0.6` | Fraction of either limit at which verification stops exploring. A hard limit leaves the review pending. |
 | `AR_REVIEW_COST_FOOTER` | `true` | Set `false` to persist cost without posting usage footer |

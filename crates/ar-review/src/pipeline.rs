@@ -116,6 +116,10 @@ pub struct PublicationCounts {
               #[non_exhaustive] would break that construction"
 )]
 pub struct ReviewOutcome {
+    /// Workspace tools run during generation.
+    pub agent_tool_calls: usize,
+    /// Whether exploration ran out of turns.
+    pub agent_turn_budget_exhausted: bool,
     /// Effective mode and final decision, including clearing approvals.
     pub approval: (Mode, Decision),
     /// Unique inline and body findings in [`FindingCategory::ALL`] order.
@@ -184,6 +188,8 @@ struct UsageTotals {
               literal; #[non_exhaustive] would break that construction"
 )]
 pub struct ReviewArgs<'args> {
+    /// Maximum exploration turns with a checkout. Zero preserves diff-only generation.
+    pub agentic_generation_turns: usize,
     /// Merge recommendation policy loaded from the base branch.
     pub approval: Result<ApprovalPolicy, &'static str>,
     /// Author from the admitted PR snapshot.
@@ -1900,10 +1906,12 @@ async fn generate_draft<'run>(
         prior_discussion,
         fence_nonce,
         verify_mode: args.verify_mode,
+        ignored_paths: args.ignored_paths,
+        agentic_generation_turns: args.agentic_generation_turns,
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
-    let result = run_review_core_with_increment(core, increment).await;
+    let result = Box::pin(run_review_core_with_increment(core, increment)).await;
     if result.is_err() {
         check_budget(args, llm, None).await?;
     }
@@ -2100,8 +2108,8 @@ async fn review_with_walkthrough(
         (policy.mode, decision),
         thread_status.include_in(labels.deduplicated.len(), &mut publication),
         findings,
-        (publication, draft.truncated_count),
-        draft.verifier_dropped,
+        publication,
+        &draft,
         estimated_total_cost_usd,
     ))
 }
@@ -2180,14 +2188,16 @@ fn review_outcome(
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    (publication, truncated_count): (PublicationCounts, usize),
-    verifier_dropped: usize,
+    publication: PublicationCounts,
+    draft: &ReviewDraft,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
     ReviewOutcome {
         approval,
         deduplicated_count,
-        truncated_count,
+        agent_tool_calls: draft.agent_tool_calls,
+        agent_turn_budget_exhausted: draft.agent_turn_budget_exhausted,
+        truncated_count: draft.truncated_count,
         suppressed_count: publication.suppressed_by_category.iter().sum(),
         publication,
         category_counts: findings.category_counts,
@@ -2200,7 +2210,7 @@ fn review_outcome(
         errors: findings.errors,
         warnings: findings.warnings,
         notes: findings.notes,
-        verifier_dropped,
+        verifier_dropped: draft.verifier_dropped,
         estimated_total_cost_usd,
     }
 }
@@ -2734,6 +2744,7 @@ mod tests {
             diff_override: diff,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck::default(),
@@ -2847,6 +2858,7 @@ mod tests {
                 diff_override: None,
                 previous_review_sha: None,
                 verify_mode,
+                agentic_generation_turns: 0,
                 workspace_path: Some(workspace.path()),
                 min_severity: ReviewSeverity::Note,
                 pr_metadata_check: PrMetadataCheck::default(),
@@ -3061,6 +3073,7 @@ mod tests {
                 diff_override: Some(full),
                 previous_review_sha: Some("previous"),
                 verify_mode: VerifyMode::Simple,
+                agentic_generation_turns: 0,
                 workspace_path: None,
                 min_severity: ReviewSeverity::Note,
                 pr_metadata_check: PrMetadataCheck {
@@ -3157,6 +3170,7 @@ mod tests {
             diff_override: Some(&diff),
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: PrMetadataCheck {
@@ -3310,6 +3324,7 @@ mod tests {
             diff_override: Some(diff),
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -3584,6 +3599,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -3688,6 +3704,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -3787,6 +3804,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Error,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -3867,6 +3885,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -3978,6 +3997,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4107,6 +4127,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4232,6 +4253,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4359,6 +4381,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4478,6 +4501,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4598,6 +4622,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4718,6 +4743,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4837,6 +4863,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -4960,6 +4987,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5079,6 +5107,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5204,6 +5233,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5314,6 +5344,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5586,6 +5617,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5693,6 +5725,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5820,6 +5853,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -5922,6 +5956,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6064,6 +6099,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6186,6 +6222,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6281,6 +6318,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6370,6 +6408,7 @@ mod tests {
             ),
             previous_review_sha: Some(previous_review_sha),
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6481,6 +6520,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6608,6 +6648,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6701,6 +6742,7 @@ mod tests {
             ),
             previous_review_sha: Some("8f3c2d1e9a0b4c5d6e7f8a9b0c1d2e3f4a5b6c7d"),
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6769,6 +6811,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6852,6 +6895,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -6931,6 +6975,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -7106,6 +7151,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -7332,6 +7378,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {
@@ -7502,6 +7549,7 @@ mod tests {
             diff_override: None,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Note,
             pr_metadata_check: crate::config::PrMetadataCheck {

@@ -866,6 +866,21 @@ rates into the staged filesystem at startup.
 
 ### Limit spend per semantic review
 
+Set `AR_AGENTIC_GENERATION_TURNS` to a positive integer to let the reasoning
+model inspect the checkout before generating a review. The default is zero.
+Without a workspace the setting has no effect. For N turns used, budget
+roughly N + 1 times the initial prompt tokens plus repeated tool results and
+model replies. For example, two turns resend the initial prompt three times
+in total. Each turn allows four tools. Reads return up to 8 KiB of file
+content and the whole investigation admits up to 48 KiB of framed results.
+
+At the soft limit or after an exploration error, the model proceeds to the
+final review request subject to the hard limits. Compare
+`auto_review_agent_tool_calls_total` and
+`auto_review_agent_turn_budget_exhausted_total` with review usage before
+raising the turn limit. The latter counts reviews that ran out of turns
+before the model finished exploring.
+
 Both limits default to unset. For example, set `AR_REVIEW_COST_CAP_USD=2.50`
 and `AR_REVIEW_TOKEN_CAP=100000` to stop after either $2.50 in estimated
 charges or 100,000 reported input and output tokens, including embeddings.

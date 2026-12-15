@@ -443,6 +443,17 @@
         {"expr": "auto_review:thread_resolve_failures:1d", "legendFormat": "resolution failures", "refId": "C"}
       ],
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Review generation with workspace tools (24h)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 86},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum(increase(auto_review_agent_tool_calls_total[1d]))", "legendFormat": "tool calls", "refId": "A"},
+        {"expr": "sum(increase(auto_review_agent_turn_budget_exhausted_total[1d]))", "legendFormat": "reviews at turn limit", "refId": "B"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
     }
   ],
   "refresh": "30s",

@@ -49,8 +49,21 @@ pub enum WalkError {
 /// example an unreadable directory under `repo_dir`).
 #[inline]
 pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError> {
+    index_workspace_filtered(repo_dir, |_| true)
+}
+
+/// Build a symbol index from only the eligible checkout paths.
+///
+/// # Errors
+///
+/// Returns the traversal error if the walk fails.
+#[inline]
+pub fn index_workspace_filtered(
+    repo_dir: &Path,
+    include: impl Fn(&str) -> bool,
+) -> Result<Vec<IndexedSymbol>, WalkError> {
     let mut out = Vec::new();
-    visit_workspace(repo_dir, |rel, content| {
+    visit_workspace_filtered(repo_dir, include, |rel, content| {
         match extract_symbols_for_path(rel, content) {
             Ok(symbols) => out.extend(symbols.into_iter().map(|symbol| IndexedSymbol {
                 path: rel.to_owned(),
@@ -71,6 +84,20 @@ pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError>
 #[inline]
 pub fn visit_workspace(
     repo_dir: &Path,
+    visit: impl FnMut(&str, &str) -> bool,
+) -> Result<(), WalkError> {
+    visit_workspace_filtered(repo_dir, |_| true, visit)
+}
+
+/// Apply the caller's path policy before reading a workspace entry.
+///
+/// # Errors
+///
+/// Returns the traversal error if the walk fails.
+#[inline]
+pub fn visit_workspace_filtered(
+    repo_dir: &Path,
+    include: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), WalkError> {
     // Cap recursion depth. A PR can commit deeply-nested directory
@@ -95,7 +122,7 @@ pub fn visit_workspace(
                     .strip_prefix(repo_dir)
                     .ok()
                     .and_then(Path::to_str)
-                    .is_some_and(|relative| !is_credential_path(relative)))
+                    .is_some_and(|relative| !is_credential_path(relative) && include(relative)))
     }) {
         let entry = walked?;
         if let Some((rel, content)) = read_entry(repo_dir, &entry) {
