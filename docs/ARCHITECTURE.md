@@ -89,6 +89,13 @@ clone workspace
   -> inline review and commit-status posting
 ```
 
+[ADR-0035](./ADR-0035-agentic-generation.md) adds optional exploration to
+generation. When a checkout exists, a positive `AR_AGENTIC_GENERATION_TURNS`
+allows the Reasoning model to request batches of read-only workspace tools
+before returning Review JSON. Only generation and its repair attempts share
+the conversation. The verifier starts independently. A missing workspace or
+zero turns preserves the single initial generation request.
+
 Runtime triage is deterministic only: trivial-PR and per-file classification use
 path and extension heuristics, with no model call (ADR-0027).
 

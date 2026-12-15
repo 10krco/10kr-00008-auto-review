@@ -94,6 +94,10 @@ pub enum ReviewObservation {
     /// severity-floor filter); high rates point at the reasoning
     /// model hallucinating.
     Succeeded {
+        /// Generation tools run before the final review.
+        agent_tool_calls: usize,
+        /// Whether generation used all turns without finishing.
+        agent_turn_budget_exhausted: bool,
         /// Effective approval policy and posted decision.
         approval: Option<(Mode, Decision)>,
         /// Posted findings in [`FindingCategory::ALL`] order.
@@ -283,6 +287,8 @@ impl JobDispatcher for NoOpDispatcher {
     reason = "ar-cli (commands) imports this public name; renaming it breaks that dependent"
 )]
 pub struct InlineDispatcher {
+    /// Maximum reasoning turns before the final review.
+    agentic_generation_turns: usize,
     /// Store of published review results.
     findings: Option<Arc<dyn FindingStore>>,
     /// Review history used for same-SHA dedup and incremental diffs.
@@ -305,6 +311,7 @@ impl InlineDispatcher {
     #[inline]
     pub fn new_with_host(host: Arc<dyn ReviewHost>, llm: Arc<LlmRouter>) -> Self {
         Self {
+            agentic_generation_turns: 0,
             findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
@@ -328,9 +335,18 @@ impl InlineDispatcher {
             self.vector_store.as_deref(),
             self.observer.as_deref(),
             true,
+            self.agentic_generation_turns,
             input,
         )
         .await;
+    }
+
+    /// Enable bounded workspace exploration before review generation.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_agentic_generation_turns(mut self, turns: usize) -> Self {
+        self.agentic_generation_turns = turns;
+        self
     }
 
     /// Persist successfully posted runs and findings.
@@ -455,6 +471,8 @@ impl Drop for PrReviewQueue {
     reason = "ar-gateway (startup) imports this public name; renaming it breaks that dependent"
 )]
 pub struct SpawningDispatcher {
+    /// Maximum reasoning turns before the final review.
+    agentic_generation_turns: usize,
     /// Optional cap on concurrent in-flight reviews. When set, a
     /// burst of webhooks beyond the cap waits in the spawn queue
     /// rather than thundering through the LLM and workspace
@@ -506,6 +524,7 @@ impl SpawningDispatcher {
         let learnings = self.learnings.clone();
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
+        let agentic_generation_turns = self.agentic_generation_turns;
         let finding_feedback_hint = self.finding_feedback_hint;
         let concurrency_limit = self.concurrency_limit.clone();
         let pr_queues = Arc::clone(&self.pr_queues);
@@ -552,6 +571,7 @@ impl SpawningDispatcher {
                     vector_store.as_deref(),
                     observer.as_deref(),
                     finding_feedback_hint,
+                    agentic_generation_turns,
                     input,
                 )
                 .await;
@@ -630,6 +650,7 @@ impl SpawningDispatcher {
             finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
+            agentic_generation_turns: 0,
             findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
@@ -639,6 +660,14 @@ impl SpawningDispatcher {
             pr_queues: Arc::default(),
             vector_store: None,
         }
+    }
+
+    /// Enable bounded workspace exploration before review generation.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_agentic_generation_turns(mut self, turns: usize) -> Self {
+        self.agentic_generation_turns = turns;
+        self
     }
 
     /// Cap concurrent in-flight reviews at `max`. When more
@@ -851,6 +880,7 @@ pub async fn run_review_job(
         vector_store,
         observer,
         true,
+        0,
         (job, None),
     )
     .await;
@@ -881,6 +911,7 @@ async fn run_review_input(
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
     finding_feedback_hint: bool,
+    agentic_generation_turns: usize,
     (job, admission): ReviewInput,
 ) {
     let started_at = Instant::now();
@@ -1140,6 +1171,7 @@ async fn run_review_input(
                 Some(raw_diff.as_str())
             },
             previous_review_sha: last_reviewed_sha.as_deref(),
+            agentic_generation_turns,
             verify_mode,
             workspace_path,
             pr_metadata_check: config.pr_metadata_check.clone(),
@@ -1179,6 +1211,8 @@ async fn run_review_input(
                 category_counts: outcome.category_counts,
                 deduplicated_count: outcome.deduplicated_count,
                 publication: Box::new(outcome.publication.clone()),
+                agent_tool_calls: outcome.agent_tool_calls,
+                agent_turn_budget_exhausted: outcome.agent_turn_budget_exhausted,
                 truncated_count: outcome.truncated_count,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
@@ -1716,6 +1750,7 @@ async fn recheck_reviewed_head(
         diff_override: None,
         previous_review_sha: None,
         verify_mode: VerifyMode::Simple,
+        agentic_generation_turns: 0,
         workspace_path: None,
         pr_metadata_check: config.pr_metadata_check,
     })
@@ -3163,9 +3198,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .with_head_clone_url(&pr.url)
             .with_pr_base_sha(&pr.base_sha);
         host.set_pr_head_sha(&pushes[0]);
-        run_with(&host, Arc::new(CannedProvider::new(vec![
+        Box::pin(run_with(&host, Arc::new(CannedProvider::new(vec![
             r#"{"summary":"Capacity is zero.","findings":[{"path":"src/capacity.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."}]}"#,
-        ])), None, &pushes[0]).await;
+        ])), None, &pushes[0])).await;
         let posted = host.review_requests.lock().unwrap().pop().unwrap().3;
         assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
         let finding = &posted.comments[0];
@@ -3186,12 +3221,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             r#"{"addressed":true,"evidence":"const CAPACITY: u32 = 0;","source":"restored"}"#,
             r#"{"summary":"ok","findings":[]}"#,
         ]));
-        run_incremental(
+        Box::pin(run_incremental(
             &host,
             Arc::clone(&provider),
             &pushes[0],
             job_at(&pr.head_sha),
-        )
+        ))
         .await;
 
         let reviews = host.review_requests.lock().unwrap();
@@ -6146,6 +6181,8 @@ path_instructions:
                 warnings: 1,
                 deduplicated_count: 0,
                 publication: _publication,
+                agent_tool_calls: 0,
+                agent_turn_budget_exhausted: false,
                 truncated_count: 0
             }
         )));
@@ -6196,7 +6233,7 @@ path_instructions:
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, truncated_count: 4
+                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, agent_tool_calls: 0, agent_turn_budget_exhausted: false, truncated_count: 4
                 } if publication.overflow == 0 && *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -6784,6 +6821,8 @@ path_instructions:
         ar_review::ReviewOutcome {
             approval: (Mode::Shadow, Decision::NotEligible),
             deduplicated_count: 0,
+            agent_tool_calls: 0,
+            agent_turn_budget_exhausted: false,
             truncated_count: 0,
             suppressed_count: 0,
             publication: PublicationCounts::default(),

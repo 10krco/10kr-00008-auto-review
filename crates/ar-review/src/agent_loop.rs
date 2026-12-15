@@ -141,6 +141,8 @@ pub struct Toolbox {
     calls: Arc<OnceLock<Option<CallIndex>>>,
     /// One unpredictable marker per review.
     nonce: String,
+    /// Maximum file content per read.
+    read_limit: usize,
     /// Workspace shared by all tools.
     root: PathBuf,
     /// Cache failed walks as well as successful indexes.
@@ -278,6 +280,14 @@ impl Toolbox {
             .join("\n")
     }
 
+    /// Allow larger reads while investigating the entire diff.
+    pub(super) fn for_generation(root: &Path, nonce: String) -> Self {
+        Self {
+            read_limit: 8192,
+            ..Self::with_nonce(root, nonce)
+        }
+    }
+
     /// Tools bounded to the workspace at `root`.
     #[inline]
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -336,7 +346,7 @@ impl Toolbox {
                         rel_path,
                         action.start_line,
                         action.end_line,
-                        READ_FILE_MAX_BYTES,
+                        self.read_limit,
                     )
                 });
                 Some(format_read_result(action.path.as_deref(), result))
@@ -355,11 +365,28 @@ impl Toolbox {
         }
     }
 
+    /// Fence untrusted workspace output before adding it to the conversation.
+    pub(super) async fn run_framed(
+        &self,
+        action: &AgentAction,
+        remaining: usize,
+    ) -> Option<String> {
+        let result = self.run(action).await?;
+        Some(fence_untrusted(
+            &action.tool,
+            &[],
+            &result,
+            remaining,
+            &self.nonce,
+        ))
+    }
+
     /// Use the same marker as the review prompt for all tool results.
     pub(super) fn with_nonce(root: impl Into<PathBuf>, nonce: String) -> Self {
         Self {
             calls: Arc::new(OnceLock::new()),
             nonce,
+            read_limit: READ_FILE_MAX_BYTES,
             root: root.into(),
             symbols: Arc::new(OnceLock::new()),
         }
@@ -496,11 +523,10 @@ where
             messages.push(Message::user(SOFT_REQUEST));
             continue;
         }
-        let Some(result) = toolbox.run(&action).await else {
+        let Some(framed) = toolbox.run_framed(&action, remaining).await else {
             return failed(&format!("unknown tool: {}", action.tool), messages, stats);
         };
         stats.tool_calls = stats.tool_calls.saturating_add(1);
-        let framed = fence_untrusted(&action.tool, &[], &result, remaining, &toolbox.nonce);
         // Never split a fence. Omit an oversized result entirely and
         // request the verdict outside any repository-controlled text.
         let fits = framed.len() <= remaining;

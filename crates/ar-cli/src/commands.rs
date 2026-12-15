@@ -318,6 +318,8 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
 
 /// `AgentCore` invocation handler for GitHub App installations.
 struct GitHubAgentcoreSemanticReviewHandler {
+    /// Operator-selected exploration limit.
+    agentic_generation_turns: usize,
     /// GitHub REST API base URL.
     api_url: String,
     /// Only a configured findings table retains postings across runtimes.
@@ -381,6 +383,7 @@ impl GitHubAgentcoreSemanticReviewHandler {
         let command = parse_chat_command(comment_body, "auto-review");
         let mut dispatcher =
             InlineDispatcher::new_with_host(Arc::clone(&host), Arc::clone(&self.llm))
+                .with_agentic_generation_turns(self.agentic_generation_turns)
                 .with_history(Arc::clone(&self.history))
                 .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
@@ -451,6 +454,7 @@ impl GitHubAgentcoreSemanticReviewHandler {
         }
 
         let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&self.llm))
+            .with_agentic_generation_turns(self.agentic_generation_turns)
             .with_history(Arc::clone(&self.history))
             .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
@@ -909,6 +913,7 @@ fn build_agentcore_serve_config(
             )?;
             let host: Arc<dyn ReviewHost> = Arc::<Client>::clone(&forgejo);
             let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm))
+                .with_agentic_generation_turns(ar_gateway::agentic_generation_turns())
                 .with_findings(Arc::clone(&findings));
             let chat_learnings = learnings
                 .clone()
@@ -948,6 +953,7 @@ fn build_agentcore_serve_config(
             )?;
             let github_handler: Arc<dyn InvocationHandler> =
                 Arc::new(GitHubAgentcoreSemanticReviewHandler {
+                    agentic_generation_turns: ar_gateway::agentic_generation_turns(),
                     evaluate_outcomes: args.findings_dynamodb_table.is_some(),
                     findings,
                     api_url: args.github_api_url,
@@ -2735,6 +2741,7 @@ mod tests {
             ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
                 .expect("signer");
         let handler = GitHubAgentcoreSemanticReviewHandler {
+            agentic_generation_turns: 0,
             evaluate_outcomes: true,
             findings: Arc::new(
                 ar_index::InMemoryFindingStore::new()
@@ -2776,6 +2783,7 @@ mod tests {
             ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
                 .expect("signer");
         let handler = GitHubAgentcoreSemanticReviewHandler {
+            agentic_generation_turns: 0,
             evaluate_outcomes: false,
             findings: Arc::new(
                 ar_index::InMemoryFindingStore::new()

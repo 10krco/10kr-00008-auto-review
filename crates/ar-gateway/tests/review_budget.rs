@@ -26,6 +26,12 @@ async fn review_budget_uses_startup_prices_and_operator_settings() -> anyhow::Re
     env::set_var("AR_REVIEW_COST_CAP_USD", "1");
     env::set_var("AR_REVIEW_COST_SOFT_FRACTION", "0.25");
     env::set_var("AR_REVIEW_TOKEN_CAP", "500000");
+    env::remove_var("AR_AGENTIC_GENERATION_TURNS");
+    anyhow::ensure!(ar_gateway::agentic_generation_turns() == 0);
+    for (raw, expected) in [("0", 0), ("invalid", 0), ("3", 3)] {
+        env::set_var("AR_AGENTIC_GENERATION_TURNS", raw);
+        anyhow::ensure!(ar_gateway::agentic_generation_turns() == expected);
+    }
     let provider =
         ScriptedProvider::with_responses([250_000, 250_000, 1_000_000].map(|input_tokens| {
             CompleteResponse {

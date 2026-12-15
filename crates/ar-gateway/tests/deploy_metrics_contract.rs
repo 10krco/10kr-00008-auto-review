@@ -268,3 +268,18 @@ mod scanner {
         assert_eq!(defined_recording_rules(rules), set(&["auto_review:a:5m"]));
     }
 }
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "Cargo integration test")]
+fn generation_tools_are_visible_on_dashboard() {
+    for metric in [
+        "auto_review_agent_tool_calls_total",
+        "auto_review_agent_turn_budget_exhausted_total",
+    ] {
+        assert!(
+            Metrics::new().render().contains(&format!("{metric} 0\n")),
+            "{metric}"
+        );
+        assert!(metric_names(DASHBOARD).contains(metric));
+    }
+}

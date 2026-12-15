@@ -33,8 +33,8 @@ pub mod webhook;
     reason = "Clippy honors the local pub_use expectation on this re-export"
 )]
 pub use startup::{
-    findings_path, outcome_backfill, outcome_judge, run_from_env, with_review_defaults,
-    StartupOptions,
+    agentic_generation_turns, findings_path, outcome_backfill, outcome_judge, run_from_env,
+    with_review_defaults, StartupOptions,
 };
 
 use alloc::sync::Arc;

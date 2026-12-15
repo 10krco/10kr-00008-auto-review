@@ -128,6 +128,7 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_PRICE_TABLE_PATH",
     "AR_REVIEW_COST_CAP_USD",
     "AR_REVIEW_TOKEN_CAP",
+    "AR_AGENTIC_GENERATION_TURNS",
     "AR_REVIEW_COST_SOFT_FRACTION",
     "AR_REVIEW_CONCURRENCY",
     "AR_LLM_MAX_INFLIGHT",
@@ -1790,8 +1791,10 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         tracing::info!(max, "review concurrency cap enabled (per provider)");
     }
     let feedback_hint = parse_env::<bool>("AR_FINDING_FEEDBACK_HINT").unwrap_or(true);
+    let turns = agentic_generation_turns();
     let with_shared_review_state = |builder: SpawningDispatcher| {
         let configured_builder = builder
+            .with_agentic_generation_turns(turns)
             .with_finding_feedback_hint(feedback_hint)
             .with_findings(Arc::clone(&findings))
             .with_history(Arc::clone(&history))
@@ -2280,6 +2283,13 @@ fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
         );
     }
     Ok(Some(token))
+}
+
+/// Read the operator setting once at gateway or `AgentCore` startup.
+#[inline]
+#[must_use = "pass the turn limit to the dispatcher"]
+pub fn agentic_generation_turns() -> usize {
+    parse_env::<usize>("AR_AGENTIC_GENERATION_TURNS").unwrap_or_default()
 }
 
 /// Load the price table and per-review defaults once for the gateway or CLI.
@@ -3659,6 +3669,7 @@ mod tests {
             ("AR_PRICE_TABLE_PATH", "/prices.json"),
             ("AR_REVIEW_COST_CAP_USD", "5.50"),
             ("AR_REVIEW_TOKEN_CAP", "25000"),
+            ("AR_AGENTIC_GENERATION_TURNS", "3"),
             ("AR_REVIEW_COST_SOFT_FRACTION", "0.75"),
         ];
         source.extend(budget_settings);
