@@ -355,10 +355,14 @@ mod tests {
     use alloc::sync::Arc;
     use ar_llm::testing::ScriptedProvider;
     use ar_llm::{CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider};
+    use ar_prompts::{fence_nonce, process_nonce_salt};
     use async_trait::async_trait;
     use serde_json::json;
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
+    /// Use the same fence when comparing requests within this process.
+    static FIXTURE_FENCE: LazyLock<String> =
+        LazyLock::new(|| fence_nonce("fixture", process_nonce_salt()));
 
     const REVIEW: &str = r#"{"summary":"done","findings":[]}"#;
     const READ: &str = r#"{"calls":[{"tool":"read_file","path":"notes"}]}"#;
@@ -463,7 +467,7 @@ mod tests {
             previous_review_sha: None,
             linked_issues: LinkedIssues::default(),
             prior_discussion: "",
-            fence_nonce: "0123456789abcdef",
+            fence_nonce: &FIXTURE_FENCE,
             verify_mode: VerifyMode::Simple,
             ignored_paths: &GlobSet::empty(),
             agentic_generation_turns: 0,
@@ -503,7 +507,7 @@ mod tests {
             previous_review_sha: None,
             linked_issues: LinkedIssues::default(),
             prior_discussion: "",
-            fence_nonce: "0123456789abcdef",
+            fence_nonce: &FIXTURE_FENCE,
             verify_mode: VerifyMode::Simple,
             ignored_paths,
             agentic_generation_turns: turns,
