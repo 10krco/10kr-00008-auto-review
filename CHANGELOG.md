@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.11.0] - 2026-12-15
+
+### Added
+
+- *(review)* publish a commit status per custom check (#536)
+
+### Other
+
+- release v1.10.0 (#546)
+
 ## [1.10.0] - 2026-12-15
 
 ### Added
