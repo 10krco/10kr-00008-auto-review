@@ -1338,11 +1338,14 @@ async fn reconcile_findings(
     llm: &LlmRouter,
     diff: &str,
     nonce: &str,
-    candidates: (&mut ReviewOutput, &History, &mut Annotations),
+    candidates: (&ReviewOutput, &History, &mut Annotations),
     metadata_blocks: bool,
     workspace: Option<&PreparedWorkspace>,
-) -> ThreadStatus {
-    let (output, history, labels) = candidates;
+) -> (ReviewOutput, ThreadStatus) {
+    let (original, history, labels) = candidates;
+    // History may coalesce occurrences with different verifier verdicts.
+    // Keep the original candidates until the final budget check.
+    let mut output = original.clone();
     let mut status = reconcile(args, llm, diff, nonce, workspace).await;
     history.reconcile(args, diff, &mut output.findings, labels, |finding| {
         finding.line_start == 0
@@ -1356,7 +1359,7 @@ async fn reconcile_findings(
     if status.needs_approval_confirmation() && !metadata_blocks && !has_new_blocker {
         status.confirm_approval(args).await;
     }
-    status
+    (output, status)
 }
 
 /// Review the whole PR with an optional push delta for walkthrough context.
@@ -1923,6 +1926,12 @@ async fn gate_metadata<'review>(
     Ok((args, metadata_blocker))
 }
 
+/// Include prior blockers in the body without reopening their threads.
+fn after_history(mut posting: Posting<'_>) -> Posting<'_> {
+    posting.max_inline_comments = 0;
+    posting
+}
+
 /// Always submit a self-contained partial review. Quiet reruns, approval,
 /// stale-request clearance and metadata rechecks require a complete review.
 async fn check_budget(
@@ -1942,9 +1951,14 @@ async fn check_budget(
     let note = format!("Merge recommendation: {recommendation}\n\nBudget exhausted ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
     let request = if let Some((draft, posting)) = partial {
         let output = draft.verified_only();
+        // Partial reviews have no persisted postings for feedback replies.
+        let partial_posting = Posting {
+            hint: false,
+            ..*posting
+        };
         let (mut request, _, mapped) = map_review_with_evidence(
             &output,
-            posting,
+            &partial_posting,
             false,
             &Annotations::default(),
             &ThreadStatus::default(),
@@ -1968,9 +1982,14 @@ async fn check_budget(
         }
     };
     let _guard = publication_lock(args).lock_owned().await;
-    args.host
+    if let Err(error) = args
+        .host
         .create_review(args.owner, args.repo, args.pr_number, &request)
-        .await?;
+        .await
+    {
+        // The dispatcher still needs to observe exhaustion exactly once.
+        tracing::warn!(%error, "could not publish the partial review after budget exhaustion");
+    }
     Err(ReviewError::BudgetExhausted { spent_usd, cap_usd })
 }
 
@@ -2014,12 +2033,12 @@ async fn review_with_walkthrough(
         gate_metadata(input, &llm, live.as_ref(), (&draft, &posting)).await?;
     let labels = &mut Annotations::default();
     labels.uncertain = take(&mut draft.uncertain);
-    let thread_status = reconcile_findings(
+    let (reconciled, thread_status) = reconcile_findings(
         &args,
         &llm,
         &diff,
         &fence_nonce,
-        (&mut draft.output, &history, labels),
+        (&draft.output, &history, labels),
         metadata_blocker.is_some(),
         workspace,
     )
@@ -2028,7 +2047,7 @@ async fn review_with_walkthrough(
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let (inputs, scope) = evidence(&args, &changed_files, &bot_login, increment, policy).await;
     let (mut req, rec, mut mapped) = map_review_with_evidence(
-        &draft.output,
+        &reconciled,
         &posting,
         metadata_blocker.is_some(),
         labels,
@@ -2037,7 +2056,7 @@ async fn review_with_walkthrough(
         (&config_advisory, inputs, policy),
     );
     let fixes = history::later::assess(&history, &args, &llm, increment, workspace, labels).await;
-    check_budget(&args, &llm, Some((&draft, &posting))).await?;
+    check_budget(&args, &llm, Some((&draft, &after_history(posting)))).await?;
     let inventory = table_files(changed_files, increment, args.increment_truncated);
     let guard = publication_lock(&args).lock_owned().await;
     let reviewer = (&*bot_login, prior.as_ref());
@@ -2047,7 +2066,7 @@ async fn review_with_walkthrough(
     let (footer, estimated_total_cost_usd) = cost_footer(&usage, llm.prices());
     let notice = pending_notice(&target, &args, &req, &bot_login).await;
     let (since, open, mut publication) =
-        history::later::since(&history, &args, store, fixes, &draft.output, labels).await;
+        history::later::since(&history, &args, store, fixes, &reconciled, labels).await;
     mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
         guidance,
@@ -2061,7 +2080,7 @@ async fn review_with_walkthrough(
         verdict: &review_verdict(&req.body, None, metadata_blocker.as_ref()),
     };
     let (body, fallback, mut findings) =
-        summary::render(&draft.output, &header, &since, mapped, &footer, &notice);
+        summary::render(&reconciled, &header, &since, mapped, &footer, &notice);
     let review_id = submit_with_summary(
         &args,
         &bot_login,
@@ -2809,11 +2828,7 @@ mod tests {
                 matches!(outcome, Err(ReviewError::BudgetExhausted { cap_usd: Some(_), spent_usd }) if spent_usd.is_finite())
             );
             let reviews = host.posted_reviews.lock().expect("reviews");
-            assert_eq!(
-                reviews.len(),
-                1,
-                "post partial review after verification stops"
-            );
+            assert_eq!(reviews.len(), 1);
             let request = reviews.first().expect("posted review");
             assert_eq!(request.event, expected);
             assert_eq!(request.commit_id, "abc123");
@@ -2831,6 +2846,10 @@ mod tests {
             let visible = format!("{} {:?}", request.body, request.comments);
             assert!(visible.contains("confirmed issue"), "{visible}");
             assert!(!visible.contains("hidden"), "{visible}");
+            if expected == ReviewEvent::RequestChanges {
+                assert_eq!(request.comments.len(), 1);
+                assert!(!visible.contains("reply @auto-review"), "{visible}");
+            }
         }
     }
 
@@ -3148,16 +3167,72 @@ mod tests {
             .contains("additional credential-like paths omitted"));
     }
 
-    #[expect(
-        clippy::absolute_paths,
-        clippy::expect_used,
-        reason = "local test fixture and labelled assertions"
-    )]
     async fn post_follow_up(
         anchor: Option<ar_forge::ReviewThreadAnchor>,
         addressed: bool,
         suffix: &str,
         deny_resolution: bool,
+    ) -> CreateReviewRequest {
+        run_follow_up(anchor, addressed, suffix, deny_resolution, None).await
+    }
+
+    fn follow_up_router(addressed: bool, token_cap: Option<u64>) -> Router {
+        use ar_llm::testing::ScriptedProvider;
+        let assessment = if addressed {
+            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
+        } else {
+            r#"{"addressed":false,"source":"reply","evidence":""}"#
+        };
+        let finding = r#"{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}"#;
+        let findings = if token_cap.is_some() {
+            format!("{finding},{finding}")
+        } else {
+            finding.to_owned()
+        };
+        let review = format!(r#"{{"summary":"check both calls","findings":[{findings}]}}"#);
+        let verdict = r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#;
+        let provider = Arc::new(ScriptedProvider::with_responses(
+            [review, verdict.to_owned(), assessment.to_owned()].map(|content| CompleteResponse {
+                content,
+                input_tokens: 1000,
+                output_tokens: 0,
+            }),
+        ));
+        Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )
+            .with(ModelTier::Cheap, provider)
+            .with_review_defaults(PriceTable::default(), None, token_cap, 0.6)
+    }
+
+    #[tokio::test]
+    async fn review_budget_keeps_verified_error_when_assessing_prior_threads() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let posted = run_follow_up(Some(anchor), false, "", false, Some(3000)).await;
+        assert_eq!(posted.event, ReviewEvent::RequestChanges);
+        assert!(
+            posted.comments.is_empty(),
+            "do not duplicate an existing inline discussion"
+        );
+        assert!(posted.body.contains("Handle failure"), "{}", posted.body);
+        assert!(posted
+            .body
+            .contains("Budget exhausted (token cap): 1 findings"));
+    }
+
+    #[expect(
+        clippy::absolute_paths,
+        clippy::expect_used,
+        reason = "local test fixture and labelled assertions"
+    )]
+    async fn run_follow_up(
+        anchor: Option<ar_forge::ReviewThreadAnchor>,
+        addressed: bool,
+        suffix: &str,
+        deny_resolution: bool,
+        token_cap: Option<u64>,
     ) -> CreateReviewRequest {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
         let concern =
@@ -3176,18 +3251,8 @@ mod tests {
             threads: Mutex::new(vec![thread]),
             ..FakeReviewHost::default()
         };
-        let assessment = if addressed {
-            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
-        } else {
-            r#"{"addressed":false,"source":"reply","evidence":""}"#
-        };
-        let llm = router_with(Arc::new(CannedProvider::new(vec![
-            assessment,
-            r#"{"summary":"check both calls","findings":[{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}]}"#,
-        ]))).with(ModelTier::Cheap, Arc::new(CannedProvider::new(vec![
-            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
-        ])));
-        let outcome = review_pull_request(ReviewArgs {
+        let llm = follow_up_router(addressed, token_cap);
+        let result = review_pull_request(ReviewArgs {
             review: ReviewSettings::default(),
             provider: "forgejo",
             finding_feedback_hint: true,
@@ -3218,8 +3283,23 @@ mod tests {
                 ..Default::default()
             },
         })
-        .await
-        .expect("post follow-up review");
+        .await;
+        if token_cap.is_some() {
+            assert!(matches!(
+                result,
+                Err(ReviewError::BudgetExhausted {
+                    spent_usd: _spent,
+                    cap_usd: None
+                })
+            ));
+            return host
+                .posted_reviews
+                .into_inner()
+                .expect("posted reviews")
+                .pop()
+                .expect("partial");
+        }
+        let outcome = result.expect("post follow-up review");
         assert_eq!(
             outcome.publication.threads_resolved,
             usize::from(addressed && !deny_resolution)

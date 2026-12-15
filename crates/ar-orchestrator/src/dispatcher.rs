@@ -6237,21 +6237,27 @@ path_instructions:
 
     #[tokio::test]
     async fn exhausted_review_posts_a_note_and_stays_pending_without_failure() {
-        for (config, limit) in [
-            ("", "$0.0050 of $0.0050"),
+        for (config, limit, reject_review) in [
+            ("", "$0.0050 of $0.0050", true),
+            ("", "$0.0050 of $0.0050", false),
             (
                 "review:\n  cost_cap_usd: 0.005000000000000001",
                 "$0.0050 of $0.0050",
+                false,
             ),
             (
                 "review:\n  cost_cap_usd: 1.0\n  token_cap: 1000",
                 "token cap",
+                false,
             ),
         ] {
             let host = Arc::new(
-                RecordingReviewHost::default()
-                    .with_pr_head_sha("deadbeef")
-                    .with_base_file("trunk", ".auto_review.yaml", config),
+                RecordingReviewHost {
+                    reject_review,
+                    ..RecordingReviewHost::default()
+                }
+                .with_pr_head_sha("deadbeef")
+                .with_base_file("trunk", ".auto_review.yaml", config),
             );
             let provider = Arc::new(CannedProvider {
                 input_tokens: 1000,
@@ -6279,21 +6285,30 @@ path_instructions:
                 format!("auto_review: budget exhausted ({limit})")
             );
             let reviews = host.review_requests.lock().unwrap();
-            assert_eq!(reviews.len(), 1, "post the budget note");
-            let request = &reviews[0].3;
-            assert_eq!(request.event, ar_forge::ReviewEvent::Comment);
-            assert_eq!(request.comments.len(), 0);
-            assert!(request
-                .body
-                .contains(&format!("Budget exhausted ({limit}): 0 findings")));
+            if reject_review {
+                assert!(reviews.is_empty());
+            } else {
+                assert_eq!(reviews.len(), 1, "post the budget note");
+                let request = &reviews[0].3;
+                assert_eq!(request.event, ar_forge::ReviewEvent::Comment);
+                assert_eq!(request.comments.len(), 0);
+                assert!(request
+                    .body
+                    .contains(&format!("Budget exhausted ({limit}): 0 findings")));
+            }
             assert_eq!(provider.seen.lock().unwrap().len(), 1);
             let seen = observer.seen.lock().unwrap();
-            assert!(matches!(
-                seen.last(),
-                Some(ReviewObservation::BudgetExhausted {
-                    duration: _duration
-                })
-            ));
+            assert_eq!(
+                seen.iter()
+                    .filter(|event| matches!(
+                        event,
+                        ReviewObservation::BudgetExhausted {
+                            duration: _duration
+                        }
+                    ))
+                    .count(),
+                1
+            );
             assert!(!seen.iter().any(|event| matches!(
                 event,
                 ReviewObservation::Failed {
