@@ -1122,3 +1122,25 @@ async fn neighbours_exclude_not_addressed() -> Result<(), Box<dyn Error>> {
 async fn neighbours_exclude_unknown() -> Result<(), Box<dyn Error>> {
     assert_evaluation_excluded(Verdict::Unknown, "unknown").await
 }
+
+#[test]
+fn external_store_can_construct_a_bounded_dismissal_history() {
+    use ar_index::findings::{Candidate, DismissalHistory};
+
+    const WINDOW: usize = 5_000;
+    let rows = (0..=WINDOW)
+        .map(|index| Candidate {
+            embedding: Some(vec![0, 0, 128, 63]), // 1.0 in the documented little-endian format.
+            embedding_model: Some("model".into()),
+            finding_id: index.to_string(),
+            outcome: "dismissed_incorrect".into(),
+            posted_at: 1,
+            pr_number: 7,
+        })
+        .collect();
+    let history = DismissalHistory::new(rows);
+    let ranked = history.rank(&[1.0], "model", 0.9, 60, 2, usize::MAX);
+    assert_eq!(ranked.len(), WINDOW);
+    assert_eq!(ranked.first().map(|row| row.0.as_str()), Some("0"));
+    assert_eq!(ranked.last().map(|row| row.0.as_str()), Some("4999"));
+}

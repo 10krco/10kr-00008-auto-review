@@ -52,15 +52,18 @@ pub enum Verdict {
 
 /// Only fields needed for feedback matching. Keep full finding text out of reads.
 #[derive(sqlx::FromRow)]
-#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
-pub(crate) struct Candidate {
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "finding stores construct the complete input by name"
+)]
+pub struct Candidate {
     /// Little-endian f32 components.
     pub embedding: Option<Vec<u8>>,
     /// Model used for the vector.
     pub embedding_model: Option<String>,
     /// Stable marker.
     pub finding_id: String,
-    /// Current verdict or feedback.
+    /// Ranking considers `addressed`, `dismissed_wont_fix` and `dismissed_incorrect`.
     pub outcome: String,
     /// Unix seconds.
     pub posted_at: i64,
@@ -328,8 +331,12 @@ pub trait FindingStore: Send + Sync {
 pub struct DismissalHistory(Vec<Candidate>);
 
 impl DismissalHistory {
-    /// Wrap a newest-first repository window.
-    pub(crate) const fn new(rows: Vec<Candidate>) -> Self {
+    /// Keep the first 5,000 postings from a single repository, newest first.
+    /// Supply rows in that order before filtering on model, outcome or age.
+    #[inline]
+    #[must_use = "rank the history against candidate embeddings"]
+    pub fn new(mut rows: Vec<Candidate>) -> Self {
+        rows.truncate(FINDING_WINDOW);
         Self(rows)
     }
 
