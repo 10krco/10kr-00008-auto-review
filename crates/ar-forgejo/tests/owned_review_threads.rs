@@ -7,7 +7,7 @@
     reason = "Wiremock JSON fixtures use small JSON numbers and known object keys"
 )]
 mod tests {
-    use ar_forge::{DiffSide, OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
+    use ar_forge::{DiffSide, OwnedReviewThread, ReviewHost, ReviewThreadAnchor};
     use ar_forgejo::Client;
     use core::slice;
     use serde_json::{json, Value};
@@ -114,6 +114,147 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "require both public listings to include the next review"
+    )]
+    async fn review_listings_continue_after_a_full_page_without_fetching_api_settings() {
+        let (server, client) = setup("15.0.0", json!({})).await;
+        let full: Vec<_> = (1..=50).map(|id| json!({"id":id})).collect();
+        for (page, rows) in [("1", json!(full)), ("2", json!([{"id":51}]))] {
+            reviews(
+                &server,
+                page,
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "51")
+                    .set_body_json(rows),
+            )
+            .await;
+        }
+        let regular = ReviewHost::list_pull_reviews(&client, "acme", "demo", 7)
+            .await
+            .expect("display listing");
+        let update = client
+            .list_pull_reviews_for_update("acme", "demo", 7)
+            .await
+            .expect("submission inventory");
+        for rows in [regular, update] {
+            assert!(rows.iter().map(|row| row.id).eq(1..=51));
+        }
+    }
+
+    async fn page_limit(server: &MockServer, limit: usize) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"max_response_items":limit})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "require all visible reviews through the last allowed page"
+    )]
+    async fn pending_reviews_can_hide_every_row_except_the_last_allowed_page() {
+        let (server, client) = setup("15.0.0", json!({})).await;
+        page_limit(&server, 1).await;
+        reviews(
+            &server,
+            "100",
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", "100")
+                .set_body_json(json!([{"id":100}])),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(REVIEWS))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "100")
+                    .set_body_json(json!([])),
+            )
+            .with_priority(10)
+            .expect(99)
+            .mount(&server)
+            .await;
+        let rows = client
+            .list_pull_reviews_for_update("acme", "demo", 7)
+            .await
+            .expect("total includes hidden pending reviews");
+        assert!(rows.iter().map(|row| row.id).eq([100]));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "reject oversized inventories before requesting another page"
+    )]
+    async fn submission_inventory_rejects_oversized_pages_and_excessive_page_counts() {
+        let oversized: Vec<_> = (1..=51).map(|id| json!({"id":id})).collect();
+        for (limit, count, rows) in [
+            (50, "51", json!(oversized)),
+            (1, "3", json!([{"id":1},{"id":2}])),
+            (1, "101", json!([])),
+        ] {
+            let (server, client) = setup("15.0.0", json!({})).await;
+            page_limit(&server, limit).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", count)
+                    .set_body_json(rows),
+            )
+            .await;
+            let error = client
+                .list_pull_reviews_for_update("acme", "demo", 7)
+                .await
+                .expect_err("inventory exceeds a pagination limit");
+            assert_eq!(
+                error.message(),
+                "incomplete Forgejo review inventory",
+                "total {count}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "distinguish invalid links from an unmocked page"
+    )]
+    async fn submission_inventory_rejects_inconsistent_page_links() {
+        for links in [
+            "<?page=3>; rel=\"next\", <?page=3>; rel=\"last\"",
+            "<?page=2>; rel=\"next\", <?page=1>; rel=\"last\"",
+            "<?page=2>; rel=\"next\", <?page=101>; rel=\"last\"",
+            "<?page=2>; rel=\"last\"",
+        ] {
+            let (server, client) = setup("16.0.0", json!({})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("Link", links)
+                    .set_body_json(json!([{"id":1}])),
+            )
+            .await;
+            let error = client
+                .list_pull_reviews_for_update("acme", "demo", 7)
+                .await
+                .expect_err("cannot verify the next page");
+            assert_eq!(
+                error.message(),
+                "incomplete Forgejo review inventory",
+                "{links}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[expect(clippy::expect_used, reason = "assert public host response")]
     async fn inline_review_comments_reject_ambiguous_empty_page() {
         let (server, client) = setup("15.0.0", json!({})).await;
@@ -141,7 +282,7 @@ mod tests {
         let (server, client) = setup("16.0.0", json!({})).await;
         for (page, id, links) in [
             ("1", 1, "<https://example.test/reviews?page=2>; rel=\"next\", <https://example.test/reviews?page=2>; rel=\"last\""),
-            ("2", 2, "<https://example.test/reviews?page=2>; rel=\"last\""),
+            ("2", 2, "<https://example.test/reviews?page=1>; rel=\"prev\", <https://example.test/reviews?page=2>; rel=\"last\""),
         ] {
             reviews(
                 &server,
