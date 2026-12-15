@@ -35,15 +35,17 @@ mod tests {
             note["body"] = json!(first);
             let mut other = comment(1, 11, 42, 8, "2026-11-20T00:00:01Z");
             other["body"] = json!(second);
+            let mut human = comment(1, 12, 51, 8, "2026-11-20T00:00:02Z");
+            human["body"] = json!("Human discussion");
             reviews(
                 &server,
                 "1",
                 ResponseTemplate::new(200)
                     .insert_header("x-total-count", "1")
-                    .set_body_json(json!([{"id":1,"comments_count":2}])),
+                    .set_body_json(json!([{"id":1,"comments_count":3}])),
             )
             .await;
-            review_comments(&server, 1, json!([note, other])).await;
+            review_comments(&server, 1, json!([note, other, human])).await;
             note["resolver"] = json!({"id":42});
             Mock::given(method("POST"))
                 .and(path(RESOLVE))
@@ -464,20 +466,127 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "require the complete grouped inventory")]
+    async fn grouped_anchor_requires_a_representable_new_line_and_a_shared_head() {
+        for (line, other_commit, anchor) in [
+            (
+                8,
+                "head",
+                Some(ReviewThreadAnchor::new_side("head".to_owned(), 8)),
+            ),
+            (8, "other", None),
+            (-8, "head", None),
+            (1 << 32, "head", None),
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "1")
+                    .set_body_json(json!([{"id":1, "comments_count":2, "commit_id":"head"}])),
+            )
+            .await;
+            let mut first = comment(1, 10, 42, line, "2026-11-20T00:00:00Z");
+            first["commit_id"] = json!("head");
+            let mut second = comment(1, 11, 42, line, "2026-11-20T00:00:01Z");
+            second["commit_id"] = json!(other_commit);
+            let blocker = format!("{FINDING}\n\nAdditional finding");
+            second["body"] = json!(blocker);
+            review_comments(&server, 1, json!([first, second])).await;
+
+            let threads = client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await
+                .expect("two blockers at one anchor");
+            assert_eq!(threads.len(), 1);
+            assert_eq!(threads[0].additional_findings, [blocker]);
+            assert_eq!(threads[0].anchor, anchor, "{line} on {other_commit}");
+            assert_eq!(
+                threads[0].historical_anchor, anchor,
+                "{line} on {other_commit}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_inventory_rejects_invalid_root_metadata() {
+        for (field, value) in [
+            ("pull_request_review_id", json!(2)),
+            ("id", json!(0)),
+            ("user", json!({"id":0})),
+            ("path", json!("")),
+            ("position", json!(0)),
+            ("resolver", json!({"id":0})),
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", "1")
+                    .set_body_json(json!([{"id":1,"comments_count":1}])),
+            )
+            .await;
+            let mut row = root();
+            row[field] = value;
+            review_comments(&server, 1, json!([row])).await;
+            let inventory = client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await;
+            assert!(inventory.is_err(), "accepted invalid {field}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "distinguish invalid pagination from a failed comment fetch"
+    )]
+    async fn strict_inventory_checks_review_ids_and_reported_totals_before_fetching_comments() {
+        for (count, rows) in [
+            ("1", json!([{"id":0, "comments_count":0}])),
+            ("1", json!([])),
+            ("0", json!([{"id":1, "comments_count":0}])),
+        ] {
+            let (server, client) = setup("18.0.0", json!({"id":42})).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200)
+                    .insert_header("X-Total-Count", count)
+                    .set_body_json(&rows),
+            )
+            .await;
+            let error = client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await
+                .expect_err("unverified review listing");
+            assert_eq!(
+                error.message(),
+                "incomplete Forgejo review pagination",
+                "{count}: {rows}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[expect(clippy::expect_used, reason = "reject an unverifiable token identity")]
-    async fn refuses_missing_numeric_identity() {
-        let (server, client) = setup("18.0.0", json!({"login":"mentions-only"})).await;
-        reviews(
-            &server,
-            "1",
-            ResponseTemplate::new(200).set_body_json(json!([])),
-        )
-        .await;
-        forbid_writes(&server).await;
-        client
-            .unresolved_owned_review_threads("acme", "demo", 7)
-            .await
-            .expect_err("the configured login cannot stand in for the numeric ID");
+    async fn refuses_missing_or_zero_numeric_identity() {
+        for user in [json!({"login":"mentions-only"}), json!({"id":0})] {
+            let (server, client) = setup("18.0.0", user).await;
+            reviews(
+                &server,
+                "1",
+                ResponseTemplate::new(200).set_body_json(json!([])),
+            )
+            .await;
+            forbid_writes(&server).await;
+            client
+                .unresolved_owned_review_threads("acme", "demo", 7)
+                .await
+                .expect_err("the configured login cannot stand in for the numeric ID");
+        }
     }
 
     #[tokio::test]

@@ -87,11 +87,15 @@ impl CommentRow {
         }
     }
 
-    /// A persisted new-side line is usable only if it was not blamed to another commit.
-    fn owned_anchor(&self, review_head: Option<&str>) -> Option<ReviewThreadAnchor> {
+    /// The group key is nonzero. Only a new-side line attributed to the review head is usable.
+    fn owned_anchor(
+        &self,
+        signed_line: i64,
+        review_head: Option<&str>,
+    ) -> Option<ReviewThreadAnchor> {
         let head = review_head.filter(|sha| !sha.is_empty())?;
-        let line = u32::try_from(self.position).ok().filter(|line| *line > 0)?;
-        (self.original_position == 0 && self.commit_id.as_deref() == Some(head))
+        let line = u32::try_from(signed_line).ok()?;
+        (self.commit_id.as_deref() == Some(head))
             .then(|| ReviewThreadAnchor::new_side(head.to_owned(), line))
     }
 
@@ -273,7 +277,7 @@ fn collect_owned_roots(
     }
     // Review ID and PR are already fixed by the enclosing request. This is
     // Forgejo's persisted conversation key, not an anchor in the latest diff.
-    for mut group in groups.into_values() {
+    for ((_, signed_line), mut group) in groups {
         group.sort_unstable_by_key(|comment| (comment.created_at, comment.id));
         let mut ordered = group.into_iter();
         let Some(root) = ordered.next() else {
@@ -302,7 +306,7 @@ fn collect_owned_roots(
             // Forgejo uses the same native thread for independent inline
             // findings posted at this anchor. Resolving its root clears them all.
             let review_head = review.commit_id.as_deref();
-            let mut anchor = root.owned_anchor(review_head);
+            let mut anchor = root.owned_anchor(signed_line, review_head);
             let mut blockers = Vec::new();
             let mut replies = Vec::new();
             for comment in ordered {
