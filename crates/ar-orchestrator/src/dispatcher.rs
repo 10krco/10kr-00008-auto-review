@@ -5527,7 +5527,7 @@ path_instructions:
         let host = Arc::new(recording);
         let dispatcher = InlineDispatcher::new_with_host(
             Arc::<RecordingReviewHost>::clone(&host),
-            Arc::new(router_with(provider)),
+            Arc::new(router_with(provider).with(ModelTier::Embedding, Arc::new(ConstantEmbedder))),
         )
         .with_findings(Arc::new(store));
         dispatcher.dispatch(job_at(&pr.head_sha)).await;
@@ -5539,6 +5539,15 @@ path_instructions:
                 .fetch_all(&pool)
                 .await
                 .unwrap();
+        let embedded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM review_findings
+             WHERE embed_text = category || ': ' || message_excerpt
+               AND embedding = X'0000803F00000000' AND embedding_model = 'embedding-model'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(embedded, 2);
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[0].3.comments[0].old_position, Some(2));
         assert_eq!(ranges, [(6, 6), (6, 12)]);

@@ -5,7 +5,9 @@ extern crate alloc;
 mod dynamo;
 use alloc::sync::Arc;
 use ar_index::{
-    findings::{Evaluation, Finding, FindingKey, FindingPr, ReviewRun},
+    findings::{
+        Evaluation, EvaluationSource, Finding, FindingEmbedding, FindingKey, FindingPr, ReviewRun,
+    },
     FindingStore, SqliteFindingStore,
 };
 use core::error::Error;
@@ -643,5 +645,419 @@ async fn check_reopen(
     assert_eq!(acknowledged.outcome, "addressed");
     assert_eq!(acknowledged.final_head_sha, None);
     store.set_outcome(key, evaluation).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert persisted column types and opt-out"
+)]
+async fn finding_embeddings_migrate_independently_and_remain_optional() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    let store = SqliteFindingStore::open(&path).await?;
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    let pool = sqlx::SqlitePool::connect(path.to_str().ok_or("path")?).await?;
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name,type FROM pragma_table_info('review_findings')
+         WHERE name IN ('embed_text','embedding','embedding_model') ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        columns,
+        [
+            ("embed_text".into(), "TEXT".into()),
+            ("embedding".into(), "BLOB".into()),
+            ("embedding_model".into(), "TEXT".into()),
+        ]
+    );
+    sqlx::query("ALTER TABLE review_findings DROP COLUMN embedding")
+        .execute(&pool)
+        .await?;
+    SqliteFindingStore::open(&path).await?;
+    SqliteFindingStore::open(&path).await?;
+    let absent: bool = sqlx::query_scalar(
+        "SELECT embed_text IS NULL AND embedding IS NULL AND embedding_model IS NULL FROM review_findings",
+    ).fetch_one(&pool).await?;
+    assert!(absent);
+    Ok(())
+}
+
+/// Exercise the same published data and query contract on both backends.
+async fn embedded_stores() -> Result<[Box<dyn FindingStore>; 2], Box<dyn Error>> {
+    Ok([
+        Box::new(ar_index::InMemoryFindingStore::new().await?),
+        Box::new(ar_index::DynamoDbFindingStore::from_parts(
+            Arc::new(dynamo::Fake::default()),
+            "findings",
+        )),
+    ])
+}
+
+fn vector(embedding: Vec<f32>) -> FindingEmbedding {
+    FindingEmbedding {
+        embed_text: "correctness: message".into(),
+        embedding,
+        embedding_model: "model".into(),
+    }
+}
+
+async fn addressed(store: &dyn FindingStore) -> Result<(), Box<dyn Error>> {
+    let (run, findings) = fixture();
+    store
+        .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
+        .await?;
+    store
+        .record_addressed(
+            &FindingKey {
+                pr: run.pr,
+                finding_id: "id".into(),
+                review_id: 2,
+            },
+            EvaluationSource::Deterministic,
+            11,
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert the published neighbourhood"
+)]
+async fn dismissal_neighbours_follow_feedback_and_purge() -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Feedback, FeedbackVerb};
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        let query =
+            || store.dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 1.0, 2, 11, 5);
+        assert_eq!(query().await?, [("id".into(), 1, "addressed".into(), 1.0)]);
+        let (run, findings) = fixture();
+        let key = FindingKey {
+            pr: run.pr.clone(),
+            finding_id: "id".into(),
+            review_id: 2,
+        };
+        for (verb, outcome, author) in [
+            (FeedbackVerb::Wontfix, "dismissed_wont_fix", false),
+            (FeedbackVerb::Incorrect, "dismissed_incorrect", true),
+        ] {
+            store
+                .record_feedback(
+                    &key,
+                    &Feedback {
+                        actor_is_author: author,
+                        actor_login: author.to_string(),
+                        created_at: 12,
+                        reason: None,
+                        source_comment_id: 42,
+                        verb,
+                    },
+                )
+                .await?;
+            store
+                .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 1.0])])
+                .await?;
+            assert_eq!(query().await?, [("id".into(), 1, outcome.into(), 1.0)]);
+        }
+        store.purge_older_than(11).await?;
+        assert_eq!(query().await?.len(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_another_provider() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("forgejo", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_another_owner() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "other", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_another_repository() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "other", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_another_model() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model-v2", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_age_boundary() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 1, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_future_posting() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 9, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_below_threshold() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[0.6, 0.8], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_dimension_mismatch() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0], "model", 0.0, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_zero_query() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[0.0, 0.0], "model", 0.0, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+async fn neighbours_exclude_zero_limit() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 0)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "check pending outcome")]
+async fn neighbours_exclude_pending() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        let (run, findings) = fixture();
+        store
+            .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
+            .await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "zero placeholders never qualify")]
+async fn neighbours_exclude_zero_embedding() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        let (run, findings) = fixture();
+        store
+            .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 0.0])])
+            .await?;
+        store
+            .record_addressed(
+                &FindingKey {
+                    pr: run.pr,
+                    finding_id: "id".into(),
+                    review_id: 2,
+                },
+                EvaluationSource::Deterministic,
+                11,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.0, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert binary layout and newest-first bound"
+)]
+async fn neighbours_only_search_newest_five_thousand_before_filtering() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    let store = SqliteFindingStore::open(&path).await?;
+    addressed(&store).await?;
+    let pool = sqlx::SqlitePool::connect(path.to_str().ok_or("path")?).await?;
+    let stored: (String, Vec<u8>, String) =
+        sqlx::query_as("SELECT embed_text,embedding,embedding_model FROM review_findings")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        stored,
+        (
+            "correctness: message".into(),
+            vec![0, 0, 128, 63, 0, 0, 0, 0],
+            "model".into()
+        )
+    );
+    let (mut run, [finding]) = fixture();
+    run.review_id = Some(3);
+    run.posted_at = 11;
+    let mut newer: Vec<_> = (u32::MIN..4999)
+        .map(|n| Finding {
+            finding_id: n.to_string(),
+            ..finding.clone()
+        })
+        .collect();
+    store.record_findings(&run, &newer).await?;
+    let query =
+        || store.dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 10, 12, 1);
+    assert_eq!(query().await?.len(), 1);
+    run.review_id = Some(4);
+    newer.truncate(1);
+    store.record_findings(&run, &newer).await?;
+    assert_eq!(query().await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert ranking before truncation"
+)]
+async fn neighbours_rank_by_similarity_before_limiting() -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        addressed(&*store).await?;
+        let (mut run, findings) = fixture();
+        run.pr.pr_number = 2;
+        run.posted_at = 11;
+        store
+            .record_embedded_findings(&run, &findings, &[vector(vec![0.6, 0.8])])
+            .await?;
+        store
+            .record_addressed(
+                &FindingKey {
+                    pr: run.pr,
+                    finding_id: "id".into(),
+                    review_id: 2,
+                },
+                EvaluationSource::Deterministic,
+                11,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 1)
+                .await?,
+            [("id".into(), 1, "addressed".into(), 1.0)]
+        );
+    }
     Ok(())
 }

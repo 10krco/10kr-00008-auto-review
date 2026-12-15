@@ -534,11 +534,15 @@ long-term snippet retention is undesirable.
 
 The gateway also retains review costs, paths, titles, up to 280 characters
 of each inline finding message, and any recorded feedback including actor
-logins and reasons. These can reveal private code and discussion. Restrict
+logins and reasons. With an embedding tier, the gateway also sends each
+posted finding's category and **full message** to that provider and stores
+the combined text, model name and vector with the finding. The 280-character
+excerpt limit does not apply to this text. Both text and vectors can reveal
+private code and discussion. Review provider retention separately. Restrict
 access to the findings database and backups. Set `AR_FINDINGS_DB=:memory:`
 to avoid persistence. Otherwise schedule `auto-review history purge` with
 the gateway's database paths. Expiring a run also removes its findings and
-feedback. Rotate backups separately.
+feedback, including the embedding text and vector. Rotate backups separately.
 
 ### T6a. Unauthenticated operator endpoints
 

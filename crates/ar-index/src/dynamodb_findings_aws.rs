@@ -3,11 +3,13 @@
     clippy::pattern_type_mismatch,
     reason = "Destructure borrowed enum variants without ref bindings, which clippy::ref_patterns forbids"
 )]
-use crate::dynamodb_findings::{Change, DynamoDbFindingStoreClient};
+use crate::dynamodb_findings::{Change, DynamoDbFindingStoreClient, Recent};
 
+use crate::sqlite_learnings::vec_f32_to_bytes;
 use alloc::collections::BTreeMap;
 use async_trait::async_trait;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::{
     operation::transact_write_items::TransactWriteItemsError,
     types::{AttributeValue, Delete, TransactWriteItem, Update},
@@ -57,12 +59,60 @@ impl DynamoDbFindingStoreClient for Client {
     }
 
     #[inline]
+    async fn recent(
+        &self,
+        table: &str,
+        pk: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Recent>, Option<String>), Error> {
+        let start = cursor.map(|sk| {
+            HashMap::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::S(sk.into())),
+            ])
+        });
+        let page = self
+            .query()
+            .table_name(table)
+            .consistent_read(true)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
+            .expression_attribute_values(":pk", AttributeValue::S(pk.into()))
+            .expression_attribute_values(":prefix", AttributeValue::S("RECENT#".into()))
+            .scan_index_forward(false)
+            .limit(i32::try_from(limit).map_err(failed)?)
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(failed)?;
+        let mut items = Vec::new();
+        for item in page.items() {
+            let string = |name: &str| item.get(name).and_then(|value| value.as_s().ok()).cloned();
+            items.push(Recent {
+                sk: string("sk").ok_or_else(|| failed(()))?,
+                outcome: string("payload").ok_or_else(|| failed(()))?,
+                embedding_model: string("embedding_model"),
+                embedding: item
+                    .get("embedding")
+                    .and_then(|value| value.as_b().ok())
+                    .map(|blob| blob.as_ref().to_vec()),
+            });
+        }
+        let next = page
+            .last_evaluated_key()
+            .and_then(|key| key.get("sk"))
+            .and_then(|value| value.as_s().ok())
+            .cloned();
+        Ok((items, next))
+    }
+    #[inline]
     async fn write(&self, table: &str, changes: Vec<Change>) -> Result<bool, Error> {
         // A single outcome edit needs only UpdateItem. Compare the exact
         // marker snapshot (including every source) used to decide eligibility.
         if let [Change {
             pk,
             sk,
+            embedding: None,
             before: Some(old),
             after: Some(new),
         }] = changes.as_slice()
@@ -132,6 +182,21 @@ fn transaction(table: &str, change: Change) -> Result<TransactWriteItem, Error> 
             .update_expression("SET #body = :new")
             .expression_attribute_names("#body", "payload")
             .expression_attribute_values(":new", AttributeValue::S(after));
+        if let Some(vector) = change.embedding {
+            update = update
+                .update_expression(
+                    "SET #body = :new, #text = :text, #vector = :embedding, #model = :model",
+                )
+                .expression_attribute_names("#text", "embed_text")
+                .expression_attribute_names("#vector", "embedding")
+                .expression_attribute_names("#model", "embedding_model")
+                .expression_attribute_values(":text", AttributeValue::S(vector.embed_text))
+                .expression_attribute_values(
+                    ":embedding",
+                    AttributeValue::B(Blob::new(vec_f32_to_bytes(&vector.embedding))),
+                )
+                .expression_attribute_values(":model", AttributeValue::S(vector.embedding_model));
+        }
         update = if let Some(old) = change.before {
             update
                 .condition_expression("#body = :old")

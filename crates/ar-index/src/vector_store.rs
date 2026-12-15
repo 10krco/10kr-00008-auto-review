@@ -1,5 +1,6 @@
 //! Repository-scoped storage and similarity search for symbol embeddings.
 
+use crate::embed::cosine_similarity;
 use crate::embed::EmbeddedSymbol;
 use crate::repo_scope::RepoScope;
 use async_trait::async_trait;
@@ -187,25 +188,6 @@ fn symbol_key(symbol: &EmbeddedSymbol) -> (String, String, u32) {
         symbol.indexed.symbol.name.clone(),
         symbol.indexed.symbol.line_start,
     )
-}
-
-/// Cosine similarity of two equal-length vectors; 0.0 when the lengths
-/// differ, either is empty, or either has zero magnitude.
-#[expect(
-    clippy::float_arithmetic,
-    reason = "cosine similarity over f32 embeddings is inherently float arithmetic"
-)]
-fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
-    if left.len() != right.len() || left.is_empty() {
-        return 0.0;
-    }
-    let dot: f32 = left.iter().zip(right.iter()).map(|(x, y)| x * y).sum();
-    let norm_a = left.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b = right.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return 0.0;
-    }
-    dot / (norm_a * norm_b)
 }
 
 #[cfg(test)]

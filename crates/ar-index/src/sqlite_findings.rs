@@ -1,8 +1,10 @@
 //! Persistent review runs and per-comment state.
 use crate::findings::{
-    Evaluation, EvaluationSource, Feedback, Finding, FindingKey, FindingPr, FindingStore,
-    ReviewRun, StoredFinding,
+    rank, validate_embeddings, Candidate, Evaluation, EvaluationSource, Feedback, Finding,
+    FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+    FINDING_WINDOW,
 };
+use crate::sqlite_learnings::vec_f32_to_bytes;
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -33,6 +35,9 @@ CREATE TABLE IF NOT EXISTS review_findings (
       REFERENCES review_runs(provider, owner, repo, pr_number, review_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS findings_pr ON review_findings(provider, owner, repo, pr_number);
+CREATE INDEX IF NOT EXISTS findings_recent ON review_findings(
+    provider,owner,repo,posted_at DESC,pr_number DESC,review_id DESC,finding_id DESC
+);
 CREATE INDEX IF NOT EXISTS findings_posted ON review_findings(posted_at);
 CREATE TABLE IF NOT EXISTS judgment_slots (
     finding_id TEXT NOT NULL, review_id INTEGER NOT NULL, final_head_sha TEXT NOT NULL,
@@ -213,6 +218,41 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn dismissal_neighbours(
+        &self,
+        provider: &str,
+        owner: &str,
+        repo: &str,
+        query: &[f32],
+        model: &str,
+        min_similarity: f32,
+        max_age: i64,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, u64, String, f32)>, sqlx::Error> {
+        let candidates = sqlx::query_as::<_, Candidate>(
+            "SELECT finding_id,pr_number,outcome,posted_at,embedding_model,embedding
+             FROM review_findings WHERE provider=? AND owner=? AND repo=?
+             ORDER BY posted_at DESC,pr_number DESC,review_id DESC,finding_id DESC LIMIT ?",
+        )
+        .bind(provider)
+        .bind(owner)
+        .bind(repo)
+        .bind(i64::try_from(FINDING_WINDOW).unwrap_or(i64::MAX))
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rank(
+            candidates,
+            query,
+            model,
+            min_similarity,
+            max_age,
+            now,
+            limit,
+        ))
+    }
+
+    #[inline]
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error> {
         sqlx::query_as(
             "SELECT * FROM review_findings WHERE provider=? AND owner=? AND repo=?
@@ -267,6 +307,73 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn record_embedded_findings(
+        &self,
+        run: &ReviewRun,
+        findings: &[Finding],
+        embeddings: &[FindingEmbedding],
+    ) -> Result<(), sqlx::Error> {
+        validate_embeddings(findings, embeddings)?;
+        let mut tx = self.pool().begin().await?;
+        // Reserve negative local keys for summary-only runs. Allocate in the
+        // insert so concurrent runs on the same commit remain distinct.
+        sqlx::query(
+            "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
+            VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MIN(review_id),0)-1 FROM review_runs
+              WHERE provider=?1 AND owner=?2 AND repo=?3 AND pr_number=?4 AND review_id<0)),
+              ?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
+        )
+        .bind(&run.pr.provider)
+        .bind(&run.pr.owner)
+        .bind(&run.pr.repo)
+        .bind(sql_id(run.pr.pr_number)?)
+        .bind(run.review_id.map(sql_id).transpose()?)
+        .bind(&run.head_sha)
+        .bind(run.posted_at)
+        .bind(run.incremental)
+        .bind(run.findings_posted)
+        .bind(run.errors)
+        .bind(run.warnings)
+        .bind(run.notes)
+        .bind(run.verifier_dropped)
+        .bind(run.cost_usd)
+        .execute(&mut *tx)
+        .await?;
+        for (position, finding) in findings.iter().enumerate() {
+            let embedding = embeddings.get(position);
+            sqlx::query(
+                "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+                finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt,coordinate_version,embed_text,embedding,embedding_model)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?) ON CONFLICT(finding_id,review_id) DO NOTHING",
+            )
+            .bind(&run.pr.provider)
+            .bind(&run.pr.owner)
+            .bind(&run.pr.repo)
+            .bind(sql_id(run.pr.pr_number)?)
+            .bind(sql_id(run.review_id.ok_or_else(|| sqlx::Error::Protocol("finding without a review".into()))?)?)
+            .bind(&run.head_sha)
+            .bind(run.posted_at)
+            .bind(&finding.finding_id)
+            .bind(&finding.fp_anchor)
+            .bind(&finding.fp_text)
+            .bind(&finding.path)
+            .bind(finding.line_start)
+            .bind(finding.line_end)
+            .bind(&finding.severity)
+            .bind(&finding.category)
+            .bind(&finding.title)
+            .bind(&finding.message_excerpt)
+            .bind(embedding.map(|item| &item.embed_text))
+            .bind(embedding.map(|item| vec_f32_to_bytes(&item.embedding)))
+            .bind(embedding.map(|item| &item.embedding_model))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+
+    #[inline]
     async fn record_feedback(
         &self,
         key: &FindingKey,
@@ -294,67 +401,6 @@ impl<T: Database> FindingStore for T {
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
-    }
-
-    #[inline]
-    async fn record_findings(
-        &self,
-        run: &ReviewRun,
-        findings: &[Finding],
-    ) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool().begin().await?;
-        // Reserve negative local keys for summary-only runs. Allocate in the
-        // insert so concurrent runs on the same commit remain distinct.
-        sqlx::query(
-            "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
-            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
-            VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MIN(review_id),0)-1 FROM review_runs
-              WHERE provider=?1 AND owner=?2 AND repo=?3 AND pr_number=?4 AND review_id<0)),
-              ?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
-        )
-        .bind(&run.pr.provider)
-        .bind(&run.pr.owner)
-        .bind(&run.pr.repo)
-        .bind(sql_id(run.pr.pr_number)?)
-        .bind(run.review_id.map(sql_id).transpose()?)
-        .bind(&run.head_sha)
-        .bind(run.posted_at)
-        .bind(run.incremental)
-        .bind(run.findings_posted)
-        .bind(run.errors)
-        .bind(run.warnings)
-        .bind(run.notes)
-        .bind(run.verifier_dropped)
-        .bind(run.cost_usd)
-        .execute(&mut *tx)
-        .await?;
-        for finding in findings {
-            sqlx::query(
-                "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
-                finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt,coordinate_version)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(finding_id,review_id) DO NOTHING",
-            )
-            .bind(&run.pr.provider)
-            .bind(&run.pr.owner)
-            .bind(&run.pr.repo)
-            .bind(sql_id(run.pr.pr_number)?)
-            .bind(sql_id(run.review_id.ok_or_else(|| sqlx::Error::Protocol("finding without a review".into()))?)?)
-            .bind(&run.head_sha)
-            .bind(run.posted_at)
-            .bind(&finding.finding_id)
-            .bind(&finding.fp_anchor)
-            .bind(&finding.fp_text)
-            .bind(&finding.path)
-            .bind(finding.line_start)
-            .bind(finding.line_end)
-            .bind(&finding.severity)
-            .bind(&finding.category)
-            .bind(&finding.title)
-            .bind(&finding.message_excerpt)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await
     }
 
     #[inline]
@@ -578,6 +624,30 @@ async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Erro
         )
         .execute(&mut *tx)
         .await?;
+    }
+    for (name, migration) in [
+        (
+            "embed_text",
+            "ALTER TABLE review_findings ADD COLUMN embed_text TEXT",
+        ),
+        (
+            "embedding",
+            "ALTER TABLE review_findings ADD COLUMN embedding BLOB",
+        ),
+        (
+            "embedding_model",
+            "ALTER TABLE review_findings ADD COLUMN embedding_model TEXT",
+        ),
+    ] {
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_findings') WHERE name=?)",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !present {
+            sqlx::query(migration).execute(&mut *tx).await?;
+        }
     }
     tx.commit().await?;
     Ok(pool)

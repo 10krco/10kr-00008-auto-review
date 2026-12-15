@@ -2,6 +2,12 @@
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
+use crate::{embed::cosine_similarity, sqlite_learnings::bytes_to_vec_f32};
+use core::mem::size_of_val;
+/// Bound the candidate window before applying model or outcome filters.
+#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
+pub(crate) const FINDING_WINDOW: usize = 5000;
+
 /// Source of an automated verdict.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
@@ -42,6 +48,24 @@ pub enum Verdict {
     NotAddressed,
     Pending,
     Unknown,
+}
+
+/// Only fields needed for feedback matching. Keep full finding text out of reads.
+#[derive(sqlx::FromRow)]
+#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
+pub(crate) struct Candidate {
+    /// Little-endian f32 components.
+    pub embedding: Option<Vec<u8>>,
+    /// Model used for the vector.
+    pub embedding_model: Option<String>,
+    /// Stable marker.
+    pub finding_id: String,
+    /// Current verdict or feedback.
+    pub outcome: String,
+    /// Unix seconds.
+    pub posted_at: i64,
+    /// Originating pull request.
+    pub pr_number: u64,
 }
 
 /// Automatic assessment. Feedback is written separately.
@@ -165,6 +189,18 @@ pub struct StoredFinding {
     pub thread_resolved: Option<bool>,
 }
 
+/// Model input and output for one posted finding.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "constructed by the review pipeline"
+)]
+pub struct FindingEmbedding {
+    pub embed_text: String,
+    pub embedding: Vec<f32>,
+    pub embedding_model: String,
+}
+
 /// State shared by review dispatch and operator maintenance.
 #[async_trait]
 pub trait FindingStore: Send + Sync {
@@ -177,6 +213,25 @@ pub trait FindingStore: Send + Sync {
         head: &str,
         state: &str,
     ) -> Result<Vec<StoredFinding>, sqlx::Error>;
+    /// Rank addressed and explicitly dismissed postings in the newest 5,000
+    /// repository findings. Age is measured from posting, in Unix seconds,
+    /// with an exclusive upper bound. Return ID, PR, outcome and cosine score.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit repository and similarity query parameters"
+    )]
+    async fn dismissal_neighbours(
+        &self,
+        provider: &str,
+        owner: &str,
+        repo: &str,
+        query: &[f32],
+        model: &str,
+        min_similarity: f32,
+        max_age: i64,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, u64, String, f32)>, sqlx::Error>;
     /// Return only this provider and PR, in posting order.
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Remove runs and their findings and feedback strictly before the Unix cutoff.
@@ -189,6 +244,14 @@ pub trait FindingStore: Send + Sync {
         at: i64,
         prior_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error>;
+    /// Atomically persist a review and its embeddings in finding order.
+    /// An empty embedding slice means embedding was disabled or unavailable.
+    async fn record_embedded_findings(
+        &self,
+        run: &ReviewRun,
+        findings: &[Finding],
+        embeddings: &[FindingEmbedding],
+    ) -> Result<(), sqlx::Error>;
     /// Insert only for this provider and PR. Return true only for a new reply. Author replies outrank other actors.
     async fn record_feedback(
         &self,
@@ -196,11 +259,14 @@ pub trait FindingStore: Send + Sync {
         feedback: &Feedback,
     ) -> Result<bool, sqlx::Error>;
     /// Record the run and its pending findings atomically, preserving state on retries.
+    #[inline]
     async fn record_findings(
         &self,
         run: &ReviewRun,
         findings: &[Finding],
-    ) -> Result<(), sqlx::Error>;
+    ) -> Result<(), sqlx::Error> {
+        self.record_embedded_findings(run, findings, &[]).await
+    }
     /// Record a run without inline findings.
     #[inline]
     async fn record_run(&self, run: &ReviewRun) -> Result<(), sqlx::Error> {
@@ -244,6 +310,68 @@ pub trait FindingStore: Send + Sync {
         evaluation: &Evaluation,
         observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error>;
+}
+
+/// Keep tied scores in newest-first storage order.
+#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
+pub(crate) fn rank(
+    candidates: impl IntoIterator<Item = Candidate>,
+    query: &[f32],
+    model: &str,
+    min_similarity: f32,
+    max_age: i64,
+    now: i64,
+    limit: usize,
+) -> Vec<(String, u64, String, f32)> {
+    if limit == 0 || !query.iter().any(|&component| component != 0.0) {
+        return Vec::new();
+    }
+    let mut matches: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|row| {
+            if row.embedding_model.as_deref() != Some(model)
+                || !matches!(
+                    row.outcome.as_str(),
+                    "addressed" | "dismissed_wont_fix" | "dismissed_incorrect"
+                )
+                || !(0..max_age).contains(&now.saturating_sub(row.posted_at))
+            {
+                return None;
+            }
+            let bytes = row.embedding?;
+            if bytes.len() != size_of_val(query) {
+                return None;
+            }
+            let vector = bytes_to_vec_f32(&bytes);
+            if !vector.iter().any(|&component| component != 0.0) {
+                return None;
+            }
+            let score = cosine_similarity(query, &vector);
+            (score.is_finite() && score >= min_similarity).then_some((
+                row.finding_id,
+                row.pr_number,
+                row.outcome,
+                score,
+            ))
+        })
+        .collect();
+    matches.sort_by(|left, right| right.3.total_cmp(&left.3));
+    matches.truncate(limit);
+    matches
+}
+
+/// Reject incomplete batches before writing any part of a review.
+#[expect(clippy::pub_with_shorthand, reason = "shared between finding backends")]
+pub(crate) fn validate_embeddings(
+    findings: &[Finding],
+    embeddings: &[FindingEmbedding],
+) -> Result<(), sqlx::Error> {
+    if !embeddings.is_empty() && embeddings.len() != findings.len() {
+        return Err(sqlx::Error::Protocol(
+            "incomplete finding embedding batch".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Use a sibling of the history database unless explicitly configured.

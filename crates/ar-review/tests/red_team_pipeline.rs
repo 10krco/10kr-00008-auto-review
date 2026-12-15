@@ -25,10 +25,12 @@
 
 extern crate alloc;
 use ar_index::findings::Finding;
+use ar_index::findings::FindingEmbedding;
 use ar_index::findings::ReviewRun;
 use ar_llm::testing::ScriptedProvider;
 use core::error::Error;
 use core::future::pending;
+use core::slice;
 use core::time::Duration;
 
 use alloc::sync::Arc;
@@ -128,6 +130,32 @@ enum ThreadFailure {
     Unsupported,
 }
 
+/// Fixed responses in submission order. Record every batch sent outside the reviewer.
+struct FindingEmbedder {
+    batches: Mutex<Vec<Vec<String>>>,
+    vectors: Option<Vec<Vec<f32>>>,
+}
+
+#[async_trait::async_trait]
+impl ar_llm::LlmProvider for FindingEmbedder {
+    async fn complete(
+        &self,
+        _req: ar_llm::CompleteRequest,
+    ) -> Result<ar_llm::CompleteResponse, ar_llm::Error> {
+        Err(ar_llm::Error::Unsupported)
+    }
+
+    #[expect(clippy::expect_used, reason = "poisoned recorder fails the fixture")]
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ar_llm::Error> {
+        self.batches.lock().expect("batches").push(texts.to_vec());
+        self.vectors.clone().ok_or(ar_llm::Error::Unsupported)
+    }
+
+    fn embedding_model_name(&self) -> String {
+        "fixed-v1".to_owned()
+    }
+}
+
 /// Repository host fake that records every review and status it is asked
 /// to post.
 #[derive(Default)]
@@ -148,6 +176,7 @@ struct RecordingHost {
     during_summary: Option<ar_forge::PullReviewSummary>,
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
+    embedder: Option<Arc<FindingEmbedder>>,
     files: Vec<ar_forge::ChangedFile>,
     files_capped: bool,
     history_failure: Option<&'static str>,
@@ -2019,6 +2048,88 @@ fn concise_findings_keep_complete_words_and_fit_unicode_limits() {
     assert_eq!(long.message, format!("{}\u{2026}", "\u{1f40d}".repeat(599)));
 }
 
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the public review result and recording provider"
+)]
+async fn finding_embeddings_batch_only_posted_messages_without_changing_the_review() {
+    const LINE: u32 = 1;
+    let message = "a".repeat(320);
+    let candidates = vec![
+        serde_json::json!({"category":"security","message":"outside","path":"other.rs","line_start":LINE,"severity":"error"}),
+        serde_json::json!({"category":"security","message":message,"path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+        serde_json::json!({"category":"correctness","message":"bad result","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+        serde_json::json!({"category":"performance","message":"overflow","path":"src/lib.rs","line_start":LINE,"severity":"warning"}),
+    ];
+    let config = "review: {max_inline_comments: 2}";
+    let (without_tier, baseline, _, _) = submit_candidates(config, candidates.clone()).await;
+    assert_eq!(baseline.posted.len(), 2);
+    assert!(baseline.posted.iter().all(|item| item.embedding.is_none()));
+    let texts = vec![
+        format!("security: {message}"),
+        "correctness: bad result".to_owned(),
+    ];
+    let valid = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    for vectors in [Some(valid.clone()), None, Some(vec![vec![1.0]])] {
+        let success = vectors.as_ref() == Some(&valid);
+        let embedder = Arc::new(FindingEmbedder {
+            batches: Mutex::default(),
+            vectors,
+        });
+        let host = RecordingHost {
+            embedder: Some(Arc::clone(&embedder)),
+            ..RecordingHost::default()
+        };
+        let (published, mut outcome, _, _) = submit_to(host, config, candidates.clone()).await;
+        assert_eq!(
+            *published.posted_reviews.lock().expect("published"),
+            *without_tier.posted_reviews.lock().expect("baseline")
+        );
+        assert_eq!(
+            embedder.batches.lock().expect("batches").as_slice(),
+            slice::from_ref(&texts)
+        );
+        for ((item, text), vector) in outcome.posted.iter_mut().zip(&texts).zip(&valid) {
+            assert_eq!(
+                item.embedding.take(),
+                success.then(|| FindingEmbedding {
+                    embed_text: text.clone(),
+                    embedding: vector.clone(),
+                    embedding_model: "fixed-v1".to_owned(),
+                })
+            );
+        }
+        assert_eq!(outcome.posted, baseline.posted);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the embedding recorder after a rejected review"
+)]
+async fn finding_embeddings_skip_rejected_reviews() {
+    const LINE: u32 = 1;
+    let embedder = Arc::new(FindingEmbedder {
+        batches: Mutex::default(),
+        vectors: Some(vec![vec![1.0]]),
+    });
+    let host = RecordingHost {
+        rejection: Some(Rejection::Isolated(422)),
+        embedder: Some(Arc::clone(&embedder)),
+        ..RecordingHost::default()
+    };
+    let candidates = vec![
+        serde_json::json!({"message":"missing validation","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+    ];
+    let (_, outcome, _, _) = try_submit(host, "", candidates, None).await;
+    outcome.expect_err("forge rejected review");
+    assert!(embedder.batches.lock().expect("batches").is_empty());
+}
+
 /// Exercise normalization, filtering and posting with one scripted response.
 async fn submit_candidates(
     yaml: &str,
@@ -2102,7 +2213,7 @@ async fn try_submit(
         ar_llm::ModelTier::Reasoning,
         Arc::<ScriptedProvider>::clone(&model),
     );
-    let llm = if host.no_cheap {
+    let mut llm = if host.no_cheap {
         reasoning
     } else {
         reasoning.with(
@@ -2110,6 +2221,12 @@ async fn try_submit(
             Arc::<ScriptedProvider>::clone(&verifier),
         )
     };
+    if let Some(embedder) = host.embedder.as_ref() {
+        llm = llm.with(
+            ar_llm::ModelTier::Embedding,
+            Arc::<FindingEmbedder>::clone(embedder),
+        );
+    }
     let base_ref = review_base();
     let outcome = ar_review::pipeline::review_pull_request_with_history(
         ar_review::ReviewArgs {

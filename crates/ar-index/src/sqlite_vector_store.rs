@@ -4,6 +4,7 @@
 //! Uses BLOB-encoded f32 vectors and computes cosine similarity over
 //! the rows for the requested repository.
 
+use crate::embed::cosine_similarity;
 use crate::embed::EmbeddedSymbol;
 use crate::repo_scope::RepoScope;
 use crate::symbols::{Symbol, SymbolKind};
@@ -295,25 +296,6 @@ fn bytes_to_vec_f32(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
-}
-
-/// Cosine similarity of two equal-length vectors; 0.0 when the lengths
-/// differ, either is empty, or either has zero magnitude.
-#[expect(
-    clippy::float_arithmetic,
-    reason = "cosine similarity over f32 embeddings is inherently float arithmetic"
-)]
-fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
-    if left.len() != right.len() || left.is_empty() {
-        return 0.0;
-    }
-    let dot: f32 = left.iter().zip(right.iter()).map(|(x, y)| x * y).sum();
-    let norm_a = left.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b = right.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return 0.0;
-    }
-    dot / (norm_a * norm_b)
 }
 
 /// Rebuild an [`EmbeddedSymbol`] from a `vector_symbols` row.
