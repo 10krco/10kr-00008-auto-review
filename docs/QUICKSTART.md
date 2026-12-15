@@ -108,7 +108,7 @@ $AUTO_REVIEW webhook register \
   --webhook-secret "$WEBHOOK_SECRET"
 ```
 
-This subscribes the bot to `pull_request` and `issue_comment` events.
+This subscribes the bot to `pull_request`, `issue_comment`, `pull_request_comment` and `pull_request_review` events.
 
 ## 6. Enable automatic review
 
@@ -223,7 +223,10 @@ $AUTO_REVIEW review once \
 
 ## Configuration reference
 
-Required gateway startup env vars:
+For GitHub, use the [App environment variables](GITHUB.md#2-configure-the-gateway).
+For dual-host operation, configure both sets on the same gateway.
+
+### Required for Forgejo startup
 
 | Env var | Notes |
 |---|---|
@@ -232,13 +235,16 @@ Required gateway startup env vars:
 | `WEBHOOK_SECRET` | HMAC secret shared with Forgejo webhooks |
 | `LLM_BASE_URL` | OpenAI-compatible endpoint root |
 
-Required for CI-triggered semantic reviews:
+### Required for Forgejo CI callbacks
 
 | Env var | Notes |
 |---|---|
 | `AR_CI_REVIEW_TOKEN` | Bearer token accepted by `POST /reviews/ci`; if unset, that endpoint is disabled |
 
-Common optional env vars:
+### Optional gateway settings
+
+Use the documentation for your installed tag when running a release archive.
+The review budget controls below require a build newer than v1.9.0.
 
 | Env var | Default | Notes |
 |---|---|---|
@@ -271,7 +277,7 @@ Common optional env vars:
 | `AR_GATEWAY_BARE` | `false` | Skip the embedded OCI launcher when intentionally using a different isolation boundary |
 | `AR_GATEWAY_EXTERNAL_ISOLATION` | — | Set to `container` for operator-owned container deployments |
 | `AR_WEBHOOK_RATE_PER_SEC` / `AR_WEBHOOK_BURST` | — | Optional webhook rate limiter |
-| `AR_READINESS_TTL_SECS` | `10` | `/readyz` Forgejo probe cache TTL |
+| `AR_READINESS_TTL_SECS` | `10` | `/readyz` cache TTL for all enabled hosts |
 | `RUST_LOG` | `info,ar_gateway=debug` | Logging filter |
 
 Full env-file examples and deployment-specific notes are in

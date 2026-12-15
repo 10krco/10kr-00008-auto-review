@@ -262,9 +262,9 @@ appear in the review summary.
 ## Talking to the bot
 
 The bot listens for `@<bot_name>` mentions on the PR conversation.
-The default mention handle is `auto-review`; `auto_review` is still accepted as
-a compatibility alias. Operators can rename the bot, so check the bot's account
-in your Forgejo instance for the exact handle.
+On GitHub, mention the App slug, for example `@my-review-app help`.
+On Forgejo, the default is `@auto-review`, with `@auto_review` accepted as
+a compatibility alias. Operators can override either handle.
 
 | Command | What it does |
 |---------|--------------|

@@ -66,7 +66,7 @@ Status values compare each capability against the code-verified AutoReview inven
 | Path-scoped instructions | CodeRabbit `path_instructions`, GitLab `fileFilters`, Greptile `.greptile/` cascade, nested BUGBOT.md | none | none measured | S–M | adopt | Single 8 KiB `guidelines` block does not scale |
 | Show which guideline sources applied, plus a config-provenance command | CodeRabbit (Aug–Sep 2026), Bugbot `verbose=true`, Copilot attribution | none | none measured | S | adopt | Cheap trust and debuggability win |
 | Structured custom review agents in config (issue #2) | CodeRabbit custom checks/recipes, Macroscope Check Run Agents, cubic custom agents, Devin specialists | none (issue #2 open) | none measured | M | adopt | See pre-merge checks below; one design serves both |
-| Review triggers and filters (drafts, labels, base branches, bot authors, outside contributors) | CodeRabbit `AutoReview.*`, Bugbot outside-contributor default off, Claude skips drafts/forks | partial (CI gate + trivial-PR skip) | none measured | S | consider | Mostly handled by CI gating already |
+| Review triggers and filters (drafts, labels, base branches, bot authors, outside contributors) | CodeRabbit `auto_review.*`, Bugbot outside-contributor default off, Claude skips drafts/forks | partial (CI gate + trivial-PR skip) | none measured | S | consider | Mostly handled by CI gating already |
 | Central/org config inheritance | CodeRabbit central `coderabbit` repo | none | none measured | M | consider | Operator env covers single-owner deployments |
 | Repo-supplied ast-grep/semgrep rules executed at review time | CodeRabbit | none | — | M | skip | Belongs in CI per ADR-0010/0012 |
 | Tone, language, poem, "fortune" | CodeRabbit | none | — | S | skip | Cosmetic |

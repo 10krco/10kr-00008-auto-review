@@ -27,7 +27,7 @@ maintenance.
 | Command | Purpose |
 |---|---|
 | `auth init` | Mints the bot user's PAT via Basic auth and prints the one-time secret. |
-| `webhook register` | Registers `pull_request` and `issue_comment` webhooks for one repo. |
+| `webhook register` | Registers one Forgejo webhook for `pull_request`, `issue_comment`, `pull_request_comment` and `pull_request_review`. |
 | `webhook list` | Lists webhooks installed on one repo. |
 | `webhook unregister` | Deletes a webhook by id or URL substring. |
 

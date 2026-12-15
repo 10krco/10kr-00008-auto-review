@@ -5,17 +5,17 @@ Last reviewed: 2026-06-25
 
 ## Scope
 
-This document covers AutoReview deployed as a single-tenant
-self-hosted bot next to a Forgejo (or Gitea-compatible) instance,
-plus the release preparation and publishing automation that ships
-project-owned containers, binary archives, checksums, signatures,
-and provenance metadata. The bot reads pull requests from one or
-more repositories, performs semantic LLM review against the diff
-after CI, and posts inline comments back via the Forgejo API. The
-release scope includes binary artifact integrity from release PR
-preparation through GitHub release publication.
+This model covers a single-tenant AutoReview gateway serving GitHub,
+Forgejo or both. GitHub App webhooks trigger eligible reviews, optionally
+after required checks. Forgejo defaults to a CI callback and can opt into
+webhook reviews. The reviewer sends review context to the configured model
+provider and publishes results through the host API.
 
-Out of scope: the security of Forgejo itself, the host operating
+Release automation prepares binary archives with an embedded OCI runtime,
+checksums, signatures and provenance. Operators build standalone container
+images as described in [Deployment](DEPLOYMENT.md).
+
+Out of scope: the security of GitHub and Forgejo, the host operating
 system, the LLM provider's infrastructure, and CI/CD systems or
 runner hardening outside the repository-owned release automation
 described here. We assume operators have hardened those
@@ -25,9 +25,9 @@ independently.
 
 ```
         ┌────────────────────┐    PR webhook     ┌──────────────────┐
-PR author┤ Forgejo (HTTPS)   │──────────────────▶│ ar-gateway       │
+PR author┤ GitHub or Forgejo │──────────────────▶│ ar-gateway       │
         └─┬──────────────────┘                   └─┬────────────────┘
-          │     ▲                CI review trigger  │
+          │     ▲                Forgejo CI only    │
           │     └──────────── Forgejo Actions ─────▶│
           │                                        │ enqueue
           │ Reviews API,                           ▼
@@ -58,7 +58,7 @@ PR author┤ Forgejo (HTTPS)   │───────────────�
 | Forgejo → `ar-gateway` webhook                                     | Trusted iff HMAC verifies. Otherwise hard-rejected (401)                                                                                                                                                                                                                                                                                                                                                                                                        |
 | GitHub → `ar-gateway` `/webhooks/github`                           | Trusted iff `X-Hub-Signature-256` (`sha256=<hex>`) verifies against `GITHUB_WEBHOOK_SECRET` before parsing; otherwise 401 (400 for malformed). Bot senders are ignored. A gateway without a Forgejo secret answers 404 on `/webhooks/forgejo`                                                                                                                                                                                                                   |
 | Forgejo Actions → `ar-gateway` CI review endpoint                  | Trusted iff bearer token matches and PR head is re-verified with Forgejo                                                                                                                                                                                                                                                                                                                                                                                        |
-| GitHub Actions → `ar-gateway` CI review endpoint                   | Trusted iff bearer token matches and PR head is re-verified with GitHub through a repository-scoped installation token                                                                                                                                                                                                                                                                                                                                          |
+| GitHub Actions → legacy `/reviews/ci` request | Authenticated GitHub callbacks return 202 when GitHub is configured and 404 when disabled. They never enqueue a review. |
 | Workspace clone → review tooling                                   | **Untrusted**: the clone is attacker-controlled by construction                                                                                                                                                                                                                                                                                                                                                                                                 |
 | LLM output → review pipeline                                       | Untrusted: schema-validated, then verifier-cross-checked                                                                                                                                                                                                                                                                                                                                                                                                        |
 | LLM tool calls → workspace                                         | Read-only; whitelisted operations only                                                                                                                                                                                                                                                                                                                                                                                                                          |

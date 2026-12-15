@@ -18,10 +18,10 @@ keep it healthy.
 | `webhook_payload_failures_total` increasing                  | Forgejo upgraded; payload schema may have shifted      | §2.2    |
 | Reviews failing with `LLM` errors                            | Provider down or model unloaded                        | §3.1    |
 | Reviews failing with `Workspace` errors                      | Disk full / network egress blocked / token revoked     | §3.2    |
-| Bot replies to itself in a chat thread                       | `AR_BOT_LOGIN` mismatch                                | §4.1    |
-| Bot ignores `@<name>` mentions                               | `AR_BOT_NAME` mismatch                                 | §4.1    |
+| Bot replies to itself in a chat thread                       | Check Forgejo `AR_BOT_LOGIN` or GitHub `GITHUB_BOT_LOGIN`                                | §4.1    |
+| Bot ignores `@<name>` mentions                               | Check Forgejo `AR_BOT_NAME` or GitHub `GITHUB_BOT_NAME`                                 | §4.1    |
 | Reviewer host high CPU / memory                              | Too many concurrent reviews / large workspaces          | §5.1    |
-| Same PR reviewed in a loop                                   | Bot self-detection broken; check `AR_BOT_LOGIN`        | §4.1    |
+| Same PR reviewed in a loop                                   | Check the configured bot login for the affected host        | §4.1    |
 
 ---
 
@@ -72,12 +72,12 @@ already wired:
 | Probe       | Path       | Semantics                                                |
 |-------------|------------|----------------------------------------------------------|
 | liveness    | `/healthz` | Process is up. Restart the pod when it fails.            |
-| readiness   | `/readyz`  | Forgejo is reachable. Removes pod from service rotation. |
+| readiness   | `/readyz`  | Every enabled host passes its check. |
 
-`/readyz` caches its check (default 10s) so probes don't hammer
-Forgejo. If Forgejo is briefly unreachable, the pod is taken out of
-the service mesh's rotation but **not** restarted — that's the
-correct k8s semantics for transient downstream failures.
+`/readyz` checks the Forgejo version endpoint and GitHub App authentication
+for the hosts you enabled. A dual-host gateway needs both checks to pass.
+Results are cached for 10 seconds by default. Kubernetes removes an unready
+pod from service rotation while the liveness probe continues independently.
 
 Tune the cache with `AR_READINESS_TTL_SECS` (set to 0 effectively
 disables caching, but typical values are 10-30s).
@@ -506,9 +506,13 @@ dispatches reviews.
 
 ## 4. Bot identity
 
-### 4.1 `AR_BOT_LOGIN` and `AR_BOT_NAME`
+### 4.1 Bot identity and mentions
 
-Two separate things:
+On GitHub, check `GITHUB_BOT_LOGIN` (normally `<app-slug>[bot]`) and
+`GITHUB_BOT_NAME` (normally `<app-slug>`). See [App setup](GITHUB.md#2-configure-the-gateway).
+
+On Forgejo, check these settings before restarting the gateway.
+
 - `AR_BOT_LOGIN` — the Forgejo username the bot authenticates as.
   Used for self-loop detection (don't act on the bot's own
   comments).
@@ -681,6 +685,7 @@ Generate a new value (`openssl rand -hex 32`). Update both:
 2. Every Forgejo webhook configured against this gateway. Audit
    them with:
    ```bash
+   export FORGEJO_TOKEN="$AR_FORGEJO_TOKEN"
    auto-review webhook list --owner <O> --repo <R>
    ```
    Then either patch each one in Forgejo's webhook UI, or remove
@@ -892,7 +897,7 @@ for the models used. Set `AR_REVIEW_COST_FOOTER=false` to keep recording
 The gateway shows a short finding ID and reply instructions on each inline
 comment by default. Set `AR_FINDING_FEEDBACK_HINT=false` to hide this line.
 The hidden finding marker remains available on both GitHub and Forgejo.
-This version identifies findings but does not record the disposition of replies.
+Hiding the hint leaves [feedback commands](USER-GUIDE.md#talking-to-the-bot) enabled.
 
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
