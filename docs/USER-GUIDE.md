@@ -320,6 +320,19 @@ a verb leaves the existing feedback and reason unchanged, even after using a
 different verb. PR author feedback takes precedence over other comments.
 Feedback does not create a learning or resolve a host thread.
 
+The gateway can compare new findings with past dismissals for this
+repository. During calibration this leaves every review unchanged. To
+opt out of these comparisons, put the following at the top level of
+`.auto_review.yaml` on your base branch.
+
+```yaml
+feedback_suppression:
+  enabled: false
+```
+
+Posted findings still get vectors when an embedding tier is available.
+Only the operator can change the similarity, match count and age limits.
+
 AgentCore verifies the comment ID and body against the PR. Its findings
 live in memory by default. Set `AR_FINDINGS_DB` to a persistent SQLite file
 accessible to the runtime to keep reviews and feedback across restarts.

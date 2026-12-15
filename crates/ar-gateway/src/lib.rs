@@ -287,6 +287,8 @@ impl RuntimeIsolationPostureInfo {
 )]
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayInfo {
+    /// Configured feedback mode, or the missing-tier reason.
+    pub feedback_suppression: &'static str,
     pub name: &'static str,
     pub version: &'static str,
     pub bot_login: String,

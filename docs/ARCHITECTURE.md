@@ -83,11 +83,18 @@ clone workspace
   -> review generation
   -> self-heal JSON/schema validation
   -> pre-verifier severity-floor filtering
+  -> shadow feedback matching when a findings store and embedding tier are available
   -> verification
   -> post-verifier severity-floor filtering + path guard
   -> optional PR metadata quality check
   -> inline review and commit-status posting
 ```
+
+[ADR-0036](./ADR-0036-feedback-suppression.md) uses a single batch of
+candidate embeddings for feedback matching and the posted-finding write.
+Only explicit dismissals count, and similar addressed findings can veto a
+match. Errors, security and correctness findings always pass through.
+Shadow decisions leave verifier input and posting unchanged.
 
 [ADR-0035](./ADR-0035-agentic-generation.md) adds optional exploration to
 generation. When a checkout exists, a positive `AR_AGENTIC_GENERATION_TURNS`
@@ -288,8 +295,10 @@ Ollama, vLLM, OpenRouter, Together, Groq, and similar endpoints.
 
 The gateway loads prices and optional default limits at startup. Each
 semantic review resolves trusted repository overrides before context
-retrieval. Its router clones share one budget across embedding and completion
-calls. The agentic verifier requests a verdict at the soft limit. The router
+retrieval. Its router clones share one budget across context embedding and
+completion calls. The optional finding embedding batch uses a separate
+usage log and budget after checking the review limit. Its cost contributes
+to stored spend without affecting verdicts. The agentic verifier requests a verdict at the soft limit. The router
 refuses new calls at the hard limit and the pipeline checks spend before
 posting, even when an optional verification step tolerates a provider error.
 On exhaustion, the pipeline submits a review with a notice and any

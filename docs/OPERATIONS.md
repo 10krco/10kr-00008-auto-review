@@ -916,6 +916,43 @@ comment by default. Set `AR_FINDING_FEEDBACK_HINT=false` to hide this line.
 The hidden finding marker remains available on both GitHub and Forgejo.
 Hiding the hint leaves [feedback commands](USER-GUIDE.md#talking-to-the-bot) enabled.
 
+#### Calibrate feedback suppression
+
+Read `feedback_suppression` on `GET /info`. If it reports
+`unavailable_no_embedding_tier`, configure `LLM_EMBEDDING_MODEL` before
+calibrating. The gateway validates these settings at startup.
+
+| Setting | Default | Allowed values |
+| --- | --- | --- |
+| `AR_FEEDBACK_SUPPRESSION` | `shadow` | `off`, `shadow`, `enforce` |
+| `AR_FEEDBACK_SIMILARITY` | `0.85` | Minimum cosine similarity from 0 through 1 |
+| `AR_FEEDBACK_MIN_MATCHES` | `3` | Positive integer |
+| `AR_FEEDBACK_MAX_AGE_DAYS` | `180` | Positive whole days representable in seconds |
+
+In this calibration release, `enforce` also runs in shadow mode. Neither
+mode hides anything. The embedding tier receives categories and messages
+from candidates above the first severity floor, including findings that
+verification may later discard. The batch cost is included in stored spend
+and can take the total over the verdict budget. Set `off` to embed only
+posted findings. A repository can also disable comparisons with
+`feedback_suppression.enabled: false`.
+
+Start in shadow mode. Read the `feedback would suppress finding` log entries
+for `top_similarity`, `dismissed`, `addressed` and `distinct_prs`. Use the
+provider, owner, repo, PR number, path and starting line to compare each
+match with the review and earlier dismissals. Verification may drop a
+match before publication. The history lookups share a five-second
+deadline. When it expires, only completed matches count.
+Choose a similarity threshold τ that excludes unrelated matches. Raise
+`AR_FEEDBACK_SIMILARITY` if distinct problems look alike, or lower it in
+shadow mode to inspect weaker matches. Restart and repeat after changing
+the embedding model. Track the volume on successful reviews with
+`auto_review_feedback_suppressed_findings_total{mode="shadow"}`.
+
+Only Won't fix and Incorrect count as dismissals. At least two distinct PRs
+must contribute. Reaching the minimum count of addressed matches vetoes the
+decision. Errors, security and correctness findings are always exempt.
+
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
 | Environment variable | Values | Default | Applies when |

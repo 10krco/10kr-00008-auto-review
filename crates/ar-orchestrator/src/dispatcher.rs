@@ -8,6 +8,7 @@ use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::{GuidelineFiles, ReviewSettings};
+use ar_review::feedback::Policy as FeedbackPolicy;
 use ar_review::pipeline::{recheck_metadata, PublicationCounts};
 use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
@@ -107,6 +108,7 @@ pub enum ReviewObservation {
         duration: Duration,
         errors: usize,
         estimated_cost_usd: f64,
+        feedback_would_suppress: usize,
         findings_count: usize,
         notes: usize,
         /// Filtering, overflow and thread outcomes.
@@ -334,6 +336,7 @@ impl InlineDispatcher {
             self.learnings.as_deref(),
             self.vector_store.as_deref(),
             self.observer.as_deref(),
+            FeedbackPolicy::default(),
             true,
             self.agentic_generation_turns,
             input,
@@ -479,6 +482,8 @@ pub struct SpawningDispatcher {
     /// tmpdirs simultaneously. None = unlimited (back-compat
     /// default; small deployments and tests don't need a cap).
     concurrency_limit: Option<Arc<Semaphore>>,
+    /// Feedback calibration settings.
+    feedback: FeedbackPolicy,
     /// Include visible reply instructions on inline comments.
     finding_feedback_hint: bool,
     /// Store of published review results.
@@ -525,6 +530,7 @@ impl SpawningDispatcher {
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
         let agentic_generation_turns = self.agentic_generation_turns;
+        let feedback = self.feedback;
         let finding_feedback_hint = self.finding_feedback_hint;
         let concurrency_limit = self.concurrency_limit.clone();
         let pr_queues = Arc::clone(&self.pr_queues);
@@ -570,6 +576,7 @@ impl SpawningDispatcher {
                     learnings.as_deref(),
                     vector_store.as_deref(),
                     observer.as_deref(),
+                    feedback,
                     finding_feedback_hint,
                     agentic_generation_turns,
                     input,
@@ -647,6 +654,7 @@ impl SpawningDispatcher {
     ) -> Self {
         Self {
             concurrency_limit: None,
+            feedback: FeedbackPolicy::default(),
             finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
@@ -684,6 +692,14 @@ impl SpawningDispatcher {
     #[must_use = "builder method: returns the updated dispatcher and does nothing if dropped"]
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.concurrency_limit = Some(Arc::new(Semaphore::new(max.max(1))));
+        self
+    }
+
+    /// Apply operator thresholds to each review.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_feedback(mut self, policy: FeedbackPolicy) -> Self {
+        self.feedback = policy;
         self
     }
 
@@ -879,6 +895,7 @@ pub async fn run_review_job(
         learnings,
         vector_store,
         observer,
+        FeedbackPolicy::default(),
         true,
         0,
         (job, None),
@@ -910,6 +927,7 @@ async fn run_review_input(
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
+    feedback: FeedbackPolicy,
     finding_feedback_hint: bool,
     agentic_generation_turns: usize,
     (job, admission): ReviewInput,
@@ -1138,9 +1156,11 @@ async fn run_review_input(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = continue_review_with_history(
+    let review_result = Box::pin(continue_review_with_history(
         ReviewArgs {
-            review: review.with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
+            review: review
+                .with_feedback(feedback)
+                .with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
             provider: forgejo.provider(),
             finding_feedback_hint,
             approval,
@@ -1179,7 +1199,7 @@ async fn run_review_input(
         incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
         findings,
-    )
+    ))
     .await;
 
     // Reconciliation and marker cleanup can swallow host errors. Never
@@ -1213,6 +1233,7 @@ async fn run_review_input(
                 publication: Box::new(outcome.publication.clone()),
                 agent_tool_calls: outcome.agent_tool_calls,
                 agent_turn_budget_exhausted: outcome.agent_turn_budget_exhausted,
+                feedback_would_suppress: outcome.feedback_would_suppress,
                 truncated_count: outcome.truncated_count,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
@@ -1996,12 +2017,15 @@ mod tests {
 
     use super::*;
 
+    use alloc::collections::BTreeMap;
+    use ar_index::dynamodb_findings::{Change, Recent};
     use ar_llm::pricing::default_openai_price_table;
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
     use ar_review::outstanding::CHAT_APPROVAL_RECEIPT;
     use ar_review::parse_repo_config_strict;
+    use core::future::pending;
 
     use crate::sqlite_history::SqliteReviewHistory;
 
@@ -2134,6 +2158,51 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .map_err(|err| io::Error::other(err.to_string()))?
                 .extend_from_slice(buf);
             Ok(buf.len())
+        }
+    }
+
+    struct ShadowHistory {
+        calls: Mutex<usize>,
+        stall: bool,
+        started: Notify,
+    }
+
+    impl ShadowHistory {
+        fn record_call(&self) {
+            let mut calls = self.calls.lock().unwrap();
+            *calls = calls.saturating_add(1);
+        }
+    }
+
+    #[async_trait]
+    impl ar_index::DynamoDbFindingStoreClient for ShadowHistory {
+        async fn query(
+            &self,
+            _table: &str,
+            _pk: &str,
+            _prefix: &str,
+        ) -> Result<BTreeMap<String, String>, sqlx::Error> {
+            Ok(BTreeMap::new())
+        }
+
+        async fn recent(
+            &self,
+            _table: &str,
+            _pk: &str,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<(Vec<Recent>, Option<String>), sqlx::Error> {
+            self.record_call();
+            self.started.notify_one();
+            if self.stall {
+                pending().await
+            } else {
+                Ok((Vec::new(), None))
+            }
+        }
+
+        async fn write(&self, _table: &str, _changes: Vec<Change>) -> Result<bool, sqlx::Error> {
+            Ok(true)
         }
     }
 
@@ -5502,6 +5571,62 @@ path_instructions:
         );
     }
     #[tokio::test]
+    async fn stalled_shadow_history_cannot_block_publication() {
+        dispatch_with_shadow_history(true).await;
+    }
+
+    #[tokio::test]
+    async fn shadow_history_is_read_once_across_candidates() {
+        dispatch_with_shadow_history(false).await;
+    }
+
+    async fn dispatch_with_shadow_history(stall: bool) {
+        use tokio::time::timeout;
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "fn run() {}\n")],
+            &[("src/lib.rs", "fn run() { work(); }\n")],
+            &[],
+        );
+        let recording = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Extra work","findings":[{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Slow."},{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Expensive."}]}"#,
+        ]));
+        let history = Arc::new(ShadowHistory {
+            calls: Mutex::default(),
+            stall,
+            started: Notify::new(),
+        });
+        let store = ar_index::DynamoDbFindingStore::from_parts(
+            Arc::<ShadowHistory>::clone(&history),
+            "findings",
+        );
+        let host = Arc::new(recording);
+        let dispatcher = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(provider).with(ModelTier::Embedding, Arc::new(ConstantEmbedder))),
+        )
+        .with_findings(Arc::new(store));
+        let dispatch = dispatcher.dispatch(job_at(&pr.head_sha));
+        tokio::pin!(dispatch);
+        if stall {
+            tokio::select! {
+                () = &mut dispatch => panic!("expected a shadow lookup"),
+                () = history.started.notified() => {}
+            }
+            timeout(Duration::from_secs(9), dispatch)
+                .await
+                .expect("a stalled history read must not block publication");
+        } else {
+            dispatch.await;
+        }
+        assert_eq!(*history.calls.lock().unwrap(), 1);
+        assert_eq!(host.review_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn dispatcher_records_deletion_at_its_posted_head_position() {
         let pr = pr_repo_with(
             &[(
@@ -6192,6 +6317,7 @@ path_instructions:
                 publication: _publication,
                 agent_tool_calls: 0,
                 agent_turn_budget_exhausted: false,
+                feedback_would_suppress: 0,
                 truncated_count: 0
             }
         )));
@@ -6242,7 +6368,7 @@ path_instructions:
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, agent_tool_calls: 0, agent_turn_budget_exhausted: false, truncated_count: 4
+                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, agent_tool_calls: 0, agent_turn_budget_exhausted: false, feedback_would_suppress: 0, truncated_count: 4
                 } if publication.overflow == 0 && *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -6832,6 +6958,7 @@ path_instructions:
             deduplicated_count: 0,
             agent_tool_calls: 0,
             agent_turn_budget_exhausted: false,
+            feedback_would_suppress: 0,
             truncated_count: 0,
             suppressed_count: 0,
             publication: PublicationCounts::default(),

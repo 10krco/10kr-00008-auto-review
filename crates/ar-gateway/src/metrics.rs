@@ -121,6 +121,8 @@ pub struct Metrics {
     judge_calls: AtomicU64,
     /// Successfully inserted feedback rows by verb.
     feedback: [AtomicU64; VERBS.len()],
+    /// Shadow matches before verification.
+    feedback_would_suppress: [AtomicU64; 1],
 
     // Review-outcome counters (fed by the orchestrator's
     // ReviewObserver trait via `MetricsObserver`).
@@ -449,6 +451,14 @@ impl Metrics {
 
     /// Emit every allowed combination so idle series exist before the first observation.
     fn render_quality(&self, out: &mut String) {
+        render_family(
+            out,
+            "auto_review_feedback_suppressed_findings_total",
+            "Findings that matched the feedback suppression policy before verification.",
+            "mode",
+            ["shadow"],
+            &self.feedback_would_suppress,
+        );
         render_family(
             out,
             "auto_review_finding_feedback_total",
@@ -961,6 +971,7 @@ impl ReviewObserver for MetricsObserver {
                 agent_tool_calls,
                 agent_turn_budget_exhausted,
                 truncated_count,
+                feedback_would_suppress,
                 errors,
                 estimated_cost_usd,
                 findings_count,
@@ -981,6 +992,10 @@ impl ReviewObserver for MetricsObserver {
                     (
                         &self.metrics.agent_turn_budget_exhausted,
                         usize::from(agent_turn_budget_exhausted),
+                    ),
+                    (
+                        &self.metrics.feedback_would_suppress[0],
+                        feedback_would_suppress,
                     ),
                     (&self.metrics.finding_messages_truncated, truncated_count),
                     (&self.metrics.findings_addressed, publication.addressed),
@@ -1146,6 +1161,7 @@ mod tests {
             deduplicated_count: 0,
             agent_tool_calls: 0,
             agent_turn_budget_exhausted: false,
+            feedback_would_suppress: 0,
             truncated_count: 0,
             duration: Duration::from_millis(millis),
             category_counts: FindingCategory::ALL.map(|category| {
@@ -1225,6 +1241,7 @@ mod tests {
         // label value (pinned by their own tests), so no bare `name 0` line.
         const EXPECTED_LABELLED: &[&str] = &[
             "auto_review_approval_decisions_total",
+            "auto_review_feedback_suppressed_findings_total",
             "auto_review_finding_feedback_total",
             "auto_review_finding_outcomes_total",
             "auto_review_finding_reactions_total",
@@ -1360,6 +1377,7 @@ mod tests {
                 deduplicated_count: 6,
                 agent_tool_calls: 3,
                 agent_turn_budget_exhausted: true,
+                feedback_would_suppress: 3,
                 truncated_count: 7,
                 duration: Duration::ZERO,
                 estimated_cost_usd: f64::default(),
@@ -1388,6 +1406,7 @@ mod tests {
             "agent_tool_calls_total 6",
             "agent_turn_budget_exhausted_total 2",
             "finding_messages_truncated_total 14",
+            "feedback_suppressed_findings_total{mode=\"shadow\"} 6",
         ] {
             let expected = format!("auto_review_{suffix}");
             assert!(
@@ -1413,6 +1432,7 @@ mod tests {
                 deduplicated_count: 0,
                 agent_tool_calls: 0,
                 agent_turn_budget_exhausted: false,
+                feedback_would_suppress: 0,
                 truncated_count: 0,
                 duration: Duration::ZERO,
                 category_counts: FindingCategory::ALL.map(|value| {

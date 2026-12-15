@@ -17,6 +17,7 @@ mod config_advisory;
 pub mod context_builder;
 pub mod diff;
 pub mod error;
+pub mod feedback;
 pub mod fingerprint;
 mod generation;
 mod guidelines;

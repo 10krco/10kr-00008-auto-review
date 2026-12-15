@@ -5,9 +5,9 @@
     reason = "Destructure borrowed enum variants without ref bindings, which clippy::ref_patterns forbids"
 )]
 use crate::findings::{
-    rank, validate_embeddings, Candidate, Evaluation, EvaluationSource, Feedback, FeedbackVerb,
-    Finding, FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
-    Verdict, FINDING_WINDOW,
+    validate_embeddings, Candidate, DismissalHistory, Evaluation, EvaluationSource, Feedback,
+    FeedbackVerb, Finding, FindingEmbedding, FindingKey, FindingPr, FindingStore, ReviewRun,
+    StoredFinding, Verdict, FINDING_WINDOW,
 };
 
 use crate::sqlite_learnings::vec_f32_to_bytes;
@@ -253,18 +253,12 @@ impl FindingStore for DynamoDbFindingStore {
         .await
     }
     #[inline]
-    async fn dismissal_neighbours(
+    async fn dismissal_history(
         &self,
         provider: &str,
         owner: &str,
         repo: &str,
-        query: &[f32],
-        model: &str,
-        min_similarity: f32,
-        max_age: i64,
-        now: i64,
-        limit: usize,
-    ) -> Result<Vec<(String, u64, String, f32)>, Error> {
+    ) -> Result<DismissalHistory, Error> {
         let pk = format!("REPO#{provider}#{owner}/{repo}");
         let mut candidates = Vec::new();
         let mut cursor = None;
@@ -285,15 +279,7 @@ impl FindingStore for DynamoDbFindingStore {
             }
             cursor = next;
         }
-        Ok(rank(
-            candidates,
-            query,
-            model,
-            min_similarity,
-            max_age,
-            now,
-            limit,
-        ))
+        Ok(DismissalHistory::new(candidates))
     }
     #[inline]
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, Error> {

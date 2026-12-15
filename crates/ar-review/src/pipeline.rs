@@ -9,6 +9,7 @@ use crate::config::{PrMetadataCheck, ReviewSettings};
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, delta_files, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
+use crate::feedback::{Batch, History as FeedbackHistory};
 use crate::history::{self, Annotations, History};
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
@@ -26,7 +27,7 @@ use crate::outstanding::{
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
-use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs, ReviewDraft};
+use crate::review_core::{run_stages, FindingInput, ReviewCoreArgs, ReviewDraft};
 use crate::scope::PrScope;
 use crate::summary::{self, bounded_review, SUMMARY_MARKER};
 use crate::threads::{reconcile, ThreadStatus};
@@ -35,7 +36,6 @@ use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
 use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
-use ar_index::findings::FindingEmbedding;
 use ar_llm::pricing::PriceTable;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -134,6 +134,8 @@ pub struct ReviewOutcome {
     pub errors: usize,
     /// Estimated total USD consumed by LLM calls in this review.
     pub estimated_total_cost_usd: f64,
+    /// Feedback matches observed before verification.
+    pub feedback_would_suppress: usize,
     pub findings_count: usize,
     pub notes: usize,
     /// Inline findings after filtering and deduplication, in submission order.
@@ -848,7 +850,11 @@ async fn load_prior_pr_discussion(
 
 /// A clone of `llm` that records every call's usage, and the log it
 /// records into.
-fn router_with_usage_log(llm: &LlmRouter) -> (LlmRouter, UsageLog) {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes crate visibility to pub(crate)"
+)]
+pub(crate) fn router_with_usage_log(llm: &LlmRouter) -> (LlmRouter, UsageLog) {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let usage_capture = Arc::clone(&usage);
     let router = llm.clone().with_usage_collector(
@@ -1881,12 +1887,28 @@ pub async fn continue_review_with_history(
     review_with_walkthrough(args, increment, workspace, store, walkthrough_base, llm).await
 }
 
+/// Keep the scoped router's budget but omit the review footer collector.
+fn feedback_history<'run>(
+    input: &ReviewArgs<'run>,
+    router: &'run LlmRouter,
+    store: Option<&'run dyn ar_index::FindingStore>,
+) -> Option<FeedbackHistory<'run>> {
+    store.map(|findings| FeedbackHistory {
+        store: findings,
+        llm: router,
+        provider: input.provider,
+        owner: input.owner,
+        repo: input.repo,
+        pr_number: input.pr_number,
+    })
+}
+
 /// Generate and verify with the prepared repository and discussion.
 async fn generate_draft<'run>(
     args: &'run ReviewArgs<'_>,
     llm: &'run LlmRouter,
     (posting, paths): (&'run Posting<'_>, &'run [String]),
-    workspace: Option<&PreparedWorkspace>,
+    (feedback, workspace): (Option<FeedbackHistory<'_>>, Option<&PreparedWorkspace>),
     (walkthrough_base, prior_discussion, fence_nonce): (Option<&'run str>, &'run str, &'run str),
     increment: Option<&str>,
 ) -> Result<(ReviewDraft, String), ReviewError> {
@@ -1912,7 +1934,13 @@ async fn generate_draft<'run>(
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
-    let result = Box::pin(run_review_core_with_increment(core, increment)).await;
+    let result = Box::pin(run_stages(
+        core,
+        increment,
+        FindingInput::Generate,
+        feedback,
+    ))
+    .await;
     if result.is_err() {
         check_budget(args, llm, None).await?;
     }
@@ -2003,66 +2031,6 @@ async fn check_budget(
     Err(ReviewError::BudgetExhausted { spent_usd, cap_usd })
 }
 
-/// Embed only accepted inline findings, outside the publication lock.
-#[expect(
-    clippy::float_arithmetic,
-    reason = "add the tier-priced batch to previously estimated USD"
-)]
-async fn embed_findings(
-    llm: &LlmRouter,
-    texts: Vec<String>,
-    posted: &mut [PostedFinding],
-    total: &mut f64,
-) {
-    use core::time::Duration;
-    use tokio::time::timeout;
-    let Ok(provider) = llm.provider(ModelTier::Embedding) else {
-        return;
-    };
-    if texts.is_empty() || texts.len() != posted.len() {
-        return;
-    }
-    let (embedder, usage) = router_with_usage_log(llm);
-    let Ok(Ok(vectors)) = timeout(
-        Duration::from_secs(5),
-        embedder.embed(ModelTier::Embedding, &texts),
-    )
-    .await
-    else {
-        // Provider errors may include private request or response text.
-        tracing::warn!("finding embedding failed, continuing review without vectors");
-        return;
-    };
-    // Include the batch in stored spend without editing the published cost footer.
-    if let Ok(entries) = usage.lock() {
-        if let Some(entry) = entries.last() {
-            *total += llm
-                .prices()
-                .estimate_call_usd(entry.0, &entry.1, &entry.2, entry.3, entry.4)
-                .unwrap_or_default();
-        }
-    }
-    // A missing vector could shift every subsequent association.
-    let dimensions = vectors.first().map_or(0, Vec::len);
-    if vectors.len() != texts.len()
-        || dimensions == 0
-        || vectors.iter().any(|vector| {
-            vector.len() != dimensions || vector.iter().any(|value| !value.is_finite())
-        })
-    {
-        tracing::warn!("invalid finding embedding batch, continuing review without vectors");
-        return;
-    }
-    let model = provider.embedding_model_name();
-    for ((finding, embed_text), embedding) in posted.iter_mut().zip(texts).zip(vectors) {
-        finding.embedding = Some(FindingEmbedding {
-            embed_text,
-            embedding,
-            embedding_model: model.clone(),
-        });
-    }
-}
-
 /// A caller supplying a standalone compare patch can request incremental
 /// guidance. Full review callers may know the previous head for history alone.
 async fn review_with_walkthrough(
@@ -2092,7 +2060,7 @@ async fn review_with_walkthrough(
         &input,
         &llm,
         (&posting, &paths),
-        workspace,
+        (feedback_history(&input, router, store), workspace),
         (walkthrough_base, &prior_discussion, &fence_nonce),
         pruned.as_deref(),
     )
@@ -2163,7 +2131,7 @@ async fn review_with_walkthrough(
     drop(guard);
     bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
-    embed_findings(&llm, texts, &mut findings.posted, &mut cost_usd).await;
+    Batch::finish(&draft, router, &texts, &mut findings.posted, &mut cost_usd).await;
 
     Ok(review_outcome(
         review_id,
@@ -2259,6 +2227,7 @@ fn review_outcome(
         deduplicated_count,
         agent_tool_calls: draft.agent_tool_calls,
         agent_turn_budget_exhausted: draft.agent_turn_budget_exhausted,
+        feedback_would_suppress: draft.feedback.as_ref().map_or(0, Batch::would_suppress),
         truncated_count: draft.truncated_count,
         suppressed_count: publication.suppressed_by_category.iter().sum(),
         publication,
