@@ -4,6 +4,13 @@ use crate::config::{Profile, ReviewSettings};
 use alloc::collections::BTreeMap;
 use ar_prompts::{FindingCategory, ReviewFinding, ReviewOutput, ReviewSeverity};
 
+/// Trusted scope shared by generation, verification and outstanding thread review.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) const PROTOTYPE: &str = "Prototype scope. Only report errors with concrete evidence of serious security, confidentiality or safety harm, or a build, launch or primary demonstration that cannot work at all. Omit edge cases, partial defects, polish, optional hardening and missing tests. Name the failed step and why it is impossible. Prefix each qualifying message with 'Demo blocked:' or 'Safety risk:' as appropriate. Reject candidates that do not demonstrate that impact.";
+
 /// Effective thresholds and label for one review.
 #[expect(
     clippy::pub_with_shorthand,
@@ -73,6 +80,7 @@ pub(crate) fn effective_policy(
     env_floor: ReviewSeverity,
 ) -> NoisePolicy {
     let (profile, floor, cap) = match settings.profile() {
+        Profile::Prototype => ("prototype", ReviewSeverity::Error, 1),
         Profile::Quiet => ("quiet", ReviewSeverity::Warning, 3),
         Profile::Standard => (
             "standard",
@@ -117,6 +125,10 @@ pub(crate) fn apply_category_filter(
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(crate) fn append_instructions(prompt: &mut String, settings: &ReviewSettings) {
+    if settings.profile() == Profile::Prototype {
+        prompt.push_str("\n\n");
+        prompt.push_str(PROTOTYPE);
+    }
     let names = FindingCategory::ALL
         .into_iter()
         .filter(|category| settings.suppresses(*category))
@@ -178,6 +190,7 @@ mod tests {
         for (yaml, env, floor, cap) in [
             ("{}", Error, Error, 6),
             ("{profile: standard}", Note, Note, 6),
+            ("{profile: prototype}", Note, Error, 1),
             ("{profile: quiet}", Note, Warning, 3),
             ("{profile: thorough}", Error, Note, 20),
             ("{severity_floor: note}", Error, Note, 6),
