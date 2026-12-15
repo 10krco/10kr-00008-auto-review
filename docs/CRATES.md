@@ -90,8 +90,12 @@ the source disposition and fetched revision.
 
 ## Posted findings
 
-With an embedding tier, `ar-review` batches the posted inline findings once
-per review. Each input combines the category and full message as
+With an embedding tier and a findings store, `ar-review` batches candidates
+after the severity floor and before verification for feedback calibration.
+Posted findings reuse the vectors by input. When calibration is off, the
+repository opts out or the store is absent, only posted inline findings
+are embedded, after publication. Each input combines the category and full
+message as
 `<category>: <message>`. Mapping adds no file or line metadata.
 `ar-orchestrator` persists the optional vectors from `PostedFinding` alongside
 the run. A missing tier or failed batch leaves the findings unembedded.

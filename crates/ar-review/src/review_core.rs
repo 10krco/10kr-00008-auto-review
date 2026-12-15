@@ -10,6 +10,7 @@ use crate::agent_loop::Toolbox;
 use crate::agentic_verify::verify_agentic_with_evidence;
 use crate::config::ReviewSettings;
 use crate::error::ReviewError;
+use crate::feedback::{Batch, History};
 use crate::generation::{explore, Exploration};
 use crate::heal::{generate_with_self_heal_from, HealConfig};
 use crate::noise::{append_instructions, apply_category_filter, effective_policy, Suppressed};
@@ -100,6 +101,8 @@ pub struct ReviewDraft {
     pub agent_tool_calls: usize,
     /// Whether exploration ran out of turns.
     pub agent_turn_budget_exhausted: bool,
+    /// Observations and embeddings retained for publication.
+    pub feedback: Option<Batch>,
     /// Findings after both severity-floor passes and the path guard.
     pub output: ReviewOutput,
     /// Findings straight after the verifier, before the second floor
@@ -173,7 +176,7 @@ pub async fn run_review_core_with_increment(
     args: ReviewCoreArgs<'_>,
     increment: Option<&str>,
 ) -> Result<ReviewDraft, ReviewError> {
-    run_stages(args, increment, FindingInput::Generate).await
+    run_stages(args, increment, FindingInput::Generate, None).await
 }
 
 /// Run a benchmark with optional capture or replay at the verifier boundary.
@@ -186,14 +189,19 @@ pub async fn benchmark_review(
     args: ReviewCoreArgs<'_>,
     input: FindingInput<'_>,
 ) -> Result<ReviewDraft, ReviewError> {
-    run_stages(args, None, input).await
+    run_stages(args, None, input, None).await
 }
 
 /// Share usage accounting, verification and final filtering across review modes.
-async fn run_stages(
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes crate visibility to pub(crate)"
+)]
+pub(crate) async fn run_stages(
     args: ReviewCoreArgs<'_>,
     increment: Option<&str>,
     input: FindingInput<'_>,
+    history: Option<History<'_>>,
 ) -> Result<ReviewDraft, ReviewError> {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let llm = {
@@ -249,6 +257,14 @@ async fn run_stages(
                 .retain(|entry| args.changed_files.contains(&entry.path));
         }
     }
+    let feedback = match history {
+        Some(stage) => {
+            stage
+                .observe(&output.findings, args.review.feedback())
+                .await
+        }
+        None => None,
+    };
     let pre_verify_count = output.findings.len();
     let rules = args.guidelines.rules_digest();
     let verification = match (args.verify_mode, args.workspace_path) {
@@ -280,6 +296,7 @@ async fn run_stages(
 
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     Ok(ReviewDraft {
+        feedback,
         agent_tool_calls: exploration.calls,
         agent_turn_budget_exhausted: exploration.exhausted,
         truncated_count,

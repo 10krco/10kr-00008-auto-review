@@ -1530,6 +1530,7 @@ mod tests {
     async fn info_with_full_wiring_returns_runtime_snapshot() {
         use crate::{GatewayInfo, RuntimeIsolationPostureInfo};
         let info = Arc::new(GatewayInfo {
+            feedback_suppression: "shadow",
             name: "auto_review",
             version: "0.0.1",
             bot_login: "pr-bot".into(),
@@ -1560,6 +1561,7 @@ mod tests {
         assert_eq!(json["reasoning_model"], "qwen2.5-coder:32b");
         assert_eq!(json["poller_enabled"], true);
         assert_eq!(json["readiness_enabled"], true);
+        assert_eq!(json["feedback_suppression"], "shadow");
         let tiers: Vec<String> = json["llm_tiers"]
             .as_array()
             .unwrap()
@@ -1584,6 +1586,7 @@ mod tests {
         let secret_bearing_diagnostic =
             "youki failed while opening /run/secrets/ar-token from secret-bearing bundle";
         let info = Arc::new(GatewayInfo {
+            feedback_suppression: "shadow",
             name: "auto_review",
             version: "0.0.1",
             bot_login: "pr-bot".into(),
@@ -1640,6 +1643,7 @@ mod tests {
         // the default) is invisible to introspection.
         use crate::{GatewayInfo, RuntimeIsolationPostureInfo};
         let info = Arc::new(GatewayInfo {
+            feedback_suppression: "shadow",
             name: "auto_review",
             version: "0.0.1",
             bot_login: "pr-bot".into(),

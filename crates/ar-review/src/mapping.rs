@@ -4,6 +4,7 @@ use crate::agent_prompt;
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::config::ReviewSettings;
 use crate::diff::{anchor_text, char_boundary_prefix, right_side_ranges, RightSideRanges};
+use crate::feedback::embedding_text;
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::history::Annotations;
 use crate::noise::rank_and_cap;
@@ -647,11 +648,7 @@ fn inline_comments<'finding>(
         if labels.uncertain.contains(finding) {
             comment.body.push_str(UNCERTAINTY_FOOTER);
         }
-        mapped.embed_texts.push(format!(
-            "{}: {}",
-            finding.category.as_str(),
-            finding.message
-        ));
+        mapped.embed_texts.push(embedding_text(finding));
         mapped.posted.push(stamp(
             &mut comment,
             finding,

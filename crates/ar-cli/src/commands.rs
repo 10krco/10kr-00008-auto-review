@@ -4139,6 +4139,7 @@ auto_review_reviews_completed_count 11
         use ar_orchestrator::NoOpDispatcher;
 
         let info = Arc::new(GatewayInfo {
+            feedback_suppression: "shadow",
             name: "auto_review",
             version: env!("CARGO_PKG_VERSION"),
             bot_login: "pr-bot".into(),

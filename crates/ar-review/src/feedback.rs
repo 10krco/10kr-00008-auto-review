@@ -1,0 +1,439 @@
+//! Calibrate feedback decisions without changing the review.
+use crate::mapping::PostedFinding;
+use crate::pipeline::router_with_usage_log;
+use crate::review_core::ReviewDraft;
+use ar_index::findings::{FindingEmbedding, FindingStore};
+use ar_llm::{ModelTier, Router};
+use ar_prompts::{FindingCategory, ReviewFinding, ReviewSeverity};
+use core::time::Duration;
+use std::collections::HashSet;
+use std::time::SystemTime;
+use tokio::time::timeout;
+
+/// Operator-only thresholds. The repository can opt out of the stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy {
+    /// Exclusive upper bound in seconds.
+    max_age: i64,
+    /// Lower bound for dismissals and veto threshold for addressed matches.
+    min_matches: usize,
+    /// Configured mode. Enforcement remains observational during calibration.
+    mode: &'static str,
+    /// Inclusive lower bound on cosine similarity.
+    similarity: f32,
+}
+
+// Construction excludes NaN.
+impl Eq for Policy {}
+
+impl Default for Policy {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_age: 15_552_000,
+            min_matches: 3,
+            mode: "shadow",
+            similarity: 0.85,
+        }
+    }
+}
+
+impl Policy {
+    /// Apply operator overrides, preserving defaults for absent values.
+    ///
+    /// # Errors
+    ///
+    /// Names the invalid operator setting and its expected range.
+    #[inline]
+    pub fn configured(
+        mode: Option<&str>,
+        similarity: Option<f32>,
+        min_matches: Option<usize>,
+        days: Option<i64>,
+    ) -> Result<Self, &'static str> {
+        let mut policy = Self {
+            mode: match mode {
+                None | Some("shadow") => "shadow",
+                Some("off") => "off",
+                Some("enforce") => "enforce",
+                Some(_) => return Err("AR_FEEDBACK_SUPPRESSION must be off, shadow or enforce"),
+            },
+            ..Self::default()
+        };
+        if let Some(value) = similarity {
+            if !(0.0..=1.0).contains(&value) {
+                return Err("AR_FEEDBACK_SIMILARITY must be between 0 and 1");
+            }
+            policy.similarity = value;
+        }
+        if let Some(matches) = min_matches {
+            if matches == 0 {
+                return Err("AR_FEEDBACK_MIN_MATCHES must be positive");
+            }
+            policy.min_matches = matches;
+        }
+        if let Some(age) = days {
+            policy.max_age = age.checked_mul(86_400).filter(|seconds| *seconds > 0)
+                .ok_or("AR_FEEDBACK_MAX_AGE_DAYS must be a positive number of days representable in seconds")?;
+        }
+        Ok(policy)
+    }
+
+    /// Configured mode, or the reason the stage is unavailable.
+    #[inline]
+    #[must_use = "report the mode in the runtime snapshot"]
+    pub const fn mode(self, embedding: bool) -> &'static str {
+        if embedding {
+            self.mode
+        } else {
+            "unavailable_no_embedding_tier"
+        }
+    }
+
+    /// Skip feedback decisions while keeping posted vectors.
+    #[inline]
+    #[must_use = "use the returned policy for the review"]
+    pub fn off() -> Self {
+        Self {
+            mode: "off",
+            ..Self::default()
+        }
+    }
+}
+
+/// Finding ID, PR number, stored outcome and cosine similarity, in descending score order.
+type Neighbour = (String, u64, String, f32);
+
+/// Evidence for a single candidate after the severity floor.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// Preserve the candidate.
+    Keep,
+    /// Record the qualifying evidence.
+    Suppress {
+        /// Similar addressed findings.
+        addressed: usize,
+        /// Explicit negative outcomes.
+        dismissed: usize,
+        /// PRs containing those dismissals.
+        distinct_prs: usize,
+    },
+}
+
+/// The presence of a batch records an attempt, including failures. Never retry at publication.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Batch {
+    /// Include the optional batch in stored spend, outside the published cost footer.
+    cost: f64,
+    /// Validated input/vector associations.
+    vectors: Vec<FindingEmbedding>,
+    /// Shadow decisions made before verification.
+    would_suppress: usize,
+}
+
+impl Batch {
+    /// Resolve by input because verification, ranking and deduplication can reorder findings.
+    fn attach(&self, texts: &[String], posted: &mut [PostedFinding]) {
+        if texts.len() == posted.len() {
+            for (finding, text) in posted.iter_mut().zip(texts) {
+                finding.embedding = self
+                    .vectors
+                    .iter()
+                    .find(|item| item.embed_text == *text)
+                    .cloned();
+            }
+        }
+    }
+
+    /// Obtain a batch from the configured tier. Fail open without logging provider payloads.
+    async fn embed(llm: &Router, texts: &[String]) -> Self {
+        let mut batch = Self::default();
+        let Ok(provider) = llm.provider(ModelTier::Embedding) else {
+            return batch;
+        };
+        if texts.is_empty() {
+            return batch;
+        }
+        let (embedder, usage) = router_with_usage_log(llm);
+        let Ok(Ok(vectors)) = timeout(
+            Duration::from_secs(5),
+            embedder.embed(ModelTier::Embedding, texts),
+        )
+        .await
+        else {
+            // Provider errors may include private request or response text.
+            tracing::warn!("finding embedding failed, continuing review without vectors");
+            return batch;
+        };
+        // Include the batch in stored spend without editing the published cost footer.
+        if let Ok(entries) = usage.lock() {
+            if let Some(entry) = entries.last() {
+                batch.cost = llm
+                    .prices()
+                    .estimate_call_usd(entry.0, &entry.1, &entry.2, entry.3, entry.4)
+                    .unwrap_or_default();
+            }
+        }
+        // A missing vector could shift every subsequent association.
+        let dimensions = vectors.first().map_or(0, Vec::len);
+        if vectors.len() != texts.len()
+            || dimensions == 0
+            || vectors.iter().any(|vector| {
+                vector.len() != dimensions || vector.iter().any(|value| !value.is_finite())
+            })
+        {
+            tracing::warn!("invalid finding embedding batch, continuing review without vectors");
+            return batch;
+        }
+        let model = provider.embedding_model_name();
+
+        batch.vectors = texts
+            .iter()
+            .cloned()
+            .zip(vectors)
+            .map(|(embed_text, embedding)| FindingEmbedding {
+                embed_text,
+                embedding,
+                embedding_model: model.clone(),
+            })
+            .collect();
+        batch
+    }
+
+    /// Attach vectors once, embedding only posted findings when calibration was skipped.
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "include the batch in the stored total"
+    )]
+    pub(crate) async fn finish(
+        draft: &ReviewDraft,
+        router: &Router,
+        texts: &[String],
+        posted: &mut [PostedFinding],
+        total: &mut f64,
+    ) {
+        let batch = match draft.feedback.as_ref() {
+            Some(batch) => batch,
+            None => &Self::embed(router, texts).await,
+        };
+        batch.attach(texts, posted);
+        *total += batch.cost;
+    }
+
+    /// Number of qualifying candidates before verification.
+    pub(crate) const fn would_suppress(&self) -> usize {
+        self.would_suppress
+    }
+}
+
+/// Inputs available only for hosted reviews with a findings store.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes crate visibility to pub(crate)"
+)]
+pub(crate) struct History<'run> {
+    /// Original router, before installing review footer collectors.
+    pub llm: &'run Router,
+    /// Repository owner.
+    pub owner: &'run str,
+    /// Forge namespace.
+    pub provider: &'run str,
+    /// Repository name.
+    pub repo: &'run str,
+    /// Provider-scoped feedback.
+    pub store: &'run dyn FindingStore,
+}
+
+impl History<'_> {
+    /// Observe qualifying candidates without modifying verifier input.
+    pub(crate) async fn observe(
+        &self,
+        candidates: &[ReviewFinding],
+        policy: Policy,
+    ) -> Option<Batch> {
+        if policy.mode == "off" {
+            return None;
+        }
+        if self.llm.budget_error().is_some() {
+            return Some(Batch::default());
+        }
+        // Preserve the post-publication charge's independence from the verdict.
+        let texts = candidates.iter().map(embedding_text).collect::<Vec<_>>();
+        let mut batch = Batch::embed(&self.llm.for_review(None, None), &texts).await;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs().cast_signed());
+        for (candidate, vector) in candidates.iter().zip(&batch.vectors) {
+            if protected(candidate) {
+                continue;
+            }
+            let Ok(neighbours) = self
+                .store
+                .dismissal_neighbours(
+                    self.provider,
+                    self.owner,
+                    self.repo,
+                    &vector.embedding,
+                    &vector.embedding_model,
+                    policy.similarity,
+                    policy.max_age,
+                    now,
+                    usize::MAX,
+                )
+                .await
+            else {
+                tracing::warn!("feedback lookup failed, continuing without a decision");
+                continue;
+            };
+            if let Decision::Suppress {
+                addressed,
+                dismissed,
+                distinct_prs,
+            } = decide_suppression(candidate, &neighbours, policy)
+            {
+                batch.would_suppress = batch.would_suppress.saturating_add(1);
+                tracing::info!(path = ?candidate.path, top_similarity = neighbours.first().map(|item| item.3), addressed, dismissed, distinct_prs, "feedback would suppress finding");
+            }
+        }
+        Some(batch)
+    }
+}
+
+/// Always pass protected findings through to verification.
+fn protected(candidate: &ReviewFinding) -> bool {
+    candidate.severity == ReviewSeverity::Error
+        || matches!(
+            candidate.category,
+            FindingCategory::Security | FindingCategory::Correctness
+        )
+}
+
+/// Count only explicit dismissals. Addressed matches veto suppression.
+fn decide_suppression(
+    candidate: &ReviewFinding,
+    neighbours: &[Neighbour],
+    policy: Policy,
+) -> Decision {
+    if protected(candidate) || policy.mode == "off" {
+        return Decision::Keep;
+    }
+    let mut prs = HashSet::new();
+    let mut addressed: usize = 0;
+    let mut dismissed: usize = 0;
+    for neighbour in neighbours {
+        match neighbour.2.as_str() {
+            "dismissed_wont_fix" | "dismissed_incorrect" => {
+                prs.insert(neighbour.1);
+                dismissed = dismissed.saturating_add(1);
+            }
+            "addressed" => addressed = addressed.saturating_add(1),
+            _ => {}
+        }
+    }
+    if dismissed >= policy.min_matches && prs.len() >= 2 && addressed < policy.min_matches {
+        Decision::Suppress {
+            addressed,
+            dismissed,
+            distinct_prs: prs.len(),
+        }
+    } else {
+        Decision::Keep
+    }
+}
+
+/// A single canonical input for candidate and posted-vector association.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes crate visibility to pub(crate)"
+)]
+pub(crate) fn embedding_text(finding: &ReviewFinding) -> String {
+    format!("{}: {}", finding.category.as_str(), finding.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decide_suppression, Decision, Neighbour, Policy};
+    use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewSeverity};
+
+    fn candidate() -> ReviewFinding {
+        ReviewFinding {
+            original_message: None,
+            evidence: Vec::new(),
+            suggestion: None,
+            path: "a.rs".into(),
+            line_start: 1,
+            side: FindingSide::New,
+            line_end: None,
+            severity: ReviewSeverity::Warning,
+            message: "style nit".into(),
+            title: String::new(),
+            category: FindingCategory::Style,
+        }
+    }
+
+    fn dismissal(pr: u64) -> Neighbour {
+        (format!("id-{pr}"), pr, "dismissed_wont_fix".into(), 0.92)
+    }
+
+    #[test]
+    fn requires_three_explicit_dismissals_across_two_prs_and_fewer_than_three_addressed() {
+        let decide =
+            |matches: &[Neighbour]| decide_suppression(&candidate(), matches, Policy::default());
+        assert_eq!(
+            decide(&[dismissal(1), dismissal(1), dismissal(1)]),
+            Decision::Keep
+        );
+        let mut matches = vec![dismissal(1), dismissal(2)];
+        assert_eq!(decide(&matches), Decision::Keep);
+        matches.push(("id-3".into(), 3, "not_addressed".into(), 0.92));
+        assert_eq!(decide(&matches), Decision::Keep);
+        matches.push(("id-4".into(), 2, "dismissed_incorrect".into(), 0.92));
+        for addressed in 0..3 {
+            assert_eq!(
+                decide(&matches),
+                Decision::Suppress {
+                    addressed,
+                    dismissed: 3,
+                    distinct_prs: 2
+                }
+            );
+            matches.push((format!("match-{addressed}"), 4, "addressed".into(), 0.92));
+        }
+        assert_eq!(decide(&matches), Decision::Keep);
+    }
+
+    #[test]
+    fn protected_classes_always_pass() {
+        let matches = [dismissal(1), dismissal(2), dismissal(3)];
+        for finding in [
+            ReviewFinding {
+                severity: ReviewSeverity::Error,
+                ..candidate()
+            },
+            ReviewFinding {
+                category: FindingCategory::Security,
+                ..candidate()
+            },
+            ReviewFinding {
+                category: FindingCategory::Correctness,
+                ..candidate()
+            },
+        ] {
+            assert_eq!(
+                decide_suppression(&finding, &matches, Policy::default()),
+                Decision::Keep
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "all listed modes are valid")]
+    fn reporting_distinguishes_unavailable_tier_and_configured_mode() {
+        for mode in ["off", "shadow", "enforce"] {
+            let policy = Policy::configured(Some(mode), None, None, None).expect("valid");
+            assert_eq!(policy.mode(true), mode);
+            assert_eq!(policy.mode(false), "unavailable_no_embedding_tier");
+        }
+    }
+}

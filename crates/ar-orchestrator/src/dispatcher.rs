@@ -8,6 +8,7 @@ use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::{ApprovalPolicy, Decision, Mode};
 use ar_review::config::{GuidelineFiles, ReviewSettings};
+use ar_review::feedback::Policy as FeedbackPolicy;
 use ar_review::pipeline::{recheck_metadata, PublicationCounts};
 use ar_review::trusted_files::ConfigProvenance;
 use ar_review::workspace::prepare_with_guidelines;
@@ -107,6 +108,7 @@ pub enum ReviewObservation {
         duration: Duration,
         errors: usize,
         estimated_cost_usd: f64,
+        feedback_would_suppress: usize,
         findings_count: usize,
         notes: usize,
         /// Filtering, overflow and thread outcomes.
@@ -334,6 +336,7 @@ impl InlineDispatcher {
             self.learnings.as_deref(),
             self.vector_store.as_deref(),
             self.observer.as_deref(),
+            FeedbackPolicy::default(),
             true,
             self.agentic_generation_turns,
             input,
@@ -479,6 +482,8 @@ pub struct SpawningDispatcher {
     /// tmpdirs simultaneously. None = unlimited (back-compat
     /// default; small deployments and tests don't need a cap).
     concurrency_limit: Option<Arc<Semaphore>>,
+    /// Feedback calibration settings.
+    feedback: FeedbackPolicy,
     /// Include visible reply instructions on inline comments.
     finding_feedback_hint: bool,
     /// Store of published review results.
@@ -525,6 +530,7 @@ impl SpawningDispatcher {
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
         let agentic_generation_turns = self.agentic_generation_turns;
+        let feedback = self.feedback;
         let finding_feedback_hint = self.finding_feedback_hint;
         let concurrency_limit = self.concurrency_limit.clone();
         let pr_queues = Arc::clone(&self.pr_queues);
@@ -570,6 +576,7 @@ impl SpawningDispatcher {
                     learnings.as_deref(),
                     vector_store.as_deref(),
                     observer.as_deref(),
+                    feedback,
                     finding_feedback_hint,
                     agentic_generation_turns,
                     input,
@@ -647,6 +654,7 @@ impl SpawningDispatcher {
     ) -> Self {
         Self {
             concurrency_limit: None,
+            feedback: FeedbackPolicy::default(),
             finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
@@ -684,6 +692,14 @@ impl SpawningDispatcher {
     #[must_use = "builder method: returns the updated dispatcher and does nothing if dropped"]
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.concurrency_limit = Some(Arc::new(Semaphore::new(max.max(1))));
+        self
+    }
+
+    /// Apply operator thresholds to each review.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_feedback(mut self, policy: FeedbackPolicy) -> Self {
+        self.feedback = policy;
         self
     }
 
@@ -879,6 +895,7 @@ pub async fn run_review_job(
         learnings,
         vector_store,
         observer,
+        FeedbackPolicy::default(),
         true,
         0,
         (job, None),
@@ -910,6 +927,7 @@ async fn run_review_input(
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
+    feedback: FeedbackPolicy,
     finding_feedback_hint: bool,
     agentic_generation_turns: usize,
     (job, admission): ReviewInput,
@@ -1138,9 +1156,11 @@ async fn run_review_input(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = continue_review_with_history(
+    let review_result = Box::pin(continue_review_with_history(
         ReviewArgs {
-            review: review.with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
+            review: review
+                .with_feedback(feedback)
+                .with_issue_sharing(env::var("AR_ISSUE_SHARING").unwrap_or_default()),
             provider: forgejo.provider(),
             finding_feedback_hint,
             approval,
@@ -1179,7 +1199,7 @@ async fn run_review_input(
         incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
         findings,
-    )
+    ))
     .await;
 
     // Reconciliation and marker cleanup can swallow host errors. Never
@@ -1213,6 +1233,7 @@ async fn run_review_input(
                 publication: Box::new(outcome.publication.clone()),
                 agent_tool_calls: outcome.agent_tool_calls,
                 agent_turn_budget_exhausted: outcome.agent_turn_budget_exhausted,
+                feedback_would_suppress: outcome.feedback_would_suppress,
                 truncated_count: outcome.truncated_count,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
@@ -6192,6 +6213,7 @@ path_instructions:
                 publication: _publication,
                 agent_tool_calls: 0,
                 agent_turn_budget_exhausted: false,
+                feedback_would_suppress: 0,
                 truncated_count: 0
             }
         )));
@@ -6242,7 +6264,7 @@ path_instructions:
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, agent_tool_calls: 0, agent_turn_budget_exhausted: false, truncated_count: 4
+                    approval: Some((Mode::Shadow, Decision::ChangesRequested)), category_counts, errors: 1, notes: 0, warnings: 13, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 14, publication, deduplicated_count: 0, agent_tool_calls: 0, agent_turn_budget_exhausted: false, feedback_would_suppress: 0, truncated_count: 4
                 } if publication.overflow == 0 && *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
@@ -6832,6 +6854,7 @@ path_instructions:
             deduplicated_count: 0,
             agent_tool_calls: 0,
             agent_turn_budget_exhausted: false,
+            feedback_would_suppress: 0,
             truncated_count: 0,
             suppressed_count: 0,
             publication: PublicationCounts::default(),

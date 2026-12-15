@@ -7,6 +7,7 @@
 //! falls back to defaults.
 
 use crate::approval::ApprovalPolicy;
+use crate::feedback::Policy;
 use alloc::collections::BTreeMap;
 use ar_llm::Router;
 use ar_prompts::{FindingCategory, ReviewSeverity};
@@ -22,6 +23,7 @@ const KNOWN_KEYS: &[&str] = &[
     "approval",
     "automatic_review",
     "enabled",
+    "feedback_suppression",
     "github_automatic_review",
     "guideline_files",
     "guidelines",
@@ -204,6 +206,12 @@ pub struct ReviewSettings {
     /// Override the operator default dollar cap for this repository.
     #[serde(deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
     cost_cap_usd: Option<DollarCap>,
+    /// Operator settings cannot come from repository YAML.
+    #[serde(skip)]
+    feedback: Policy,
+    /// Repository opt-out also takes precedence over operator overrides.
+    #[serde(skip)]
+    feedback_disabled: bool,
     /// Operator approvals never come from repository YAML.
     #[serde(skip)]
     issue_sharing: String,
@@ -242,6 +250,15 @@ impl ReviewSettings {
     #[must_use = "the returned router carries this review budget"]
     pub fn budgeted_router(&self, router: &Router) -> Router {
         router.for_review(self.cost_cap_usd.map(|cap| cap.0), self.token_cap)
+    }
+
+    /// Resolve the repository opt-out before any candidate embedding.
+    pub(crate) fn feedback(&self) -> Policy {
+        if self.feedback_disabled {
+            Policy::off()
+        } else {
+            self.feedback
+        }
     }
 
     /// Return stable source and destination IDs only for an approved direction.
@@ -321,6 +338,14 @@ impl ReviewSettings {
             && (excluded || self.suppress_categories.contains(&category))
     }
 
+    /// Apply startup feedback policy without overriding a repository opt-out.
+    #[inline]
+    #[must_use = "use the returned policy for the review"]
+    pub fn with_feedback(mut self, policy: Policy) -> Self {
+        self.feedback = policy;
+        self
+    }
+
     /// Supply the operator's comma-separated provider:source>destination approvals.
     #[inline]
     #[must_use = "the result carries the operator approvals"]
@@ -364,6 +389,10 @@ pub struct RepoConfig {
     /// Admission policy, decoded separately so a GitHub-only error does not discard shared settings.
     #[serde(default)]
     github_automatic_review: serde_yaml::Value,
+
+    /// Isolate malformed feedback settings from other admission controls.
+    #[serde(default = "empty_guideline_mapping")]
+    feedback_suppression: serde_yaml::Value,
 
     /// Optional instruction files from the base branch.
     #[serde(default = "empty_guideline_mapping")]
@@ -505,6 +534,24 @@ impl RepoConfig {
         serde_yaml::from_value(self.review.clone())
     }
 
+    /// Decode only the repository opt-out. Thresholds belong to the operator.
+    fn feedback_enabled(&self) -> Result<bool, serde_yaml::Error> {
+        let values = self
+            .feedback_suppression
+            .as_mapping()
+            .ok_or_else(|| serde_yaml::Error::custom("feedback_suppression must be a mapping"))?;
+        if values.keys().any(|key| key.as_str() != Some("enabled")) {
+            return Err(serde_yaml::Error::custom(
+                "feedback_suppression accepts only enabled",
+            ));
+        }
+        values.get("enabled").map_or(Ok(true), |value| {
+            value.as_bool().ok_or_else(|| {
+                serde_yaml::Error::custom("feedback_suppression.enabled must be boolean")
+            })
+        })
+    }
+
     /// Whether the trusted config explicitly selected webhook admission for Forgejo.
     ///
     /// A malformed check requirement must not undo an otherwise unambiguous
@@ -613,6 +660,10 @@ impl RepoConfig {
                 tracing::warn!("invalid review settings, using default review settings");
                 ReviewSettings::default()
             });
+        settings.feedback_disabled = !self.feedback_enabled().unwrap_or_else(|_invalid| {
+            tracing::warn!("invalid feedback_suppression settings, skipping feedback decisions");
+            false
+        });
         settings.linked_issues = self.linked_issues().unwrap_or_else(|_invalid| {
             tracing::warn!("invalid linked_issues settings, skipping issue lookup");
             LinkedIssueSettings {
@@ -639,6 +690,7 @@ impl RepoConfig {
         let mut policy = serde_yaml::Mapping::new();
         policy.insert("enabled".into(), false.into());
         Self {
+            feedback_suppression: serde_yaml::Value::Mapping(policy.clone()),
             linked_issues: serde_yaml::Value::Mapping(policy),
             ..Self::default()
         }
@@ -652,6 +704,7 @@ impl Default for RepoConfig {
             approval: serde_yaml::Value::Null,
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
+            feedback_suppression: empty_guideline_mapping(),
             github_automatic_review: serde_yaml::Value::Null,
             guideline_files: empty_guideline_mapping(),
             linked_issues: empty_guideline_mapping(),
@@ -855,6 +908,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
     config.approval()?;
     config.decode_review()?;
+    config.feedback_enabled()?;
     config.guideline_files()?;
     config.linked_issues()?;
     let entries = config

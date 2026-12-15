@@ -39,6 +39,7 @@ use ar_prompts::{
     LinkedIssues, ReviewPromptInputs, ReviewSeverity, FENCE_MARKER_PREFIX,
 };
 use ar_review::config::{parse_repo_config_strict, ReviewSettings};
+use ar_review::feedback::Policy;
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -188,6 +189,8 @@ struct RecordingHost {
     edit_error: Option<&'static str>,
     edits: Mutex<Vec<(u64, String)>>,
     embedder: Option<Arc<FindingEmbedder>>,
+    /// Operator settings independent of base-branch YAML.
+    feedback: Policy,
     files: Vec<ar_forge::ChangedFile>,
     files_capped: bool,
     history_failure: Option<&'static str>,
@@ -2180,6 +2183,120 @@ async fn finding_embeddings_stop_waiting_for_a_stalled_provider() {
     assert!(outcome.posted.iter().all(|item| item.embedding.is_none()));
 }
 
+/// Three qualifying explicit dismissals, all from other PRs.
+#[expect(clippy::expect_used, reason = "fixture writes must succeed")]
+async fn dismissed_history() -> ar_index::InMemoryFindingStore {
+    use ar_index::findings::{Feedback, FeedbackVerb, FindingEmbedding, FindingKey};
+    use ar_index::{FindingStore as _, InMemoryFindingStore};
+    use std::time::SystemTime;
+    let store = InMemoryFindingStore::new().await.expect("store");
+    for pr in 1..=3 {
+        let mut run = prior_run();
+        run.pr.pr_number = pr;
+        run.posted_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("time")
+            .as_secs()
+            .cast_signed();
+        let mut finding = judge_finding("old.rs");
+        finding.finding_id = format!("old-{pr}");
+        let key = FindingKey {
+            finding_id: finding.finding_id.clone(),
+            pr: run.pr.clone(),
+            review_id: 1,
+        };
+        let vector = FindingEmbedding {
+            embed_text: "performance: earlier".into(),
+            embedding: vec![0.0, 1.0],
+            embedding_model: "text-embedding-3-small".into(),
+        };
+        store
+            .record_embedded_findings(&run, &[finding], &[vector])
+            .await
+            .expect("run");
+        assert!(
+            store
+                .record_feedback(
+                    &key,
+                    &Feedback {
+                        actor_is_author: true,
+                        actor_login: "author".into(),
+                        verb: FeedbackVerb::Incorrect,
+                        created_at: run.posted_at,
+                        reason: None,
+                        source_comment_id: pr,
+                    }
+                )
+                .await
+                .expect("feedback"),
+            "seeded explicit dismissal"
+        );
+    }
+    store
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect the public pipeline and recorded embedding batch"
+)]
+async fn shadow_feedback_embeds_after_the_floor_once_before_the_verifier() {
+    const LINE: u32 = 1;
+    let store = dismissed_history().await;
+    let candidate = |message: &str, severity: &str| serde_json::json!({"category":"performance","message":message,"path":"src/lib.rs","line_start":LINE,"severity":severity});
+    let candidates = vec![
+        candidate("first", "error"),
+        candidate("below", "note"),
+        candidate("advisory", "warning"),
+    ];
+    let mut baseline = None;
+    for (feedback, opt_out, count) in [
+        (Policy::off(), "", 0),
+        (Policy::default(), "", 1),
+        (
+            Policy::default(),
+            "feedback_suppression: {enabled: false}",
+            0,
+        ),
+    ] {
+        let mut texts = vec!["performance: first"];
+        let mut vectors = vec![vec![1.0, 0.0]];
+        if count == 1 {
+            texts.push("performance: advisory");
+            vectors.push(vec![0.0, 1.0]);
+        }
+        let embedder = Arc::new(FindingEmbedder {
+            stall: false,
+            batches: Mutex::default(),
+            vectors: Some(vectors),
+        });
+        let host = RecordingHost {
+            feedback,
+            embedder: Some(Arc::clone(&embedder)),
+            ..RecordingHost::default()
+        };
+        let yaml = format!("review: {{token_cap: 500}}\n{opt_out}");
+        let (published, outcome, _, _) =
+            submit_with_history(&yaml, candidates.clone(), host, Some(&store)).await;
+        assert_eq!(*embedder.batches.lock().expect("batches"), vec![texts]);
+        assert_eq!(outcome.feedback_would_suppress, count);
+        assert_eq!(outcome.posted.len(), 1);
+        let vector = outcome
+            .posted
+            .first()
+            .expect("one inline")
+            .embedding
+            .as_ref()
+            .expect("reused");
+        assert_eq!(vector.embed_text, "performance: first");
+        assert_eq!(vector.embedding, vec![1.0, 0.0]);
+        let requests = published.posted_reviews.into_inner().expect("published");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(&requests, baseline.get_or_insert_with(|| requests.clone()));
+    }
+}
+
 /// Exercise normalization, filtering and posting with one scripted response.
 async fn submit_candidates(
     yaml: &str,
@@ -2282,7 +2399,8 @@ async fn try_submit(
         ar_review::ReviewArgs {
             review: config
                 .review()
-                .with_issue_sharing(host.issue_sharing.to_owned()),
+                .with_issue_sharing(host.issue_sharing.to_owned())
+                .with_feedback(host.feedback),
             provider: host.review_provider.unwrap_or("forgejo"),
             finding_feedback_hint: true,
             approval: config.approval().map_err(|_invalid| "invalid config"),
@@ -6947,4 +7065,20 @@ async fn generation_tools_stop_after_a_failed_read() {
     assert!(
         matches!(&review.response_format, Some(ar_llm::ResponseFormat::JsonSchema {name,schema}) if name=="Review" && schema.is_object())
     );
+}
+
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "public config validator")]
+fn feedback_policy_is_an_opt_out_only() {
+    for (yaml, valid) in [
+        ("feedback_suppression: {enabled: false}", true),
+        ("feedback_suppression: {enabled: true}", true),
+        ("feedback_suppresion: {}", false),
+        ("feedback_suppression: {enabld: false}", false),
+        ("feedback_suppression: {similarity: 0}", false),
+        ("feedback_suppression: {enabled: null}", false),
+        ("feedback_suppression: []", false),
+    ] {
+        assert_eq!(parse_repo_config_strict(yaml).is_ok(), valid, "{yaml}");
+    }
 }

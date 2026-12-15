@@ -23,6 +23,7 @@ use ar_orchestrator::outcomes::{EvaluationResult, OutcomeJudge, OutcomeObserver}
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
+use ar_review::feedback::Policy as FeedbackPolicy;
 use core::future::Future;
 use core::{
     result::Result as StdResult,
@@ -117,6 +118,10 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_CI_REVIEW_TOKEN",
     "AR_LEARNINGS_DB",
     "AR_HISTORY_DB",
+    "AR_FEEDBACK_MAX_AGE_DAYS",
+    "AR_FEEDBACK_MIN_MATCHES",
+    "AR_FEEDBACK_SIMILARITY",
+    "AR_FEEDBACK_SUPPRESSION",
     "AR_FINDINGS_DB",
     "AR_OUTCOME_EVALUATION",
     "AR_OUTCOME_MAX_JUDGED",
@@ -1424,6 +1429,15 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         .try_init()
         .ok();
 
+    let mode = feedback_setting::<String>("AR_FEEDBACK_SUPPRESSION")?;
+    let feedback = FeedbackPolicy::configured(
+        mode.as_deref(),
+        feedback_setting("AR_FEEDBACK_SIMILARITY")?,
+        feedback_setting("AR_FEEDBACK_MIN_MATCHES")?,
+        feedback_setting("AR_FEEDBACK_MAX_AGE_DAYS")?,
+    )
+    .map_err(anyhow::Error::msg)?;
+
     let bare_env = env::var("AR_GATEWAY_BARE").ok();
     let external_isolation_env = env::var("AR_GATEWAY_EXTERNAL_ISOLATION").ok();
     let launch_outcome = select_gateway_launcher_for_startup_options(
@@ -1795,6 +1809,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     let with_shared_review_state = |builder: SpawningDispatcher| {
         let configured_builder = builder
             .with_agentic_generation_turns(turns)
+            .with_feedback(feedback)
             .with_finding_feedback_hint(feedback_hint)
             .with_findings(Arc::clone(&findings))
             .with_history(Arc::clone(&history))
@@ -1956,6 +1971,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     // booleans here once rather than threading them through every
     // builder call.
     let info = Arc::new(GatewayInfo {
+        feedback_suppression: feedback.mode(llm_router.provider(ModelTier::Embedding).is_ok()),
         name: "auto_review",
         version: env!("CARGO_PKG_VERSION"),
         bot_login: bot_login.clone(),
@@ -2327,6 +2343,17 @@ fn valid_budget_value(name: &str, value: f64, max: f64) -> bool {
         "out-of-range budget setting, using the built-in default"
     );
     false
+}
+
+/// Feedback settings may default only when absent.
+fn feedback_setting<T>(name: &str) -> Result<Option<T>>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    env::var_os(name)
+        .map(|_value| parse_env(name).with_context(|| format!("invalid value for {name}")))
+        .transpose()
 }
 
 /// Parse an env var, distinguishing "unset" from
@@ -3668,6 +3695,10 @@ mod tests {
         let budget_settings = [
             ("AR_PRICE_TABLE_PATH", "/prices.json"),
             ("AR_REVIEW_COST_CAP_USD", "5.50"),
+            ("AR_FEEDBACK_MAX_AGE_DAYS", "90"),
+            ("AR_FEEDBACK_MIN_MATCHES", "5"),
+            ("AR_FEEDBACK_SIMILARITY", "0.91"),
+            ("AR_FEEDBACK_SUPPRESSION", "off"),
             ("AR_REVIEW_TOKEN_CAP", "25000"),
             ("AR_AGENTIC_GENERATION_TURNS", "3"),
             ("AR_REVIEW_COST_SOFT_FRACTION", "0.75"),
