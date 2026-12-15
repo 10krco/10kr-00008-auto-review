@@ -816,6 +816,7 @@ async fn run_one(
             llm,
             min_severity: ReviewSeverity::Note,
             verify_mode: mode,
+            ignored_paths: &ar_review::GlobSet::empty(),
             agentic_generation_turns: 0,
             workspace_path: workspace.as_deref(),
             repo_full_name: &fixture.repo_full_name,

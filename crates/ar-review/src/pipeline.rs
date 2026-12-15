@@ -1906,11 +1906,12 @@ async fn generate_draft<'run>(
         prior_discussion,
         fence_nonce,
         verify_mode: args.verify_mode,
+        ignored_paths: args.ignored_paths,
         agentic_generation_turns: args.agentic_generation_turns,
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
-    let result = run_review_core_with_increment(core, increment).await;
+    let result = Box::pin(run_review_core_with_increment(core, increment)).await;
     if result.is_err() {
         check_budget(args, llm, None).await?;
     }

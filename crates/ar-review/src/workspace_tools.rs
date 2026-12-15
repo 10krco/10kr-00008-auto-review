@@ -24,6 +24,7 @@ use crate::diff::char_boundary_prefix;
 use crate::workspace::evidence_text;
 use alloc::collections::BTreeSet;
 use ar_index::sensitive::is_credential_path;
+use globset::GlobSet;
 use regex::Regex;
 use std::fs;
 use std::io;
@@ -110,7 +111,30 @@ pub fn read_file(
     end_line: Option<u32>,
     max_bytes: usize,
 ) -> Result<ReadResult, WorkspaceToolError> {
-    let (_, resolved) = resolve_inside(workspace_root, rel_path)?;
+    read_file_filtered(
+        &GlobSet::empty(),
+        workspace_root,
+        rel_path,
+        start_line,
+        end_line,
+        max_bytes,
+    )
+}
+
+/// Apply the configured review exclusions before producing tool results.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn read_file_filtered(
+    ignored: &GlobSet,
+    workspace_root: &Path,
+    rel_path: &str,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    max_bytes: usize,
+) -> Result<ReadResult, WorkspaceToolError> {
+    let (_, resolved) = resolve_inside(workspace_root, rel_path, ignored)?;
     // Refuse to pull a 1 GiB file into RAM just to truncate it
     // afterwards. The same 1 MiB cap as scan_file: matches the
     // indexer's per-file ceiling and covers any source file the
@@ -171,7 +195,7 @@ pub fn read_file(
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) fn has_evidence_line(root: &Path, head: &str, path: &str, line: u32) -> bool {
-    let Ok((canonical_root, resolved)) = resolve_inside(root, path) else {
+    let Ok((canonical_root, resolved)) = resolve_inside(root, path, &GlobSet::empty()) else {
         return false;
     };
     canonical_root.join(path).as_os_str() == resolved.as_os_str()
@@ -205,11 +229,32 @@ pub fn search(
     rel_path: Option<&str>,
     max_hits: usize,
 ) -> Result<Vec<SearchHit>, WorkspaceToolError> {
+    search_filtered(
+        &GlobSet::empty(),
+        workspace_root,
+        pattern,
+        rel_path,
+        max_hits,
+    )
+}
+
+/// Apply the configured review exclusions before producing tool results.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn search_filtered(
+    ignored: &GlobSet,
+    workspace_root: &Path,
+    pattern: &str,
+    rel_path: Option<&str>,
+    max_hits: usize,
+) -> Result<Vec<SearchHit>, WorkspaceToolError> {
     let regex = Regex::new(pattern)
         .map_err(|err| WorkspaceToolError::BadRegex(format!("/{pattern}/: {err}")))?;
 
     let target = match rel_path {
-        Some(rel) => Some(resolve_inside(workspace_root, rel)?),
+        Some(rel) => Some(resolve_inside(workspace_root, rel, ignored)?),
         None => None,
     };
 
@@ -219,14 +264,21 @@ pub fn search(
         if path.is_file() {
             scan_file(&canonical_root, &path, &regex, &mut hits, max_hits);
         } else if path.is_dir() {
-            walk_dir(&canonical_root, &path, &regex, &mut hits, max_hits);
+            walk_dir(ignored, &canonical_root, &path, &regex, &mut hits, max_hits);
         } else {
             return Err(WorkspaceToolError::NotFound(
                 rel_path.unwrap_or("").to_owned(),
             ));
         }
     } else {
-        walk_dir(workspace_root, workspace_root, &regex, &mut hits, max_hits);
+        walk_dir(
+            ignored,
+            workspace_root,
+            workspace_root,
+            &regex,
+            &mut hits,
+            max_hits,
+        );
     }
     Ok(hits)
 }
@@ -239,18 +291,20 @@ fn line_number(count: usize) -> u32 {
 
 /// Search every file under `dir`, starting at depth zero.
 fn walk_dir(
+    ignored: &GlobSet,
     workspace_root: &Path,
     dir: &Path,
     regex: &Regex,
     hits: &mut Vec<SearchHit>,
     max_hits: usize,
 ) {
-    walk_dir_at_depth(workspace_root, dir, regex, hits, max_hits, 0);
+    walk_dir_at_depth(ignored, workspace_root, dir, regex, hits, max_hits, 0);
 }
 
 /// Recursive step of [`walk_dir`]: skips credential-like paths, heavy
 /// directories and symlinks, and stops at [`WALK_MAX_DEPTH`] or `max_hits`.
 fn walk_dir_at_depth(
+    ignored: &GlobSet,
     workspace_root: &Path,
     dir: &Path,
     regex: &Regex,
@@ -276,7 +330,10 @@ fn walk_dir_at_depth(
         let Ok(relative) = path.strip_prefix(workspace_root) else {
             continue;
         };
-        if is_skipped_dirname(name) || is_credential_path(&relative.to_string_lossy()) {
+        if ignored.is_match(relative)
+            || is_skipped_dirname(name)
+            || is_credential_path(&relative.to_string_lossy())
+        {
             continue;
         }
         // Skip symlinks. A malicious PR could commit a directory
@@ -293,6 +350,7 @@ fn walk_dir_at_depth(
         }
         if file_type.is_dir() {
             walk_dir_at_depth(
+                ignored,
                 workspace_root,
                 &path,
                 regex,
@@ -389,7 +447,22 @@ pub fn list_dir(
     depth: usize,
     max_entries: usize,
 ) -> Result<Vec<String>, WorkspaceToolError> {
-    let (root, start) = resolve_inside(workspace, rel)?;
+    list_dir_filtered(&GlobSet::empty(), workspace, rel, depth, max_entries)
+}
+
+/// Apply the configured review exclusions before producing tool results.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn list_dir_filtered(
+    ignored: &GlobSet,
+    workspace: &Path,
+    rel: &str,
+    depth: usize,
+    max_entries: usize,
+) -> Result<Vec<String>, WorkspaceToolError> {
+    let (root, start) = resolve_inside(workspace, rel, ignored)?;
     let mut requested = root.clone();
     for component in Path::new(rel).components() {
         requested.push(component);
@@ -402,7 +475,7 @@ pub fn list_dir(
     let limit = max_entries.min(200);
     let mut names = BTreeSet::new();
     if depth > 0 && limit > 0 {
-        collect_entries(&root, &start, limit, &mut names)?;
+        collect_entries(ignored, &root, &start, limit, &mut names)?;
     }
     if depth >= 2 {
         // A child sorts after its directory, so directories outside the
@@ -414,7 +487,7 @@ pub fn list_dir(
             .collect();
         for dir in dirs {
             if names.contains(&dir) {
-                collect_entries(&root, &root.join(dir), limit, &mut names)?;
+                collect_entries(ignored, &root, &root.join(dir), limit, &mut names)?;
             }
         }
     }
@@ -423,6 +496,7 @@ pub fn list_dir(
 
 /// Keep only the lexically first entries across all visited directories.
 fn collect_entries(
+    ignored: &GlobSet,
     root: &Path,
     dir: &Path,
     limit: usize,
@@ -440,7 +514,7 @@ fn collect_entries(
         let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
             continue;
         };
-        if is_credential_path(rel) {
+        if ignored.is_match(rel) || is_credential_path(rel) {
             continue;
         }
         names.insert(if kind.is_dir() {
@@ -484,6 +558,7 @@ pub(super) fn check_relative_path(rel_path: &str) -> Result<(), WorkspaceToolErr
 fn resolve_inside(
     workspace_root: &Path,
     rel_path: &str,
+    ignored: &GlobSet,
 ) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
     check_relative_path(rel_path)?;
     let joined = workspace_root.join(rel_path);
@@ -500,7 +575,10 @@ fn resolve_inside(
     let Ok(relative) = canonical.strip_prefix(&canonical_root) else {
         return Err(WorkspaceToolError::PathEscape(rel_path.into()));
     };
-    if is_credential_path(&relative.to_string_lossy()) {
+    if ignored.is_match(relative)
+        || ignored.is_match(rel_path)
+        || is_credential_path(&relative.to_string_lossy())
+    {
         return Err(WorkspaceToolError::Denied(rel_path.into()));
     }
     Ok((canonical_root, canonical))

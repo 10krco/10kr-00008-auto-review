@@ -6445,6 +6445,7 @@ async fn guideline_digest_reaches_both_verifiers() {
             prior_discussion: "",
             fence_nonce: NONCE,
             verify_mode,
+            ignored_paths: &ar_review::GlobSet::empty(),
             agentic_generation_turns: 0,
             workspace_path: Some(root.path()),
             min_severity: ReviewSeverity::Warning,
@@ -6453,24 +6454,14 @@ async fn guideline_digest_reaches_both_verifiers() {
         .expect("review");
         let requests = verifier.requests();
         assert_tool_fence(&requests, verify_mode == VerifyMode::Agentic);
-        let prompt = &requests
-            .first()
-            .expect("verifier called")
-            .messages
-            .first()
-            .expect("prompt")
-            .content;
+        let request = requests.first().expect("verifier called");
+        let prompt = &request.messages.first().expect("prompt").content;
         let (section, rest) = prompt
             .split_once("End base rules\n")
             .expect("rule boundary");
         assert!(section.starts_with("Base rules\n"));
         assert!(rest.contains("EXAMPLE-RULE"));
-        let system = requests
-            .first()
-            .expect("request")
-            .system
-            .as_deref()
-            .expect("system");
+        let system = request.system.as_deref().expect("system");
         assert!(
             system.contains("closest applicable") && system.contains("service/.cursor/BUGBOT.md")
         );
@@ -6724,5 +6715,69 @@ async fn generation_tools_cannot_approve_or_expand_the_diff() {
     assert_eq!(
         submitted.comments.first().expect("blocker").path,
         "src/lib.rs"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect scripted investigation requests"
+)]
+async fn generation_tools_observe_ignored_paths() {
+    use std::fs;
+    let checkout = tempfile::tempdir().expect("checkout");
+    fs::write(
+        checkout.path().join("omitted.rs"),
+        "fn hidden_marker() { visible(); }",
+    )
+    .expect("fixture");
+    fs::write(checkout.path().join("included.rs"), "fn visible() {}").expect("fixture");
+    let fixture = RecordingHost {
+        actions: vec![
+            r#"{"calls":[{"tool":"search","pattern":"fn "},{"tool":"list_dir","path":"."},{"tool":"find_symbol","name":"hidden"},{"tool":"find_references","name":"visible"}]}"#,
+            r#"{"calls":[{"tool":"find_callers","name":"visible"},{"tool":"read_file","path":"./omitted.rs"}]}"#,
+        ],
+        checkout: Some(checkout.path().into()),
+        ..RecordingHost::default()
+    };
+    let (_, outcome, model, _) =
+        submit_to(fixture, "ignored_paths: ['omitted.rs']", Vec::new()).await;
+    assert_eq!(outcome.agent_tool_calls, 6);
+    let requests = model.requests();
+    let results = requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .filter(|msg| msg.content.contains("UNTRUSTED_DATA"))
+        .map(|msg| msg.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(results.contains("fn visible()"));
+    assert!(!results.contains("hidden_marker"));
+    assert!(!results.contains("omitted.rs"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect scripted investigation requests"
+)]
+async fn generation_tools_stop_after_a_failed_read() {
+    let checkout = tempfile::tempdir().expect("checkout");
+    let fixture = RecordingHost {
+        actions: vec![
+            r#"{"calls":[{"tool":"read_file","path":"missing.rs"},{"tool":"list_dir","path":"."}]}"#,
+            r#"{"finish":true}"#,
+        ],
+        checkout: Some(checkout.path().into()),
+        ..RecordingHost::default()
+    };
+    let (_, outcome, model, _) = submit_to(fixture, "{}", Vec::new()).await;
+    assert_eq!(outcome.agent_tool_calls, 1);
+    let requests = model.requests();
+    let review = requests.get(1).expect("final request");
+    assert!(
+        matches!(&review.response_format, Some(ar_llm::ResponseFormat::JsonSchema {name,schema}) if name=="Review" && schema.is_object())
     );
 }

@@ -21,6 +21,7 @@ use ar_prompts::{
     render_review_prompt_with_increment, system_prompt, GuidelineBlocks, LinkedIssues,
     ReviewFinding, ReviewOutput, ReviewPromptInputs, ReviewSeverity,
 };
+use globset::GlobSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -67,6 +68,8 @@ pub struct ReviewCoreArgs<'args> {
     /// the caller shares it with any other prompt it fences in the same run.
     pub fence_nonce: &'args str,
     pub guidelines: GuidelineBlocks,
+    /// Repository paths omitted from exploration.
+    pub ignored_paths: &'args GlobSet,
     /// Fenced context obtained from closing references.
     pub linked_issues: LinkedIssues,
     pub llm: &'args LlmRouter,
@@ -328,7 +331,11 @@ async fn generate_review(
         .workspace_path
         .filter(|_| args.agentic_generation_turns > 0)
     {
-        let tools = Toolbox::for_generation(root, args.fence_nonce.to_owned());
+        let tools = Toolbox::for_generation(
+            root,
+            args.fence_nonce.to_owned(),
+            args.ignored_paths.clone(),
+        );
         *exploration = explore(
             llm,
             system_prompt(),
@@ -458,6 +465,7 @@ mod tests {
             prior_discussion: "",
             fence_nonce: "0123456789abcdef",
             verify_mode: VerifyMode::Simple,
+            ignored_paths: &GlobSet::empty(),
             agentic_generation_turns: 0,
             workspace_path: None,
             min_severity: ReviewSeverity::Warning,
@@ -477,6 +485,7 @@ mod tests {
     /// The same inputs for opt-in, baseline and fallback scenarios.
     fn generation_args<'source>(
         router: &'source LlmRouter,
+        ignored_paths: &'source GlobSet,
         root: Option<&'source Path>,
         turns: usize,
     ) -> ReviewCoreArgs<'source> {
@@ -496,6 +505,7 @@ mod tests {
             prior_discussion: "",
             fence_nonce: "0123456789abcdef",
             verify_mode: VerifyMode::Simple,
+            ignored_paths,
             agentic_generation_turns: turns,
             workspace_path: root,
             min_severity: ReviewSeverity::Warning,
@@ -515,15 +525,20 @@ mod tests {
             Arc::<ScriptedProvider>::clone(&provider),
         );
         for (workspace, turns) in [(None, 0), (Some(dir.path()), 0), (None, 3)] {
-            let draft = run_review_core(generation_args(&router, workspace, turns))
-                .await
-                .expect("review");
+            let draft = run_review_core(generation_args(
+                &router,
+                &GlobSet::empty(),
+                workspace,
+                turns,
+            ))
+            .await
+            .expect("review");
             assert_eq!(draft.agent_tool_calls, 0);
             assert!(!draft.agent_turn_budget_exhausted);
         }
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
-        let expected = legacy_request(&generation_args(&router, None, 0));
+        let expected = legacy_request(&generation_args(&router, &GlobSet::empty(), None, 0));
         let wire = serde_json::to_vec(&expected).expect("legacy request");
         for request in requests {
             assert_eq!(serde_json::to_vec(&request).expect("wire"), wire);
@@ -586,9 +601,14 @@ mod tests {
                 ModelTier::Reasoning,
                 Arc::<ScriptedProvider>::clone(&provider),
             );
-            let draft = run_review_core(generation_args(&router, Some(dir.path()), turns))
-                .await
-                .expect("review");
+            let draft = run_review_core(generation_args(
+                &router,
+                &GlobSet::empty(),
+                Some(dir.path()),
+                turns,
+            ))
+            .await
+            .expect("review");
             assert_eq!(draft.output.summary, "done");
             assert_eq!(draft.agent_tool_calls, calls);
             assert_eq!(draft.agent_turn_budget_exhausted, exhausted);
@@ -641,9 +661,14 @@ mod tests {
                     Arc::<FailedExploration>::clone(&provider),
                 )
                 .for_review(None, Some(10));
-            let draft = run_review_core(generation_args(&router, Some(dir.path()), 3))
-                .await
-                .expect("review");
+            let draft = run_review_core(generation_args(
+                &router,
+                &GlobSet::empty(),
+                Some(dir.path()),
+                3,
+            ))
+            .await
+            .expect("review");
             assert_eq!(draft.output.summary, "done");
             assert_eq!(draft.agent_tool_calls, 0);
             assert!(!draft.agent_turn_budget_exhausted);

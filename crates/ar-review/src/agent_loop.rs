@@ -20,17 +20,22 @@
 
 use crate::diff::char_boundary_prefix;
 use crate::workspace_tools::{
-    list_dir, read_file, search, ReadResult, SearchHit, WorkspaceToolError,
+    list_dir_filtered, read_file_filtered, search_filtered, ReadResult, SearchHit,
+    WorkspaceToolError,
 };
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use ar_index::{
-    extract_call_sites_for_path, index_workspace, symbols::definition_lines,
-    walker::visit_workspace, IndexedSymbol,
+    extract_call_sites_for_path,
+    symbols::definition_lines,
+    walker::{index_workspace_filtered, visit_workspace_filtered},
+    IndexedSymbol,
 };
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{fence_nonce, fence_untrusted, process_nonce_salt};
+use core::convert::identity;
 use core::fmt::Write as _;
+use globset::GlobSet;
 use regex::Regex;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -139,6 +144,8 @@ pub struct LoopOutcome<T> {
 pub struct Toolbox {
     /// Shared lazily across all findings in the review.
     calls: Arc<OnceLock<Option<CallIndex>>>,
+    /// Repository exclusions shared across all tool calls.
+    ignored: Arc<GlobSet>,
     /// One unpredictable marker per review.
     nonce: String,
     /// Maximum file content per read.
@@ -154,84 +161,14 @@ impl Toolbox {
     #[inline]
     #[must_use = "the formatted locations are the only output"]
     pub fn find_callers(&self, name: &str) -> String {
-        if name.is_empty() {
-            return "Tool error: find_callers requires a name.".into();
-        }
-        let Some(index) = self.calls.get_or_init(|| index_calls(&self.root)).as_ref() else {
-            return "Tool error: workspace indexing failed.".into();
-        };
-        // Lookups use bare names across all languages, including Rust's
-        // alternative spelling for identifiers that coincide with keywords.
-        index
-            .get(name.strip_prefix("r#").unwrap_or(name))
-            .into_iter()
-            .flatten()
-            .map(|location| {
-                let enclosing = location.enclosing.as_deref().unwrap_or("<module>");
-                format!("{}:{} in {enclosing}", location.path, location.line)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.try_find_callers(name).unwrap_or_else(identity)
     }
 
     /// Return up to 64 lexical matches, excluding lines defining this name.
     #[inline]
     #[must_use = "the formatted locations are the only output"]
     pub fn find_references(&self, name: &str) -> String {
-        if name.is_empty() {
-            return "Tool error: find_references requires a name.".into();
-        }
-        // Half boundaries also work for literal names starting or ending in punctuation.
-        let Ok(ordinary) = Regex::new(&format!(
-            r"\b{{start-half}}{}\b{{end-half}}",
-            regex::escape(name)
-        )) else {
-            return "Tool error: invalid reference name.".into();
-        };
-        // ECMAScript allows dollar signs and join controls in identifiers.
-        // A leading hash belongs to a private name, never to a public spelling.
-        let leading = r"[^#\p{ID_Continue}$\u200C\u200D]";
-        let separator = r"[^\p{ID_Continue}$\u200C\u200D]";
-        let Ok(script) = Regex::new(&format!(
-            "(?:^|{leading}){}(?:$|{separator})",
-            regex::escape(name)
-        )) else {
-            return "Tool error: invalid reference name.".into();
-        };
-        let mut hits = Vec::new();
-        let result = visit_workspace(&self.root, |path, source| {
-            let pattern = match path.rsplit_once('.') {
-                Some((_, ext))
-                    if matches!(
-                        ext.to_ascii_lowercase().as_str(),
-                        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
-                    ) =>
-                {
-                    &script
-                }
-                _ => &ordinary,
-            };
-            if !pattern.is_match(source) {
-                return true;
-            }
-            let Ok(definitions) = definition_lines(path, source, name) else {
-                return true;
-            };
-            for (row, line) in source.lines().enumerate() {
-                let number = row.saturating_add(1);
-                if !definitions.contains(&number) && pattern.is_match(line) {
-                    hits.push(format!("{path}:{number}"));
-                    if hits.len() == SEARCH_MAX_HITS {
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-        if result.is_err() {
-            return "Tool error: workspace search failed.".into();
-        }
-        hits.join("\n")
+        self.try_find_references(name).unwrap_or_else(identity)
     }
 
     /// Return up to 30 definition locations, exact names before prefixes.
@@ -239,50 +176,13 @@ impl Toolbox {
     #[inline]
     #[must_use = "the formatted locations are the only output"]
     pub fn find_symbol(&self, name: &str, kind: Option<&str>) -> String {
-        if name.is_empty() {
-            return "Tool error: find_symbol requires a name.".into();
-        }
-        let Some(symbols) = self
-            .symbols
-            .get_or_init(|| {
-                let mut symbols = index_workspace(&self.root).ok()?;
-                symbols.sort_unstable_by(|left, right| {
-                    left.path
-                        .cmp(&right.path)
-                        .then(left.symbol.line_start.cmp(&right.symbol.line_start))
-                });
-                Some(symbols)
-            })
-            .as_ref()
-        else {
-            return "Tool error: workspace indexing failed.".into();
-        };
-        let exact = symbols.iter().filter(|item| item.symbol.name == name);
-        let prefixes = symbols
-            .iter()
-            .filter(|item| item.symbol.name != name && item.symbol.name.starts_with(name));
-        exact
-            .chain(prefixes)
-            .filter_map(|item| {
-                let symbol = &item.symbol;
-                let value = serde_json::to_value(symbol.kind).ok()?;
-                let label = value.as_str()?;
-                if kind.is_some_and(|filter| !filter.eq_ignore_ascii_case(label)) {
-                    return None;
-                }
-                Some(format!(
-                    "{}:{}-{} {label} {}",
-                    item.path, symbol.line_start, symbol.line_end, symbol.name
-                ))
-            })
-            .take(30)
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.try_find_symbol(name, kind).unwrap_or_else(identity)
     }
 
     /// Allow larger reads while investigating the entire diff.
-    pub(super) fn for_generation(root: &Path, nonce: String) -> Self {
+    pub(super) fn for_generation(root: &Path, nonce: String, ignored: GlobSet) -> Self {
         Self {
+            ignored: Arc::new(ignored),
             read_limit: 8192,
             ..Self::with_nonce(root, nonce)
         }
@@ -303,7 +203,7 @@ impl Toolbox {
 
     /// Run the tool `action.tool` names and format its result for the
     /// model. `None` means the tool is unknown.
-    async fn run(&self, action: &AgentAction) -> Option<String> {
+    async fn run(&self, action: &AgentAction) -> Option<Result<String, String>> {
         // Directory scans, searches and indexing can visit a whole checkout.
         let Ok(runtime) = Handle::try_current() else {
             return self.run_blocking(action);
@@ -313,35 +213,37 @@ impl Toolbox {
         runtime
             .spawn_blocking(move || toolbox.run_blocking(&call))
             .await
-            .unwrap_or_else(|_| Some("Tool error: workspace operation failed.".into()))
+            .unwrap_or_else(|_| Some(Err("Tool error: workspace operation failed.".into())))
     }
 
     /// Execute a single synchronous workspace operation.
-    fn run_blocking(&self, action: &AgentAction) -> Option<String> {
+    fn run_blocking(&self, action: &AgentAction) -> Option<Result<String, String>> {
         match action.tool.as_str() {
-            "find_callers" => Some(self.find_callers(action.name.as_deref().unwrap_or_default())),
-            "find_references" => {
-                Some(self.find_references(action.name.as_deref().unwrap_or_default()))
+            "find_callers" => {
+                Some(self.try_find_callers(action.name.as_deref().unwrap_or_default()))
             }
-            "find_symbol" => Some(self.find_symbol(
+            "find_references" => {
+                Some(self.try_find_references(action.name.as_deref().unwrap_or_default()))
+            }
+            "find_symbol" => Some(self.try_find_symbol(
                 action.name.as_deref().unwrap_or_default(),
                 action.kind.as_deref(),
             )),
             "list_dir" => Some(
-                list_dir(
+                list_dir_filtered(
+                    &self.ignored,
                     &self.root,
                     action.path.as_deref().unwrap_or("."),
                     action.depth.unwrap_or(1),
                     200,
                 )
-                .map_or_else(
-                    |error| format!("Tool error: {error}"),
-                    |entries| entries.join("\n"),
-                ),
+                .map(|entries| entries.join("\n"))
+                .map_err(|error| format!("Tool error: {error}")),
             ),
             "read_file" => {
                 let result = action.path.as_deref().map(|rel_path| {
-                    read_file(
+                    read_file_filtered(
+                        &self.ignored,
                         &self.root,
                         rel_path,
                         action.start_line,
@@ -353,7 +255,13 @@ impl Toolbox {
             }
             "search" => {
                 let result = action.pattern.as_deref().map(|pattern| {
-                    search(&self.root, pattern, action.path.as_deref(), SEARCH_MAX_HITS)
+                    search_filtered(
+                        &self.ignored,
+                        &self.root,
+                        pattern,
+                        action.path.as_deref(),
+                        SEARCH_MAX_HITS,
+                    )
                 });
                 Some(format_search_result(
                     action.pattern.as_deref(),
@@ -370,21 +278,151 @@ impl Toolbox {
         &self,
         action: &AgentAction,
         remaining: usize,
-    ) -> Option<String> {
+    ) -> Option<Result<String, String>> {
         let result = self.run(action).await?;
-        Some(fence_untrusted(
-            &action.tool,
-            &[],
-            &result,
-            remaining,
-            &self.nonce,
-        ))
+        let frame =
+            |text: String| fence_untrusted(&action.tool, &[], &text, remaining, &self.nonce);
+        Some(result.map(frame).map_err(frame))
+    }
+
+    /// Preserve operation failure for callers that stop investigation on error.
+    fn try_find_callers(&self, name: &str) -> Result<String, String> {
+        if name.is_empty() {
+            return Err("Tool error: find_callers requires a name.".into());
+        }
+        let Some(index) = self
+            .calls
+            .get_or_init(|| index_calls(&self.root, &self.ignored))
+            .as_ref()
+        else {
+            return Err("Tool error: workspace indexing failed.".into());
+        };
+        // Lookups use bare names across all languages, including Rust's
+        // alternative spelling for identifiers that coincide with keywords.
+        Ok(index
+            .get(name.strip_prefix("r#").unwrap_or(name))
+            .into_iter()
+            .flatten()
+            .map(|location| {
+                let enclosing = location.enclosing.as_deref().unwrap_or("<module>");
+                format!("{}:{} in {enclosing}", location.path, location.line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Preserve operation failure for callers that stop investigation on error.
+    fn try_find_references(&self, name: &str) -> Result<String, String> {
+        if name.is_empty() {
+            return Err("Tool error: find_references requires a name.".into());
+        }
+        // Half boundaries also work for literal names starting or ending in punctuation.
+        let Ok(ordinary) = Regex::new(&format!(
+            r"\b{{start-half}}{}\b{{end-half}}",
+            regex::escape(name)
+        )) else {
+            return Err("Tool error: invalid reference name.".into());
+        };
+        // ECMAScript allows dollar signs and join controls in identifiers.
+        // A leading hash belongs to a private name, never to a public spelling.
+        let leading = r"[^#\p{ID_Continue}$\u200C\u200D]";
+        let separator = r"[^\p{ID_Continue}$\u200C\u200D]";
+        let Ok(script) = Regex::new(&format!(
+            "(?:^|{leading}){}(?:$|{separator})",
+            regex::escape(name)
+        )) else {
+            return Err("Tool error: invalid reference name.".into());
+        };
+        let mut hits = Vec::new();
+        let result = visit_workspace_filtered(
+            &self.root,
+            |path| !self.ignored.is_match(path),
+            |path, source| {
+                let pattern = match path.rsplit_once('.') {
+                    Some((_, ext))
+                        if matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+                        ) =>
+                    {
+                        &script
+                    }
+                    _ => &ordinary,
+                };
+                if !pattern.is_match(source) {
+                    return true;
+                }
+                let Ok(definitions) = definition_lines(path, source, name) else {
+                    return true;
+                };
+                for (row, line) in source.lines().enumerate() {
+                    let number = row.saturating_add(1);
+                    if !definitions.contains(&number) && pattern.is_match(line) {
+                        hits.push(format!("{path}:{number}"));
+                        if hits.len() == SEARCH_MAX_HITS {
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+        );
+        if result.is_err() {
+            return Err("Tool error: workspace search failed.".into());
+        }
+        Ok(hits.join("\n"))
+    }
+
+    /// Preserve operation failure for callers that stop investigation on error.
+    fn try_find_symbol(&self, name: &str, kind: Option<&str>) -> Result<String, String> {
+        if name.is_empty() {
+            return Err("Tool error: find_symbol requires a name.".into());
+        }
+        let Some(symbols) = self
+            .symbols
+            .get_or_init(|| {
+                let mut symbols =
+                    index_workspace_filtered(&self.root, |path| !self.ignored.is_match(path))
+                        .ok()?;
+                symbols.sort_unstable_by(|left, right| {
+                    left.path
+                        .cmp(&right.path)
+                        .then(left.symbol.line_start.cmp(&right.symbol.line_start))
+                });
+                Some(symbols)
+            })
+            .as_ref()
+        else {
+            return Err("Tool error: workspace indexing failed.".into());
+        };
+        let exact = symbols.iter().filter(|item| item.symbol.name == name);
+        let prefixes = symbols
+            .iter()
+            .filter(|item| item.symbol.name != name && item.symbol.name.starts_with(name));
+        Ok(exact
+            .chain(prefixes)
+            .filter_map(|item| {
+                let symbol = &item.symbol;
+                let value = serde_json::to_value(symbol.kind).ok()?;
+                let label = value.as_str()?;
+                if kind.is_some_and(|filter| !filter.eq_ignore_ascii_case(label)) {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}-{} {label} {}",
+                    item.path, symbol.line_start, symbol.line_end, symbol.name
+                ))
+            })
+            .take(30)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     /// Use the same marker as the review prompt for all tool results.
     pub(super) fn with_nonce(root: impl Into<PathBuf>, nonce: String) -> Self {
         Self {
             calls: Arc::new(OnceLock::new()),
+            ignored: Arc::new(GlobSet::empty()),
             nonce,
             read_limit: READ_FILE_MAX_BYTES,
             root: root.into(),
@@ -408,30 +446,34 @@ struct Location {
 type CallIndex = BTreeMap<String, Vec<Location>>;
 
 /// Walk once per review, including files with only module-level calls.
-fn index_calls(root: &Path) -> Option<CallIndex> {
+fn index_calls(root: &Path, ignored: &GlobSet) -> Option<CallIndex> {
     let mut index = CallIndex::new();
-    visit_workspace(root, |path, source| {
-        if let Ok(calls) = extract_call_sites_for_path(path, source) {
-            let file = Arc::<str>::from(path);
-            for call in calls {
-                let hits = index.entry(call.callee).or_default();
-                // Calls from the same file already arrive in source order.
-                let position = hits.partition_point(|hit| hit.path <= file);
-                if position < 40 {
-                    hits.insert(
-                        position,
-                        Location {
-                            enclosing: call.enclosing,
-                            line: call.line,
-                            path: Arc::clone(&file),
-                        },
-                    );
-                    hits.truncate(40);
+    visit_workspace_filtered(
+        root,
+        |path| !ignored.is_match(path),
+        |path, source| {
+            if let Ok(calls) = extract_call_sites_for_path(path, source) {
+                let file = Arc::<str>::from(path);
+                for call in calls {
+                    let hits = index.entry(call.callee).or_default();
+                    // Calls from the same file already arrive in source order.
+                    let position = hits.partition_point(|hit| hit.path <= file);
+                    if position < 40 {
+                        hits.insert(
+                            position,
+                            Location {
+                                enclosing: call.enclosing,
+                                line: call.line,
+                                path: Arc::clone(&file),
+                            },
+                        );
+                        hits.truncate(40);
+                    }
                 }
             }
-        }
-        true
-    })
+            true
+        },
+    )
     .ok()?;
     Some(index)
 }
@@ -523,9 +565,10 @@ where
             messages.push(Message::user(SOFT_REQUEST));
             continue;
         }
-        let Some(framed) = toolbox.run_framed(&action, remaining).await else {
+        let Some(result) = toolbox.run_framed(&action, remaining).await else {
             return failed(&format!("unknown tool: {}", action.tool), messages, stats);
         };
+        let framed = result.unwrap_or_else(identity);
         stats.tool_calls = stats.tool_calls.saturating_add(1);
         // Never split a fence. Omit an oversized result entirely and
         // request the verdict outside any repository-controlled text.
@@ -571,9 +614,9 @@ fn cap_message(text: &str) -> String {
 fn format_read_result(
     path: Option<&str>,
     result: Option<Result<ReadResult, WorkspaceToolError>>,
-) -> String {
+) -> Result<String, String> {
     match (path, result) {
-        (None, _) => "Tool error: read_file requires a 'path' argument.".into(),
+        (None, _) => Err("Tool error: read_file requires a 'path' argument.".into()),
         (Some(rel_path), Some(Ok(read))) => {
             let mut text = format!(
                 "read_file({rel_path}) [lines {}-{}{}]:\n```\n",
@@ -586,12 +629,12 @@ fn format_read_result(
                 text.push('\n');
             }
             text.push_str("```");
-            text
+            Ok(text)
         }
-        (Some(rel_path), Some(Err(err))) => format!("read_file({rel_path}) error: {err}"),
-        (Some(rel_path), None) => {
-            format!("read_file({rel_path}): unreachable (no path resolution)")
-        }
+        (Some(rel_path), Some(Err(err))) => Err(format!("read_file({rel_path}) error: {err}")),
+        (Some(rel_path), None) => Err(format!(
+            "read_file({rel_path}): unreachable (no path resolution)"
+        )),
     }
 }
 
@@ -600,15 +643,15 @@ fn format_search_result(
     pattern: Option<&str>,
     path: Option<&str>,
     result: Option<Result<Vec<SearchHit>, WorkspaceToolError>>,
-) -> String {
+) -> Result<String, String> {
     let Some(pattern_text) = pattern else {
-        return "Tool error: search requires a 'pattern' argument.".into();
+        return Err("Tool error: search requires a 'pattern' argument.".into());
     };
     let path_label = path.unwrap_or("<workspace>");
     match result {
-        Some(Ok(hits)) if hits.is_empty() => {
-            format!("search(/{pattern_text}/, {path_label}): no matches.")
-        }
+        Some(Ok(hits)) if hits.is_empty() => Ok(format!(
+            "search(/{pattern_text}/, {path_label}): no matches."
+        )),
         Some(Ok(hits)) => {
             let mut text = format!(
                 "search(/{pattern_text}/, {path_label}): {} match(es).\n",
@@ -622,10 +665,12 @@ fn format_search_result(
                 )]
                 let _ = writeln!(text, "  {}:{}: {}", hit.path, hit.line, hit.line_text);
             }
-            text
+            Ok(text)
         }
-        Some(Err(err)) => format!("search(/{pattern_text}/, {path_label}) error: {err}"),
-        None => "search: pattern resolution failed".into(),
+        Some(Err(err)) => Err(format!(
+            "search(/{pattern_text}/, {path_label}) error: {err}"
+        )),
+        None => Err("search: pattern resolution failed".into()),
     }
 }
 

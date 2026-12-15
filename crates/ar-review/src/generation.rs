@@ -111,10 +111,13 @@ pub async fn explore(
             return stats;
         }
         for call in batch.calls {
-            let Some(framed) = toolbox.run_framed(&call, remaining).await else {
+            let Some(result) = toolbox.run_framed(&call, remaining).await else {
                 return stats;
             };
             stats.calls = stats.calls.saturating_add(1);
+            let Ok(framed) = result else {
+                return stats;
+            };
             let Some(left) = remaining.checked_sub(framed.len()) else {
                 return stats;
             };
