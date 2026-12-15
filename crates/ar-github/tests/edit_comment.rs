@@ -262,8 +262,10 @@ async fn dismiss_review_uses_installation_tokens_and_caps_errors() -> TestResult
 #[expect(clippy::tests_outside_test_module, reason = "integration test")]
 #[tokio::test]
 async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
+    use core::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
     let statuses: [u16; 2] = [200, 403];
     for status in statuses {
         let server = TcpListener::bind("127.0.0.1:0").await?;
@@ -281,8 +283,14 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
                 format!("HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\n{denial}");
             stream.write_all(response.as_bytes()).await
         };
-        let (written, result) = tokio::join!(serve, host.dismiss_review("o", "r", 7, 42, "fixed"));
-        written?;
+        // A dismissal that skips HTTP must not leave the fixture waiting in accept.
+        let dismiss = host.dismiss_review("o", "r", 7, 42, "fixed");
+        tokio::pin!(dismiss);
+        tokio::select! {
+            written = timeout(Duration::from_secs(10), serve) => written??,
+            _ = &mut dismiss => return Err("dismissal finished before the fixture responded".into()),
+        }
+        let result = dismiss.await;
         if status == 200 {
             result?;
         } else {

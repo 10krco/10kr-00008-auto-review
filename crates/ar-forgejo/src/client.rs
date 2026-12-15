@@ -2206,8 +2206,10 @@ mod tests {
     )]
     async fn dismiss_review_does_not_infer_refusal_from_interrupted_body() {
         use ar_forge::ReviewHost as _;
+        use core::time::Duration;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         use tokio::net::TcpListener;
+        use tokio::time::timeout;
         let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let client = Client::new(
             &format!("http://{}", server.local_addr().expect("address")),
@@ -2225,9 +2227,18 @@ mod tests {
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n{\"message\":\"Must be repo admin\"}")
                 .await
         };
-        let (written, result) =
-            tokio::join!(serve, client.dismiss_review("o", "r", 7, 42, "fixed"));
-        written.expect("write");
+        // A dismissal that skips HTTP must not leave the fixture waiting in accept.
+        let dismiss = client.dismiss_review("o", "r", 7, 42, "fixed");
+        tokio::pin!(dismiss);
+        let written = tokio::select! {
+            written = timeout(Duration::from_secs(10), serve) => Some(written),
+            _ = &mut dismiss => None,
+        };
+        written
+            .expect("dismissal finished before the fixture responded")
+            .expect("dismissal request timed out")
+            .expect("write");
+        let result = dismiss.await;
         let refusal = result.expect_err("refusal");
         assert!(!refusal.dismissal_refused());
         assert!(refusal.message().contains("403"));
