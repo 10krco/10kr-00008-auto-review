@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 use ar_index::{
     findings::{
         Evaluation, EvaluationSource, Finding, FindingEmbedding, FindingKey, FindingPr, ReviewRun,
+        Verdict,
     },
     FindingStore, SqliteFindingStore,
 };
@@ -1060,4 +1061,54 @@ async fn neighbours_rank_by_similarity_before_limiting() -> Result<(), Box<dyn E
         );
     }
     Ok(())
+}
+
+async fn assert_evaluation_excluded(
+    outcome: Verdict,
+    expected: &str,
+) -> Result<(), Box<dyn Error>> {
+    for store in embedded_stores().await? {
+        let (run, findings) = fixture();
+        store
+            .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
+            .await?;
+        let key = FindingKey {
+            pr: run.pr,
+            finding_id: "id".into(),
+            review_id: 2,
+        };
+        store
+            .set_outcome(
+                &key,
+                &Evaluation {
+                    final_head_sha: "final".into(),
+                    outcome,
+                    outcome_at: 11,
+                    outcome_reason: None,
+                    outcome_source: EvaluationSource::LlmJudge,
+                    pr_state_at_eval: "open".into(),
+                },
+            )
+            .await?;
+        let rows = store.findings_for_pr(&key.pr).await?;
+        assert_eq!(rows.first().ok_or("posting")?.outcome, expected);
+        assert_eq!(
+            store
+                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+                .await?
+                .len(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn neighbours_exclude_not_addressed() -> Result<(), Box<dyn Error>> {
+    assert_evaluation_excluded(Verdict::NotAddressed, "not_addressed").await
+}
+
+#[tokio::test]
+async fn neighbours_exclude_unknown() -> Result<(), Box<dyn Error>> {
+    assert_evaluation_excluded(Verdict::Unknown, "unknown").await
 }

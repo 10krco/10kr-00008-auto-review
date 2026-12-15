@@ -10,6 +10,7 @@ use crate::findings::{
     Verdict, FINDING_WINDOW,
 };
 
+use crate::sqlite_learnings::vec_f32_to_bytes;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
@@ -400,8 +401,7 @@ impl FindingStore for DynamoDbFindingStore {
                 .await;
         };
         let run_key = format!("{base}RUN#{review_id}");
-        let digest: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&(run, findings)).map_err(invalid)?).into();
+        let digest = upload_digest(run, findings, embeddings)?;
         let mut started = false;
         loop {
             let done = self
@@ -1098,4 +1098,26 @@ fn project(pk: &str, old: Option<&Item>, new: Option<&Item>, changes: &mut Vec<C
             embedding: None,
         });
     }
+}
+
+/// Keep the original digest for unembedded uploads. Fixed-size digests separate
+/// fields and postings so retries must carry the same ordered batch.
+fn upload_digest(
+    run: &ReviewRun,
+    findings: &[Finding],
+    embeddings: &[FindingEmbedding],
+) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(run, findings)).map_err(invalid)?);
+    for entry in embeddings {
+        let bytes = vec_f32_to_bytes(&entry.embedding);
+        for field in [
+            entry.embed_text.as_bytes(),
+            entry.embedding_model.as_bytes(),
+            bytes.as_slice(),
+        ] {
+            hash.update(Sha256::digest(field));
+        }
+    }
+    Ok(hash.finalize().into())
 }

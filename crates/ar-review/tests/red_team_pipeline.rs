@@ -133,6 +133,7 @@ enum ThreadFailure {
 /// Fixed responses in submission order. Record every batch sent outside the reviewer.
 struct FindingEmbedder {
     batches: Mutex<Vec<Vec<String>>>,
+    stall: bool,
     vectors: Option<Vec<Vec<f32>>>,
 }
 
@@ -148,11 +149,21 @@ impl ar_llm::LlmProvider for FindingEmbedder {
     #[expect(clippy::expect_used, reason = "poisoned recorder fails the fixture")]
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ar_llm::Error> {
         self.batches.lock().expect("batches").push(texts.to_vec());
+        if self.stall {
+            sleep(Duration::from_secs(60)).await;
+        }
         self.vectors.clone().ok_or(ar_llm::Error::Unsupported)
     }
 
+    async fn embed_with_usage(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, u32, u32), ar_llm::Error> {
+        Ok((self.embed(texts).await?, 1_000, 0))
+    }
+
     fn embedding_model_name(&self) -> String {
-        "fixed-v1".to_owned()
+        "text-embedding-3-small".to_owned()
     }
 }
 
@@ -2074,7 +2085,13 @@ async fn finding_embeddings_batch_only_posted_messages_without_changing_the_revi
     let valid = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
     for vectors in [Some(valid.clone()), None, Some(vec![vec![1.0]])] {
         let success = vectors.as_ref() == Some(&valid);
+        let expected_cost = if vectors.is_some() {
+            "0.000020"
+        } else {
+            "0.000000"
+        };
         let embedder = Arc::new(FindingEmbedder {
+            stall: false,
             batches: Mutex::default(),
             vectors,
         });
@@ -2097,11 +2114,15 @@ async fn finding_embeddings_batch_only_posted_messages_without_changing_the_revi
                 success.then(|| FindingEmbedding {
                     embed_text: text.clone(),
                     embedding: vector.clone(),
-                    embedding_model: "fixed-v1".to_owned(),
+                    embedding_model: "text-embedding-3-small".to_owned(),
                 })
             );
         }
         assert_eq!(outcome.posted, baseline.posted);
+        assert_eq!(
+            format!("{:.6}", outcome.estimated_total_cost_usd),
+            expected_cost
+        );
     }
 }
 
@@ -2114,6 +2135,7 @@ async fn finding_embeddings_batch_only_posted_messages_without_changing_the_revi
 async fn finding_embeddings_skip_rejected_reviews() {
     const LINE: u32 = 1;
     let embedder = Arc::new(FindingEmbedder {
+        stall: false,
         batches: Mutex::default(),
         vectors: Some(vec![vec![1.0]]),
     });
@@ -2128,6 +2150,34 @@ async fn finding_embeddings_skip_rejected_reviews() {
     let (_, outcome, _, _) = try_submit(host, "", candidates, None).await;
     outcome.expect_err("forge rejected review");
     assert!(embedder.batches.lock().expect("batches").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "check post-publication completion with a stalled embedder"
+)]
+async fn finding_embeddings_stop_waiting_for_a_stalled_provider() {
+    const LINE: u32 = 1;
+    let embedder = Arc::new(FindingEmbedder {
+        stall: true,
+        batches: Mutex::default(),
+        vectors: Some(vec![vec![1.0]]),
+    });
+    let host = RecordingHost {
+        embedder: Some(Arc::clone(&embedder)),
+        ..RecordingHost::default()
+    };
+    let candidates = vec![
+        serde_json::json!({"message":"missing validation","path":"src/lib.rs","line_start":LINE,"severity":"error"}),
+    ];
+    let (_, outcome, _, _) = timeout(Duration::from_secs(10), submit_to(host, "", candidates))
+        .await
+        .expect("optional embeddings must not stall status or persistence");
+    assert_eq!(embedder.batches.lock().expect("batches").len(), 1);
+    assert_eq!(outcome.posted.len(), 1);
+    assert!(outcome.posted.iter().all(|item| item.embedding.is_none()));
 }
 
 /// Exercise normalization, filtering and posting with one scripted response.

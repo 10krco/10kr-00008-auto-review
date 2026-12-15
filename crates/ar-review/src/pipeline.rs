@@ -2004,26 +2004,44 @@ async fn check_budget(
 }
 
 /// Embed only accepted inline findings, outside the publication lock.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "add the tier-priced batch to previously estimated USD"
+)]
 async fn embed_findings(
     llm: &LlmRouter,
     texts: Vec<String>,
     posted: &mut [PostedFinding],
-    usage: &UsageLog,
     total: &mut f64,
 ) {
+    use core::time::Duration;
+    use tokio::time::timeout;
     let Ok(provider) = llm.provider(ModelTier::Embedding) else {
         return;
     };
     if texts.is_empty() || texts.len() != posted.len() {
         return;
     }
-    let Ok(vectors) = llm.embed(ModelTier::Embedding, &texts).await else {
+    let (embedder, usage) = router_with_usage_log(llm);
+    let Ok(Ok(vectors)) = timeout(
+        Duration::from_secs(5),
+        embedder.embed(ModelTier::Embedding, &texts),
+    )
+    .await
+    else {
         // Provider errors may include private request or response text.
         tracing::warn!("finding embedding failed, continuing review without vectors");
         return;
     };
     // Include the batch in stored spend without editing the published cost footer.
-    *total = cost_footer(usage, llm.prices()).1;
+    if let Ok(entries) = usage.lock() {
+        if let Some(entry) = entries.last() {
+            *total += llm
+                .prices()
+                .estimate_call_usd(entry.0, &entry.1, &entry.2, entry.3, entry.4)
+                .unwrap_or_default();
+        }
+    }
     // A missing vector could shift every subsequent association.
     let dimensions = vectors.first().map_or(0, Vec::len);
     if vectors.len() != texts.len()
@@ -2145,7 +2163,7 @@ async fn review_with_walkthrough(
     drop(guard);
     bind_comment_ids(&args, &bot_login, review_id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
-    embed_findings(&llm, texts, &mut findings.posted, &usage, &mut cost_usd).await;
+    embed_findings(&llm, texts, &mut findings.posted, &mut cost_usd).await;
 
     Ok(review_outcome(
         review_id,

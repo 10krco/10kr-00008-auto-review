@@ -279,6 +279,12 @@ async fn interrupted_purge_hides_all_neighbours_before_cleanup() -> Result<(), B
         .record_embedded_findings(&run, &findings, &embeddings)
         .await
         .is_err());
+    let changed = vec![super::vector(vec![0.5]); findings.len()];
+    assert!(
+        matches!(store.record_embedded_findings(&run, &findings, &changed).await,
+            Err(sqlx::Error::Protocol(message)) if message=="mismatched DynamoDB review retry")
+    );
+    assert!(store.record_findings(&run, &findings).await.is_err());
     store
         .record_embedded_findings(&run, &findings, &embeddings)
         .await?;

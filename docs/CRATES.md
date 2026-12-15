@@ -106,6 +106,12 @@ embedding there. Updates and purges maintain the outcome in the same transaction
 as the finding marker. Existing unembedded findings need no backfill.
 The query does not suppress review comments.
 
+For a shared DynamoDB table, drain older readers and writers before deploying
+this version, including feedback handlers and purge jobs. The new reader accepts
+legacy runs. Earlier readers cannot decode the added run metadata, and earlier
+writers cannot maintain the chronological index. After new postings, use a
+reader and writer that support this format for any rollback.
+
 ## `ar-review` local pull-request diff
 
 `prepare_workspace_from_clone_url(clone_url, head_sha, base_sha,
