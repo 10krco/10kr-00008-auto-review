@@ -36,74 +36,64 @@ fn clean_review_output_defaults_to_comment() {
 }
 
 #[test]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
-)]
-#[expect(
-    clippy::tests_outside_test_module,
-    reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
-)]
-fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
-    let duplicate_message = "same actionable feedback";
+#[expect(clippy::tests_outside_test_module, reason = "public mapping contract")]
+fn only_repeated_fingerprint_pairs_receive_occurrence_ids() {
+    let repeated = "same actionable feedback";
+    let cases = [
+        (12, "call()", repeated),
+        (34, "call()", repeated),
+        (35, "call()", "different feedback"),
+        (36, "other()", repeated),
+        (37, "call()", repeated),
+    ];
     let output = ReviewOutput {
         summary: "duplicate findings".into(),
         walkthrough: String::new(),
         mermaid: String::new(),
         review_effort: None,
         review_effort_reason: None,
-        findings: vec![
-            ReviewFinding {
+        findings: cases
+            .map(|(line_start, _, message)| ReviewFinding {
                 agent: None,
                 original_message: None,
                 evidence: Vec::new(),
                 suggestion: None,
                 path: "src/first.rs".into(),
-                line_start: 12,
+                line_start,
                 side: FindingSide::New,
                 line_end: None,
                 severity: ReviewSeverity::Error,
-                message: duplicate_message.into(),
+                message: message.into(),
                 title: String::new(),
                 category: ar_prompts::FindingCategory::Correctness,
-            },
-            ReviewFinding {
-                agent: None,
-                original_message: None,
-                evidence: Vec::new(),
-                suggestion: None,
-                path: "src/first.rs".into(),
-                line_start: 34,
-                side: FindingSide::New,
-                line_end: None,
-                severity: ReviewSeverity::Error,
-                message: duplicate_message.into(),
-                title: String::new(),
-                category: ar_prompts::FindingCategory::Correctness,
-            },
-        ],
+            })
+            .into(),
     };
-
-    let patch = "diff --git a/src/first.rs b/src/first.rs\n@@ -11,0 +12 @@\n+call()\n@@ -32,0 +34 @@\n+call()\n";
+    let patch = "diff --git a/src/first.rs b/src/first.rs\n@@ -11,0 +12 @@\n+call()\n@@ -32,0 +34,4 @@\n+call()\n+call()\n+other()\n+call()\n";
     let request = output_to_review_request(
         &output,
         &Posting::new("github", "org/repo", 7, "deadbeef", patch),
     );
 
     assert_eq!(request.event, ReviewEvent::RequestChanges);
-    assert_eq!(request.comments.len(), 2);
-    assert_eq!(request.comments[0].new_position, Some(12));
-    assert_eq!(request.comments[1].new_position, Some(34));
-    assert_ne!(request.comments[0].body, request.comments[1].body);
-    let anchor = fp_anchor("src/first.rs", "correctness", "call()");
-    let text = fp_text("src/first.rs", duplicate_message);
-    let id = finding_id("github", "org/repo", 7, "deadbeef", &anchor, &text);
-    assert!(request.comments[0]
-        .body
-        .contains(&format!("id={id} a={anchor} t={text} -->")));
-    assert!(request.comments[1]
-        .body
-        .contains(&format!("a={anchor} t={text} -->")));
+    assert_eq!(request.comments.len(), cases.len());
+    for (comment, (line, code, message)) in request.comments.iter().zip(cases) {
+        assert_eq!(comment.new_position, Some(line));
+        let anchor = fp_anchor("src/first.rs", "correctness", code);
+        let text = fp_text("src/first.rs", message);
+        // Known v1 vectors for the second and third occurrences of the pair at line 12.
+        let id = match line {
+            34 => "2efc1a846932a00637531a33d76c0a38".into(),
+            37 => "e52d45b6fe1a13615b317fc16e050d3b".into(),
+            _ => finding_id("github", "org/repo", 7, "deadbeef", &anchor, &text),
+        };
+        assert!(
+            comment
+                .body
+                .contains(&format!("id={id} a={anchor} t={text} -->")),
+            "line {line}"
+        );
+    }
 }
 
 #[test]
