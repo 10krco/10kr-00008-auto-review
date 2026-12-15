@@ -759,6 +759,71 @@ fn vector(embedding: Vec<f32>) -> FindingEmbedding {
     }
 }
 
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert rejection before publishing any findings"
+)]
+async fn incomplete_embedding_batches_leave_no_partial_review() -> Result<(), Box<dyn Error>> {
+    let (mut run, [first]) = fixture();
+    run.findings_posted = 2;
+    let second = Finding {
+        finding_id: "second".into(),
+        ..first.clone()
+    };
+    let findings = [first, second];
+    let embeddings = [vector(vec![1.0])];
+    for store in embedded_stores().await? {
+        assert!(matches!(
+            store
+                .record_embedded_findings(&run, &findings, &embeddings)
+                .await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+        store.record_findings(&run, &findings).await?;
+        assert_eq!(store.findings_for_pr(&run.pr).await?.len(), findings.len());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "verify retrieval at the DynamoDB embedding size limit"
+)]
+async fn dynamodb_indexes_embeddings_at_the_byte_limit() -> Result<(), Box<dyn Error>> {
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let (run, findings) = fixture();
+    let mut embedding = vector(vec![1.0]);
+    // 400 KiB minus 4 KiB reserved for keys, attribute names and outcomes.
+    embedding.embed_text =
+        "x".repeat(396 * 1024 - embedding.embedding_model.len() - size_of::<f32>());
+    store
+        .record_embedded_findings(&run, &findings, &[embedding])
+        .await?;
+    store
+        .record_addressed(
+            &FindingKey {
+                pr: run.pr,
+                finding_id: "id".into(),
+                review_id: 2,
+            },
+            EvaluationSource::Deterministic,
+            11,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0], "model", 1.0, 2, 11, 5)
+            .await?,
+        [("id".into(), 1, "addressed".into(), 1.0)]
+    );
+    Ok(())
+}
+
 async fn addressed(store: &dyn FindingStore) -> Result<(), Box<dyn Error>> {
     let (run, findings) = fixture();
     store
