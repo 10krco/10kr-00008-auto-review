@@ -436,14 +436,15 @@ _Path:_ Cross-architecture Linux aarch64 builds require a trusted Linux aarch64
 builder or trusted emulation setup. Treating an ad-hoc native runner's QEMU/binfmt
 configuration as part of the trusted release boundary would let a compromised or
 misconfigured runner produce a malicious or invalid aarch64 `auto-review` binary
-that is then checksummed, signed, and attached to the Forgejo Release.
+whose archive is then included in the signed checksum manifest and published
+in the GitHub Release.
 _Mitigation:_ The publish workflow currently verifies and attaches only the Linux
 x86_64 archive. Linux aarch64 binary archives are deferred until a dedicated
 Linux aarch64 build runner is available.
 The publish workflow records the Nix output path and release merge commit in
-the provenance document and signs `SHA256SUMS` only after the Linux x86_64 archive
-is checksum-verified, so release consumers can identify exactly which
-artifact set was approved by the release bot key.
+the provenance document. It signs `SHA256SUMS` with the release bot key, then
+verifies the Linux x86_64 archive checksum and the manifest signature before
+publishing the GitHub Release.
 _Residual risk:_ Release-runner trust is out of scope for the gateway runtime;
 release operators own runner provisioning, isolation, and audit logs.
 
