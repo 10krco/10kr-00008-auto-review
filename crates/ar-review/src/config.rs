@@ -7,7 +7,7 @@
 //! falls back to defaults.
 
 use crate::approval::ApprovalPolicy;
-use crate::checks::{self, CustomCheck};
+use crate::checks;
 use crate::feedback::Policy;
 use alloc::collections::BTreeMap;
 use ar_llm::Router;
@@ -210,7 +210,7 @@ pub struct ReviewSettings {
     cost_cap_usd: Option<DollarCap>,
     /// Enabled custom checks, resolved only from the base configuration.
     #[serde(skip)]
-    custom_checks: Vec<CustomCheck>,
+    custom_checks: checks::Policy,
     /// Operator settings cannot come from repository YAML.
     #[serde(skip)]
     feedback: Policy,
@@ -258,7 +258,7 @@ impl ReviewSettings {
     }
 
     /// Entries after validating the complete policy and removing disabled checks.
-    pub(crate) fn custom_checks(&self) -> &[CustomCheck] {
+    pub(crate) fn custom_checks(&self) -> &checks::Policy {
         &self.custom_checks
     }
 
@@ -687,8 +687,8 @@ impl RepoConfig {
         });
         settings.custom_checks =
             checks::decode(&self.pre_merge_checks).unwrap_or_else(|_invalid| {
-                tracing::warn!("invalid pre_merge_checks settings, skipping custom checks");
-                Vec::new()
+                tracing::warn!("invalid pre_merge_checks settings, requiring human review");
+                checks::Policy::Invalid
             });
         settings.path_instructions = self.path_rules();
         settings.suppress_categories.retain(|category| {

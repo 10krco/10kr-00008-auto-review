@@ -533,7 +533,9 @@ Choose up to ten unique names of 1–50 lowercase ASCII letters, digits or
 hyphens. Each instruction must contain text and fit in 4096 bytes. Choose
 `warning` (default) to report a result, `error` to request changes on
 failure, or `off` to skip the check. The old list form of
-`pre_merge_checks` is invalid.
+`pre_merge_checks` is invalid. If the base configuration loads but this
+section fails validation, the review reports the configuration error and
+requires human review. Fix the section before automatic approval can resume.
 
 Each enabled rule gets one Cheap model call with the PR title, description,
 changed paths and capped review diff. The table shows each result alongside

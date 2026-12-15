@@ -429,8 +429,9 @@ fn check_section(
     metadata: MetadataVerdict,
     enabled: bool,
     outcomes: &[CheckOutcome<'_>],
+    invalid: bool,
 ) -> String {
-    if outcomes.is_empty() {
+    if outcomes.is_empty() && !invalid {
         return match metadata {
             MetadataVerdict::Failed(validation) => legacy_failure(&validation),
             MetadataVerdict::Passed | MetadataVerdict::Unavailable => String::new(),
@@ -440,21 +441,30 @@ fn check_section(
         "## Pre-merge checks\n\n| Check | Mode | Result | Explanation |\n| --- | --- | --- | --- |",
     );
     if enabled {
-        let (result, explanation) = match metadata {
-            MetadataVerdict::Passed => ("pass", "Metadata accepted.".to_owned()),
-            MetadataVerdict::Unavailable => (
-                "inconclusive",
-                "No valid response from the checker.".to_owned(),
+        match metadata {
+            MetadataVerdict::Passed => checks::row(
+                &mut body,
+                "PR metadata quality",
+                "error",
+                "pass",
+                "Metadata accepted.",
             ),
-            MetadataVerdict::Failed(validation) => ("fail", validation.rationale),
-        };
-        checks::row(
-            &mut body,
-            "PR metadata quality",
-            "error",
-            result,
-            &explanation,
-        );
+            MetadataVerdict::Unavailable => checks::row(
+                &mut body,
+                "PR metadata quality",
+                "error",
+                "inconclusive",
+                "No valid response from the checker.",
+            ),
+            MetadataVerdict::Failed(validation) => checks::metadata_failure(
+                &mut body,
+                &validation.rationale,
+                &validation.offending_text,
+            ),
+        }
+    }
+    if invalid {
+        body.push_str("\n| Configuration | error | inconclusive | Invalid pre_merge_checks in the base configuration. Run validate-config --strict. |");
     }
     checks::append_rows(&mut body, outcomes);
     body
@@ -1540,7 +1550,7 @@ fn restore_review_evidence(inputs: &mut ApprovalInputs<'_>, state: &BotReviewSta
 pub async fn recheck_metadata(args: ReviewArgs<'_>) -> Result<Option<Decision>, ReviewError> {
     // A metadata-only review has no reviewed patch. Only a full rerun
     // can reassess checks that may depend on both the PR body and code.
-    if !args.review.custom_checks().is_empty() {
+    if !matches!(args.review.custom_checks(), &checks::Policy::Disabled) {
         return Ok(None);
     }
     let Ok(policy) = args.approval.as_ref() else {
@@ -1995,7 +2005,9 @@ async fn generate_draft<'run>(
 
 /// Pin publication to the metadata evaluated after the reasoning pass.
 async fn metadata_snapshot(args: &ReviewArgs<'_>) -> Option<ar_forge::PullRequestSummary> {
-    if args.pr_metadata_check.enabled || !args.review.custom_checks().is_empty() {
+    if args.pr_metadata_check.enabled
+        || !matches!(args.review.custom_checks(), &checks::Policy::Disabled)
+    {
         args.host
             .get_metadata_snapshot(args.owner, args.repo, args.pr_number)
             .await
@@ -2026,11 +2038,16 @@ async fn run_checks<'review>(
     ))
     .await;
     check_budget(&args, llm, Some(partial)).await?;
+    let invalid = matches!(args.review.custom_checks(), &checks::Policy::Invalid);
     let gates = Gates {
         metadata: matches!(metadata, MetadataVerdict::Failed(_)),
-        body: check_section(metadata, args.pr_metadata_check.enabled, &outcomes),
+        body: check_section(metadata, args.pr_metadata_check.enabled, &outcomes, invalid),
         labels: outcomes.iter().map(CheckOutcome::labels).collect(),
-        custom: checks::gate(&outcomes),
+        custom: if invalid {
+            CheckResult::Inconclusive
+        } else {
+            checks::gate(&outcomes)
+        },
     };
     Ok((args, gates))
 }

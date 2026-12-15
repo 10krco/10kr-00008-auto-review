@@ -7720,3 +7720,85 @@ async fn custom_check_inconclusive_cannot_become_a_clearing_approval() {
     assert_eq!(review.event, ar_forge::ReviewEvent::Comment);
     assert!(!host.dismissed.into_inner().expect("dismissals"));
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect public review with malformed runtime policy"
+)]
+async fn custom_check_malformed_sibling_cannot_enable_approval() {
+    let yaml = "approval: {mode: on}
+pre_merge_checks:
+  custom:
+    - {name: required, mode: error, instructions: Verify migrations}
+    - {name: docs, mode: warn, instructions: Verify docs}";
+    let (host, outcome, _, cheap) = submit_to(RecordingHost::default(), yaml, vec![]).await;
+    let body = host.summary();
+    let posted = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
+    assert!(body.contains("Needs human review"), "{body}");
+    assert!(body.contains("Invalid pre_merge_checks"), "{body}");
+    assert_eq!(outcome.publication.pre_merge_checks.len(), 0);
+    assert_eq!(cheap.call_count(), 0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "public review round-trip to the recommendation reader"
+)]
+async fn custom_check_inconclusive_preserves_decline_reason() {
+    use ar_review::outstanding::{latest_bot_recommendation, RecordedRecommendation};
+    use ar_review::ReviewHost as _;
+    let yaml =
+        "pre_merge_checks: {custom: [{name: docs, mode: error, instructions: Require docs}]}";
+    let fixture = RecordingHost {
+        post_failure: Some("forbidden"),
+        no_cheap: true,
+        ..RecordingHost::default()
+    };
+    let (host, _, _, _) = submit_to(fixture, yaml, vec![]).await;
+    let pr = host.get_pull_request("owner", "repo", 7).await.expect("pr");
+    let posted = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
+    let review = ar_forge::PullReviewSummary {
+        body: posted.body,
+        comments_count: Some(0),
+        commit_id: Some(pr.head.sha.clone()),
+        dismissed: false,
+        id: 1,
+        state: "COMMENT".to_owned(),
+        user: ar_forge::PrReviewCommentUser {
+            is_bot: true,
+            login: "bot".to_owned(),
+        },
+    };
+    assert!(
+        matches!(latest_bot_recommendation(&[review], "bot", &pr), Some(RecordedRecommendation::Declined(reason)) if reason.contains("custom check inconclusive"))
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "check metadata explanation at the public review boundary"
+)]
+async fn custom_check_table_keeps_quoted_metadata() {
+    let fixture = RecordingHost {
+        title: Some("fix: clarify output".into()),
+        verifier_reply: Some(
+            r#"{"passed":false,"rationale":"unclear","offending_text":"fix | this"}"#,
+        ),
+        ..RecordingHost::default()
+    };
+    let yaml = "pre_merge_checks: {custom: [{name: docs, instructions: Require docs}]}";
+    let (host, _, _, _) = submit_to(fixture, yaml, vec![]).await;
+    let body = host.summary();
+    assert!(
+        body.contains("| PR metadata quality | error | fail | unclear"),
+        "{body}"
+    );
+    assert!(body.contains("fix &#124; this"), "{body}");
+}

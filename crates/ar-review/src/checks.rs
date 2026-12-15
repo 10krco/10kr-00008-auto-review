@@ -50,6 +50,18 @@ pub(crate) struct CheckOutcome<'policy> {
     result: CheckResult,
 }
 
+/// An unusable policy requires human review even if approval is enabled.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Policy {
+    /// No enabled rules.
+    #[default]
+    Disabled,
+    /// At least one enabled rule.
+    Enabled(Vec<CustomCheck>),
+    /// One or more entries could not be decoded.
+    Invalid,
+}
+
 /// One validated entry in the base policy.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +106,7 @@ impl CheckOutcome<'_> {
 }
 
 /// Reject positional encodings of YAML structures and ambiguous duplicate names.
-pub(crate) fn decode(value: &Value) -> Result<Vec<CustomCheck>, Error> {
+pub(crate) fn decode(value: &Value) -> Result<Policy, Error> {
     let map = value
         .as_mapping()
         .ok_or_else(|| Error::custom("pre_merge_checks must be a mapping"))?;
@@ -102,7 +114,7 @@ pub(crate) fn decode(value: &Value) -> Result<Vec<CustomCheck>, Error> {
         return Err(Error::custom("unknown key in pre_merge_checks"));
     }
     let Some(raw) = map.get("custom") else {
-        return Ok(Vec::new());
+        return Ok(Policy::Disabled);
     };
     let entries = raw
         .as_sequence()
@@ -138,7 +150,11 @@ pub(crate) fn decode(value: &Value) -> Result<Vec<CustomCheck>, Error> {
         checks.push(check);
     }
     checks.retain(|check| check.mode != CheckMode::Off);
-    Ok(checks)
+    Ok(if checks.is_empty() {
+        Policy::Disabled
+    } else {
+        Policy::Enabled(checks)
+    })
 }
 
 /// A conclusive block takes precedence over any unresolved checks.
@@ -159,9 +175,26 @@ pub(crate) fn gate(outcomes: &[CheckOutcome<'_>]) -> CheckResult {
 /// Keep each row complete, even for ten maximum-length names and long explanations.
 pub(crate) fn row(body: &mut String, name: &str, mode: &str, result: &str, explanation: &str) {
     let _prefix = write!(body, "\n| {name} | {mode} | {result} | ");
+    cell_text(body, explanation, 240);
+    body.push_str(" |");
+}
+
+/// Reserve room for the quote even if the rationale is long.
+pub(crate) fn metadata_failure(body: &mut String, rationale: &str, quote: &str) {
+    body.push_str("\n| PR metadata quality | error | fail | ");
+    cell_text(body, rationale, 160);
+    if !quote.trim().is_empty() {
+        body.push_str(" \u{2014} Offending text: ");
+        cell_text(body, quote, 120);
+    }
+    body.push_str(" |");
+}
+
+/// Bound a fragment after escaping to keep untrusted text inside the cell.
+fn cell_text(body: &mut String, explanation: &str, limit: usize) {
     let start = body.len();
     for ch in explanation.trim().chars() {
-        if body.len().saturating_sub(start) >= 240 {
+        if body.len().saturating_sub(start) >= limit {
             body.push_str("...");
             break;
         }
@@ -176,7 +209,6 @@ pub(crate) fn row(body: &mut String, name: &str, mode: &str, result: &str, expla
             body.push(ch);
         }
     }
-    body.push_str(" |");
 }
 
 /// Append the custom rows after the optional metadata row.
@@ -269,10 +301,13 @@ pub(crate) async fn evaluate_custom_checks<'policy>(
     diff: &str,
     nonce: &str,
 ) -> Vec<CheckOutcome<'policy>> {
-    let checks = args.review.custom_checks();
-    if checks.is_empty() {
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow checks without cloning the policy or a redundant ref pattern"
+    )]
+    let Policy::Enabled(checks) = args.review.custom_checks() else {
         return Vec::new();
-    }
+    };
     let context = [
         fence_untrusted("pr_title", &[], args.pr_title, PR_TITLE_MAX_BYTES, nonce),
         fence_untrusted("pr_body", &[], args.pr_body, PR_BODY_MAX_BYTES, nonce),

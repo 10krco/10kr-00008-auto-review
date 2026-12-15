@@ -259,7 +259,7 @@ fn verdict(counts: &Counts, decision: Decision, metadata: bool, custom: CheckRes
         };
         format!("\u{1f534} Changes requested \u{2014} {reason}")
     } else if custom == CheckResult::Inconclusive {
-        "Needs human review \u{2014} custom check inconclusive".to_owned()
+        "\u{1f7e1} Needs human review \u{2014} custom check inconclusive".to_owned()
     } else if counts.advisory > 0 {
         format!(
             "\u{1f7e1} No blocking findings \u{2014} {} advisory findings",
