@@ -103,6 +103,8 @@ pub struct PublicationCounts {
     pub overflow: usize,
     /// Removed candidates in [`FindingCategory::ALL`] order.
     pub suppressed_by_category: [usize; FindingCategory::ALL.len()],
+    /// Candidates withheld and disclosed by feedback enforcement.
+    pub suppressed_by_feedback: usize,
     /// Native resolution attempts that failed or timed out.
     pub thread_resolve_failures: usize,
     /// Confirmed native thread resolutions.
@@ -1333,21 +1335,6 @@ fn posting_context<'run>(
     }
 }
 
-/// Line-level blockers must point to an actual edit in the reviewed patch.
-fn retain_in_scope(output: &mut ReviewOutput, diff: &str) {
-    let scope = PrScope::from_diff(diff);
-    output.findings.retain(|finding| {
-        if finding.line_start == 0
-            || finding.severity == ReviewSeverity::Error
-            || finding.side == ar_prompts::FindingSide::Old
-        {
-            scope.contains_edit(finding)
-        } else {
-            scope.contains_path(&finding.path)
-        }
-    });
-}
-
 /// Reuse outstanding conversations and confirm resolution before allowing approval.
 async fn reconcile_findings(
     args: &ReviewArgs<'_>,
@@ -1934,18 +1921,22 @@ async fn generate_draft<'run>(
         workspace_path: args.workspace_path,
         min_severity: args.min_severity,
     };
+    let scope = PrScope::from_diff(posting.diff);
     let result = Box::pin(run_stages(
         core,
         increment,
         FindingInput::Generate,
-        feedback,
+        feedback.map(|history| (history, &scope)),
     ))
     .await;
     if result.is_err() {
         check_budget(args, llm, None).await?;
     }
     let mut draft = result?;
-    retain_in_scope(&mut draft.output, posting.diff);
+    draft
+        .output
+        .findings
+        .retain(|finding| scope.contains_finding(finding));
     check_budget(args, llm, Some(&draft)).await?;
     Ok((draft, guidance))
 }
@@ -2007,8 +1998,9 @@ async fn check_budget(
     };
     let count = partial.map_or(0, |draft| draft.unverified.len());
     let preamble = budget_preamble();
-    let note = format!("{preamble} ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
+    let mut note = format!("{preamble} ({limit}): {count} findings were not verified and are not shown. Ask an override approver to re-review with a higher budget.");
     let (body, event) = if let Some(draft) = partial {
+        note.push_str(Batch::disclosure(draft.feedback.as_ref()));
         render_partial(&draft.verified_only(), &note)
     } else {
         (note, ReviewEvent::Comment)
@@ -2047,7 +2039,6 @@ async fn review_with_walkthrough(
     let raw_diff = full_review_diff(&input).await?;
     let changed_files = review_files(&input).await?;
     let config_advisory = render_config_advisory(&raw_diff, &changed_files, workspace).await;
-    let paths = review_paths(&changed_files, input.ignored_paths);
     let (diff, withheld, pruned) = prepare_diffs(&raw_diff, increment, input.ignored_paths);
     let repo_full = format!("{}/{}", input.owner, input.repo);
     // Snapshot before model calls. A newer decision must survive this review.
@@ -2059,7 +2050,7 @@ async fn review_with_walkthrough(
     let (mut draft, guidance) = generate_draft(
         &input,
         &llm,
-        (&posting, &paths),
+        (&posting, &review_paths(&changed_files, input.ignored_paths)),
         (feedback_history(&input, router, store), workspace),
         (walkthrough_base, &prior_discussion, &fence_nonce),
         pruned.as_deref(),
@@ -2105,6 +2096,7 @@ async fn review_with_walkthrough(
         history::later::since(&history, &args, store, fixes, &reconciled, labels).await;
     mapped.reconcile(open, &mut publication, &draft.suppressed);
     let header = summary::Header {
+        disclosure: Batch::disclosure(draft.feedback.as_ref()),
         guidance,
         inventory: scope,
         files: summary::inventory(&inventory, args.ignored_paths),
@@ -2218,10 +2210,11 @@ fn review_outcome(
     approval: (Mode, Decision),
     deduplicated_count: usize,
     findings: PublishedFindings,
-    publication: PublicationCounts,
+    mut publication: PublicationCounts,
     draft: &ReviewDraft,
     estimated_total_cost_usd: f64,
 ) -> ReviewOutcome {
+    publication.suppressed_by_feedback = draft.feedback.as_ref().map_or(0, Batch::suppressed);
     ReviewOutcome {
         approval,
         deduplicated_count,

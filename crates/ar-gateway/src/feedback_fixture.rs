@@ -21,6 +21,7 @@ pub async fn posted_finding(
         head_sha: "deadbeef".into(),
         posted_at: 10,
         incremental: false,
+        feedback_suppressed: 0,
         findings_posted: 1,
         errors: 1,
         warnings: 0,

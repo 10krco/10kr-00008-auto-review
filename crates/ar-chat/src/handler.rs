@@ -2176,6 +2176,7 @@ mod tests {
                 head_sha: "head".into(),
                 posted_at: 10,
                 incremental: false,
+                feedback_suppressed: 0,
                 findings_posted: 1,
                 errors: 1,
                 warnings: 0,

@@ -556,6 +556,21 @@ gateway is internet-facing.
 _Residual risk:_ public metrics and posture can aid traffic analysis or targeted
 misconfiguration probes.
 
+### T6b. Suppression poisoning
+
+_Path:_ A commenter marks valid findings Incorrect to silence similar
+advice on future PRs.
+_Mitigation:_ Feedback never suppresses errors, security or correctness
+findings. Enforcement requires explicit dismissals of at least K similar
+findings (three by default) across at least two PRs in the same repository.
+K addressed matches veto suppression. The summary discloses each withheld
+finding. Operators can disable matching with `AR_FEEDBACK_SUPPRESSION=off`.
+_Test:_ `enforced_feedback_cannot_hide_protected_findings_after_ten_dismissals`
+in `crates/ar-review/tests/red_team_pipeline.rs` checks that even ten matching
+dismissals leave the protected findings in the review.
+_Residual risk:_ Repeated dismissals can still hide useful advice from
+the main findings list. Inspect the disclosure before relying on the verdict.
+
 ### T7. Resource exhaustion (large workspace, webhook flood, slow LLM)
 
 _Attacker:_ A1.

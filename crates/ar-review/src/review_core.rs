@@ -15,6 +15,7 @@ use crate::generation::{explore, Exploration};
 use crate::heal::{generate_with_self_heal_from, HealConfig};
 use crate::noise::{append_instructions, apply_category_filter, effective_policy, Suppressed};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
+use crate::scope::PrScope;
 use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
 use ar_llm::{Message, ModelTier, Router as LlmRouter};
@@ -201,7 +202,7 @@ pub(crate) async fn run_stages(
     args: ReviewCoreArgs<'_>,
     increment: Option<&str>,
     input: FindingInput<'_>,
-    history: Option<History<'_>>,
+    history: Option<(History<'_>, &PrScope<'_>)>,
 ) -> Result<ReviewDraft, ReviewError> {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let llm = {
@@ -258,9 +259,10 @@ pub(crate) async fn run_stages(
         }
     }
     let feedback = match history {
-        Some(stage) => {
+        Some((stage, scope)) => {
+            let reviewed = (scope, args.changed_files);
             stage
-                .observe(&output.findings, args.review.feedback())
+                .apply(&mut output.findings, args.review.feedback(), reviewed)
                 .await
         }
         None => None,

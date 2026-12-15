@@ -208,6 +208,11 @@ impl MappedFindings {
         self.counts.addressed = publication.addressed;
     }
 
+    /// Space required for complete summary findings before optional tables.
+    pub(crate) const fn section_bytes(&self) -> usize {
+        self.sections.len()
+    }
+
     /// Consume the full messages in the same order as the posted comments.
     pub(crate) fn take_embedding_texts(&mut self) -> Vec<String> {
         take(&mut self.embed_texts)
@@ -715,7 +720,8 @@ fn append_evidence(
 }
 
 /// Keep model text on one row and outside the surrounding HTML.
-fn overflow_cell(text: &str) -> String {
+#[expect(clippy::pub_with_shorthand, reason = "shared with feedback disclosure")]
+pub(super) fn overflow_cell(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {

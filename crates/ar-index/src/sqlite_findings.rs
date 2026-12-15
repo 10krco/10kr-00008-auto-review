@@ -305,10 +305,10 @@ impl<T: Database> FindingStore for T {
         // insert so concurrent runs on the same commit remain distinct.
         sqlx::query(
             "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
-            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
+            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd,feedback_suppressed)
             VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MIN(review_id),0)-1 FROM review_runs
               WHERE provider=?1 AND owner=?2 AND repo=?3 AND pr_number=?4 AND review_id<0)),
-              ?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
+              ?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
         )
         .bind(&run.pr.provider)
         .bind(&run.pr.owner)
@@ -324,6 +324,7 @@ impl<T: Database> FindingStore for T {
         .bind(run.notes)
         .bind(run.verifier_dropped)
         .bind(run.cost_usd)
+        .bind(run.feedback_suppressed)
         .execute(&mut *tx)
         .await?;
         for (position, finding) in findings.iter().enumerate() {
@@ -590,6 +591,16 @@ async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Erro
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
     // Serialize the version check and the schema change across openers.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let has_feedback_count: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_runs') WHERE name='feedback_suppressed')",
+    ).fetch_one(&mut *tx).await?;
+    if !has_feedback_count {
+        sqlx::query(
+            "ALTER TABLE review_runs ADD COLUMN feedback_suppressed INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let versioned: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_findings') WHERE name='coordinate_version')",
     ).fetch_one(&mut *tx).await?;

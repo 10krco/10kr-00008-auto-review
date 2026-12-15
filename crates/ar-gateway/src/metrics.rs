@@ -121,8 +121,8 @@ pub struct Metrics {
     judge_calls: AtomicU64,
     /// Successfully inserted feedback rows by verb.
     feedback: [AtomicU64; VERBS.len()],
-    /// Shadow matches before verification.
-    feedback_would_suppress: [AtomicU64; 1],
+    /// Shadow matches and enforced suppressions before verification.
+    feedback_suppressed: [AtomicU64; 2],
 
     // Review-outcome counters (fed by the orchestrator's
     // ReviewObserver trait via `MetricsObserver`).
@@ -456,8 +456,8 @@ impl Metrics {
             "auto_review_feedback_suppressed_findings_total",
             "Findings that matched the feedback suppression policy before verification.",
             "mode",
-            ["shadow"],
-            &self.feedback_would_suppress,
+            ["shadow", "enforce"],
+            &self.feedback_suppressed,
         );
         render_family(
             out,
@@ -987,16 +987,15 @@ impl ReviewObserver for MetricsObserver {
                 {
                     counter.fetch_add(count as u64, Ordering::Relaxed);
                 }
+                let [shadow, enforce] = self.metrics.feedback_suppressed.each_ref();
                 for (counter, count) in [
                     (&self.metrics.agent_tool_calls, agent_tool_calls),
                     (
                         &self.metrics.agent_turn_budget_exhausted,
                         usize::from(agent_turn_budget_exhausted),
                     ),
-                    (
-                        &self.metrics.feedback_would_suppress[0],
-                        feedback_would_suppress,
-                    ),
+                    (shadow, feedback_would_suppress),
+                    (enforce, publication.suppressed_by_feedback),
                     (&self.metrics.finding_messages_truncated, truncated_count),
                     (&self.metrics.findings_addressed, publication.addressed),
                     (&self.metrics.findings_deduplicated, deduplicated_count),
@@ -1364,6 +1363,7 @@ mod tests {
         let observer = MetricsObserver::new(Arc::clone(&metrics));
         for approval in [None, Some((Mode::Off, Decision::NotEligible))] {
             let mut publication = Box::<PublicationCounts>::default();
+            publication.suppressed_by_feedback = 2;
             publication.addressed = 5;
             publication.threads_resolved = 2;
             publication.thread_resolve_failures = 3;
@@ -1407,6 +1407,7 @@ mod tests {
             "agent_turn_budget_exhausted_total 2",
             "finding_messages_truncated_total 14",
             "feedback_suppressed_findings_total{mode=\"shadow\"} 6",
+            "feedback_suppressed_findings_total{mode=\"enforce\"} 4",
         ] {
             let expected = format!("auto_review_{suffix}");
             assert!(

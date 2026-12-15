@@ -26,6 +26,7 @@ pub async fn record(
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |dur| dur.as_secs().cast_signed()),
         incremental,
+        feedback_suppressed: count(outcome.publication.suppressed_by_feedback),
         findings_posted: count(outcome.posted.len()),
         errors: count(outcome.errors),
         warnings: count(outcome.warnings),

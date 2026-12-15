@@ -21,13 +21,13 @@ async fn seed(db: &Path) -> Result<(), Box<dyn Error>> {
         CREATE TABLE fixture.findings AS SELECT * FROM main.review_findings LIMIT 0;
         CREATE TABLE fixture.feedback AS SELECT * FROM main.finding_feedback LIMIT 0;
         INSERT INTO fixture.runs VALUES
-        ('github','O','R',1,1,'a',unixepoch(),0,1,1,0,0,0,1.0),
-        ('github','O','R',2,2,'b',unixepoch(),0,4,1,3,0,0,2.0),
-        ('github','O','R',3,3,'c',unixepoch(),0,1,1,0,0,0,3.0),
-        ('github','O','R',4,4,'d',unixepoch(),0,0,0,0,0,0,6.0),
-        ('github','O','R',5,5,'e',1,0,0,0,0,0,0,99.0),
-        ('forgejo','O','R',1,1,'f',unixepoch(),0,0,0,0,0,0,99.0),
-        ('github','other','R',1,1,'g',unixepoch(),0,0,0,0,0,0,99.0);
+        ('github','O','R',1,1,'a',unixepoch(),0,1,1,0,0,0,1.0,0),
+        ('github','O','R',2,2,'b',unixepoch(),0,4,1,3,0,0,2.0,0),
+        ('github','O','R',3,3,'c',unixepoch(),0,1,1,0,0,0,3.0,0),
+        ('github','O','R',4,4,'d',unixepoch(),0,0,0,0,0,0,6.0,0),
+        ('github','O','R',5,5,'e',1,0,0,0,0,0,0,99.0,0),
+        ('forgejo','O','R',1,1,'f',unixepoch(),0,0,0,0,0,0,99.0,0),
+        ('github','other','R',1,1,'g',unixepoch(),0,0,0,0,0,0,99.0,0);
         WITH fixture(id,run,severity,category,outcome,state) AS (VALUES
           ('a',1,'error','bug','pending',NULL),
           ('b',2,'error','bug','not_addressed',NULL),
@@ -185,7 +185,7 @@ async fn stats_uses_both_middle_counts_and_nearest_rank_cost() -> Result<(), Box
     sqlx::query(
         "WITH RECURSIVE ranks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ranks WHERE n<20)
          INSERT INTO review_runs
-         SELECT 'forgejo','O','R',n,n,'head',unixepoch(),0,n%2,n%2,0,0,0,n FROM ranks",
+         SELECT 'forgejo','O','R',n,n,'head',unixepoch(),0,n%2,n%2,0,0,0,n,0 FROM ranks",
     )
     .execute(&mut conn)
     .await?;
@@ -220,7 +220,7 @@ async fn stats_checks_legacy_verdicts_against_older_sibling_merge_evidence(
     let mut conn = SqliteConnection::connect(path.to_str().ok_or("path")?).await?;
     // The run outside the date window proves that PR 3 merged at a different head.
     sqlx::raw_sql(
-        "INSERT INTO review_runs VALUES ('github','O','R',3,6,'base',1,0,1,1,0,0,0,99.0);
+        "INSERT INTO review_runs VALUES ('github','O','R',3,6,'base',1,0,1,1,0,0,0,99.0,0);
          INSERT INTO review_findings(finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
             review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at,
             outcome,pr_state_at_eval,final_head_sha)
