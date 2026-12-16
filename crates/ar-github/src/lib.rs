@@ -20,6 +20,7 @@ pub use app_host::{review_installation_token_request, AppReviewHost, ReviewWaitE
 
 use alloc::collections::BTreeMap;
 use async_trait::async_trait;
+use core::cmp::Ordering;
 use core::time::Duration;
 use jsonwebtoken::errors::Error as JwtError;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -885,11 +886,10 @@ impl Client {
             }
             let empty = response.entries.is_empty();
             entries.extend(response.entries);
-            if entries.len() == response.total_count {
-                return Ok(entries);
-            }
-            if empty || entries.len() > response.total_count {
-                break;
+            match entries.len().cmp(&response.total_count) {
+                Ordering::Equal => return Ok(entries),
+                Ordering::Less if !empty => {}
+                Ordering::Less | Ordering::Greater => break,
             }
         }
         Err(Error::IncompleteChecks)
