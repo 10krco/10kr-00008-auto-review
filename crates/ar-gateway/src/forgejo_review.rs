@@ -958,9 +958,196 @@ async fn update_wait_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ar_orchestrator::{JobDispatcher, NoOpDispatcher};
+    use async_trait::async_trait;
+    use core::sync::atomic::AtomicUsize;
+    use serde_json::json;
+    use std::io::sink;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+    use tokio::time::advance;
+    use tracing::subscriber::set_default;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const WEBHOOK: &str = "automatic_review:\n  forgejo_trigger: webhook\n";
+    const CONFIG: &str = "/api/v1/repos/o/r/raw/.auto_review.yaml";
+    const PULL: &str = "/api/v1/repos/o/r/pulls/7";
+
+    struct Queue(UnboundedSender<ReviewPreparation>);
+
+    #[async_trait]
+    impl JobDispatcher for Queue {
+        async fn dispatch(&self, _job: ReviewJob) {}
+        async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
+            let _closed = self.0.send(prepare);
+        }
+    }
+
+    fn revision() -> Revision {
+        Revision {
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+            sha: "deadbeef".into(),
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The local Forgejo fixture must finish before asserting admission behavior"
+    )]
+    async fn lower_priority_ci_cannot_clear_a_webhook_cutover() {
+        let server = MockServer::start().await;
+        let client = Client::new(&server.uri(), "fixture").expect("client");
+        Mock::given(path(CONFIG))
+            .respond_with(ResponseTemplate::new(200).set_body_string(WEBHOOK))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(CONFIG))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/v1/repos/o/r/raw/.auto_review.yml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(WEBHOOK))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/v1/repos/o/r/raw/.auto_review.yml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let history = TriggerHistory::default();
+        for branch in ["main", "main", "main", "legacy"] {
+            assert_eq!(
+                history
+                    .load(&client, "o", "r", branch)
+                    .await
+                    .veto_callback(),
+                branch == "main"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_later_ci_read_can_clear_the_opt_in() {
+        let mut history = TriggerOptIns::default();
+        let target = || Target {
+            base: "main".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+        };
+        let overlap = Instant::now();
+        assert!(history.observe(target(), overlap, &PolicyRead::Invalid, Some(true), true));
+        let ci = PolicyRead::Readable(AutomaticReview::default());
+        assert!(history.observe(target(), overlap, &ci, Some(true), false));
+        advance(Duration::from_secs(1)).await;
+        assert!(history.observe(target(), Instant::now(), &ci, Some(false), false));
+        assert!(!history.observe(target(), Instant::now(), &ci, Some(true), false));
+    }
+
+    #[test]
+    fn retry_delay_grows_from_settle_to_the_cap() {
+        assert_eq!(backoff(Duration::ZERO), SETTLE * 2);
+        assert_eq!(backoff(SETTLE * 2), SETTLE * 4);
+        assert_eq!(backoff(MAX_RETRY_DELAY), MAX_RETRY_DELAY);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The local Forgejo fixture must finish before asserting admission behavior"
+    )]
+    async fn a_watch_stops_on_a_closed_pr_and_skips_ci_mode() {
+        for policy in [WEBHOOK, "{}"] {
+            let server = MockServer::start().await;
+            let host = Arc::new(Client::new(&server.uri(), "fixture").expect("client"));
+            let state = AppState::new("s", Arc::new(NoOpDispatcher));
+            let pull = |status: &str| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                "number":revision().number,"state":status,"title":"title","head":{"ref":"topic","sha":"deadbeef"},"base":{"ref":"main","sha":"cafef00d"}
+            }))
+            };
+            Mock::given(path(PULL))
+                .respond_with(pull("open"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path(PULL))
+                .respond_with(pull("closed"))
+                .expect(u64::from(policy == WEBHOOK))
+                .mount(&server)
+                .await;
+            Mock::given(path(CONFIG))
+                .respond_with(ResponseTemplate::new(200).set_body_string(policy))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let outcome = timeout(
+                Duration::from_secs(5),
+                watch(
+                    &state,
+                    &host,
+                    &revision(),
+                    &Arc::default(),
+                    Instant::now(),
+                    false,
+                ),
+            )
+            .await
+            .expect("watch retired");
+            assert!(matches!(outcome, WatchOutcome::Terminal));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The local Forgejo fixture must finish before asserting admission behavior"
+    )]
+    async fn canceled_admission_does_not_read_the_pr_at_worker_start() {
+        let server = MockServer::start().await;
+        let host = Arc::new(Client::new(&server.uri(), "fixture").expect("client"));
+        let (sender, mut queued) = unbounded_channel();
+        let state = AppState::new("s", Arc::new(Queue(sender)));
+        let policy = Policy {
+            base: "main".into(),
+            config: AutomaticReview::default(),
+        };
+        let revision = revision();
+        let follow_up = Arc::new(AtomicBool::new(true));
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("deadline");
+        // Drop the admission watch as soon as the worker has received its job.
+        let prepare = tokio::select! {
+            _ = admit(&state, &host, &revision, &policy, deadline, &follow_up, false) => None,
+            job = queued.recv() => job,
+        }
+        .expect("queued preparation");
+        assert!(prepare.await.is_none());
+        assert!(follow_up.load(Ordering::Relaxed));
+        assert!(server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty());
+    }
 
     #[test]
     fn full_trigger_history_does_not_veto_unrelated_legacy_callbacks() {
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&warnings);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                sink()
+            })
+            .finish();
+        let _guard = set_default(subscriber);
         let mut history = TriggerOptIns::default();
         let target = |index: usize| Target {
             base: "main".to_owned(),
@@ -976,6 +1163,22 @@ mod tests {
                 true
             ));
         }
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        assert!(history.observe(
+            target(MAX_TRIGGER_OPT_INS),
+            Instant::now(),
+            &PolicyRead::Invalid,
+            Some(true),
+            true
+        ));
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        assert!(!history.observe(
+            target(MAX_TRIGGER_OPT_INS),
+            Instant::now(),
+            &PolicyRead::Unreadable,
+            None,
+            false
+        ));
         let legacy = MAX_TRIGGER_OPT_INS + 1;
         let absent = PolicyRead::Readable(AutomaticReview::default());
         assert!(
