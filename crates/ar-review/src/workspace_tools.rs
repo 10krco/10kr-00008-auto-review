@@ -1040,4 +1040,38 @@ mod tests {
         assert_eq!(list_dir(root, "a", 1, 1).expect("limited"), ["a/b/"]);
         list_dir(root, "target", 1, 200).expect_err("excluded directory");
     }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "local read and search fixtures")]
+    fn exact_caps_and_invalid_ranges_keep_the_full_selection() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path();
+        let body = format!("needle\n{}\n", "x".repeat(1024 * 1024 - 8));
+        write(root, "limit", &body);
+        assert_eq!(
+            search(root, "needle", Some("limit"), 1)
+                .expect("scan")
+                .len(),
+            1
+        );
+        let result = read_file(root, "limit", Some(1), Some(1), 7).expect("read");
+        assert_eq!(result.content, "needle\n");
+        assert!(!result.truncated);
+        write(root, "short", "a\nb\n");
+        for (first, last) in [(0, 1), (2, 1)] {
+            let selection = read_file(root, "short", Some(first), Some(last), 4).expect("fallback");
+            assert_eq!((selection.start_line, selection.end_line), (1, 2));
+            assert_eq!(selection.content, "a\nb\n");
+        }
+        assert!(matches!(
+            read_file(root, ".", None, None, 5),
+            Err(WorkspaceToolError::Io(_))
+        ));
+        for (depth, limit) in [(0, 1), (1, 0)] {
+            assert_eq!(
+                list_dir(root, "short", depth, limit).expect("no enumeration"),
+                Vec::<String>::new()
+            );
+        }
+    }
 }
