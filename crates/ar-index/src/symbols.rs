@@ -252,11 +252,11 @@ pub enum ExtractError {
 
 /// Follow lexical bodies, keeping names and default expressions in
 /// the outer scope. Parameter names belong to the function itself.
+/// Each definition lookup visits one tree, so `None` identifies its module scope.
 fn python_scope(identifier: Node<'_>, parameter: bool) -> Option<usize> {
     let mut node = identifier;
     while let Some(parent) = node.parent() {
         match parent.kind() {
-            "module" => return Some(parent.id()),
             "class_definition" | "function_definition" | "lambda"
                 if parameter || parent.child_by_field_name("body") == Some(node) =>
             {
@@ -1186,5 +1186,97 @@ var DefaultName = \"world\"
         // Whatever it returns, the call must not panic. We accept any
         // (potentially empty) result here.
         let _: Vec<Symbol> = s;
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid Python fixture")]
+    fn python_definition_lines_follow_lexical_bindings() {
+        let source = "value = 0
+value = 1
+def outer(value):
+    value = 2
+    def nested():
+        nonlocal value
+        value = 3
+def local():
+    value = 4
+    value = 5
+def redirected():
+    global value
+    value = 6
+def defaults(arg=(value := 7)):
+    value = 8
+";
+        assert_eq!(
+            definition_lines("scope.py", source, "value").expect("parse"),
+            BTreeSet::from([1, 3, 9, 15])
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid Rust fixture")]
+    fn rust_definition_lines_exclude_impl_labels_and_match_raw_names() {
+        let source = "struct Item;\nimpl Item {}\nfn r#type() {}\nmacro_rules! emit { () => {} }";
+        assert_eq!(
+            definition_lines("lib.rs", source, "Item").expect("parse"),
+            BTreeSet::from([1])
+        );
+        assert_eq!(
+            definition_lines("lib.rs", source, "type").expect("parse"),
+            BTreeSet::from([3])
+        );
+        let symbols = extract_rust_symbols(source).expect("parse");
+        assert_eq!(kinds(&symbols, "emit"), [SymbolKind::Macro]);
+        assert_eq!(
+            kinds(&symbols, "Item"),
+            [SymbolKind::Struct, SymbolKind::Impl]
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid script fixtures")]
+    fn script_definition_lines_recognize_module_extensions() {
+        for path in [
+            "lib.mts", "lib.cts", "lib.mjs", "lib.cjs", "lib.JS", "lib.jsx",
+        ] {
+            assert_eq!(
+                definition_lines(path, "const other = 1;\nconst result = other;", "result")
+                    .expect("parse"),
+                BTreeSet::from([2]),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid Go fixture")]
+    fn go_initializer_ownership_requires_one_expression_per_name() {
+        let source = "package example
+const size = len(\"abc\")
+var first, _, last = load(), /* gap */ ignore(), save()
+var left, right = pair()
+";
+        let calls = crate::extract_call_sites_for_path("main.go", source).expect("parse");
+        let owners: Vec<_> = calls
+            .iter()
+            .map(|call| (call.callee.as_str(), call.enclosing.as_deref()))
+            .collect();
+        assert_eq!(
+            owners,
+            [
+                ("len", Some("size")),
+                ("load", Some("first")),
+                ("ignore", None),
+                ("save", Some("last")),
+                ("pair", None)
+            ]
+        );
+        // Call sites expose owners by name only. Check the verifier's kinds separately.
+        let (language, load_query) =
+            grammar_for_path("main.go", QueryPurpose::Verifier).expect("Go grammar");
+        let query = load_query(QueryPurpose::Verifier).expect("query");
+        let symbols = extract_with(source, &language, query).expect("parse");
+        assert_eq!(kinds(&symbols, "size"), [SymbolKind::Constant]);
+        assert_eq!(kinds(&symbols, "last"), [SymbolKind::Static]);
     }
 }
