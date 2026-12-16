@@ -1164,6 +1164,13 @@ async fn github_finding_reactions_preserve_feedback_and_survive_errors(
     let server = MockServer::start().await;
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
     comparisons(&server).await;
+    // Only Forgejo needs a separate inline inventory for resolution signals.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/1/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(0)
+        .mount(&server)
+        .await;
     let store = InMemoryFindingStore::new().await?;
     let pr = populate(&store).await?;
     // Feedback can arrive after close reconciliation has claimed a head
