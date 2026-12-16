@@ -90,6 +90,10 @@
             "integration_id": 15368
           },
           {
+            "context": "mutants (0)",
+            "integration_id": 15368
+          },
+          {
             "context": "Analyze (rust)",
             "integration_id": 15368
           },

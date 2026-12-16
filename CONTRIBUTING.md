@@ -84,6 +84,7 @@ it can merge:
 | Promtool | `just promtool`: `promtool check rules` and the promtool unit tests (`deploy/prometheus/auto_review.rules.test.yaml`) of the Prometheus rules in `deploy/prometheus/auto_review.rules.yaml` |
 | Conflict markers | `just conflict-markers`, which fails on unresolved merge conflict markers in tracked files |
 | Nix flake check | `just flake-check`, which runs the Nix packaging, NixOS module and OCI image contract checks |
+| mutants (0) | Mutation testing of changed Rust lines in the PR. Empty Rust diffs pass. |
 | Analyze (rust), Analyze (actions) | CodeQL analysis of the Rust code and the workflows (`.github/workflows/codeql.yml`) |
 
 The `require-pr` ruleset that enforces this lives in
@@ -122,9 +123,15 @@ require a separate reviewer. Squash approved changes into `main`.
 The maintainer merges changes to the [factory](factory/policy.md)
 and controls releases.
 
-The mutation workflow tests changed Rust lines on PRs and runs across the
-workspace nightly. Review missed mutations for gaps in test coverage.
+Wait for the changed-line mutation job to pass on the latest PR head.
 Mutation testing runs in GitHub Actions separately from `just ci`.
+
+The nightly workspace sweep must pass all 24 shards. A failed or incomplete
+sweep takes priority over routine backlog work. Check the **Mutation testing**
+workflow for the failing shards, reproduce the affected behavior with focused
+tests and repair any runner failures. Keep the incident open until a complete
+scheduled sweep passes on a revision containing the fixes. Test-only repairs
+can pass the PR check without exercising the original production lines.
 
 Workflows pin every action to a full commit SHA with the release tag in a
 trailing `# vX.Y.Z` comment; Dependabot (`.github/dependabot.yml`) opens
