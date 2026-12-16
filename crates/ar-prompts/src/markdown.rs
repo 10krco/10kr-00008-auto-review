@@ -15,9 +15,7 @@ fn longest_backtick_run(body: &str) -> usize {
     for ch in body.chars() {
         if ch == '`' {
             current = current.saturating_add(1);
-            if current > max {
-                max = current;
-            }
+            max = max.max(current);
         } else {
             current = 0;
         }
@@ -136,5 +134,19 @@ mod tests {
         assert_eq!(longest_backtick_run("```hi``` and ``"), 3);
         // Non-consecutive runs don't merge.
         assert_eq!(longest_backtick_run("`` x ``"), 2);
+    }
+
+    #[test]
+    fn suggestions_close_on_a_fresh_line_without_extra_blank_lines() {
+        for (replacement, expected) in [
+            ("", "```suggestion\n```"),
+            ("edit", "```suggestion\nedit\n```"),
+            ("edit\n", "```suggestion\nedit\n```"),
+            ("```\n```", "````suggestion\n```\n```\n````"),
+        ] {
+            let mut body = "Fix\n".to_owned();
+            append_suggestion(&mut body, replacement);
+            assert_eq!(body, format!("Fix\n{expected}"));
+        }
     }
 }
