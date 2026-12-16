@@ -183,6 +183,64 @@ impl DynamoDbFindingStoreClient for Fake {
     }
 }
 
+fn local_store(server: &wiremock::MockServer) -> ar_index::DynamoDbFindingStore {
+    use ar_index::DynamoDbFindingStore;
+    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+    let config = aws_sdk_dynamodb::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .credentials_provider(Credentials::new(
+            "fixture", "fixture", None, None, "fixture",
+        ))
+        .region(Region::new("us-east-1"))
+        .endpoint_url(server.uri())
+        .build();
+    DynamoDbFindingStore::new(aws_sdk_dynamodb::Client::from_conf(config), "findings")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert the repeated cursor error"
+)]
+async fn empty_history_pages_require_advancing_cursors() -> Result<(), Box<dyn Error>> {
+    use ar_index::FindingStore as _;
+    use serde_json::json;
+    use wiremock::matchers::header;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for second in ["RECENT#1", "RECENT#2"] {
+        let server = MockServer::start().await;
+        let query = || header("x-amz-target", "DynamoDB_20120810.Query");
+        for key in ["RECENT#2", second] {
+            let page = json!({"Items":[], "LastEvaluatedKey":{
+                "pk":{"S":"REPO#github#o/r"}, "sk":{"S":key}
+            }});
+            Mock::given(query())
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        // A finite last page keeps an unexpected retry observable.
+        let repeated = second == "RECENT#2";
+        Mock::given(query())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[]})))
+            .expect(u64::from(!repeated))
+            .mount(&server)
+            .await;
+        let result = local_store(&server)
+            .dismissal_history("github", "o", "r")
+            .await;
+        if repeated {
+            assert!(matches!(result, Err(sqlx::Error::Protocol(_))));
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
 /// An in-process endpoint checks the SDK wire encoding and page budget.
 #[tokio::test]
 #[expect(
@@ -190,8 +248,7 @@ impl DynamoDbFindingStoreClient for Fake {
     reason = "assert on the captured transaction"
 )]
 async fn embeddings_use_binary_and_a_bounded_reverse_query() -> Result<(), Box<dyn Error>> {
-    use ar_index::{DynamoDbFindingStore, FindingStore as _};
-    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+    use ar_index::FindingStore as _;
     use serde_json::{json, Value};
     use wiremock::matchers::{body_partial_json, header};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -228,6 +285,7 @@ async fn embeddings_use_binary_and_a_bounded_reverse_query() -> Result<(), Box<d
         Mock::given(query())
             .and(body_partial_json(request))
             .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
@@ -249,15 +307,7 @@ async fn embeddings_use_binary_and_a_bounded_reverse_query() -> Result<(), Box<d
     .expect(1)
     .mount(&server)
     .await;
-    let config = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .credentials_provider(Credentials::new(
-            "fixture", "fixture", None, None, "fixture",
-        ))
-        .region(Region::new("us-east-1"))
-        .endpoint_url(server.uri())
-        .build();
-    let store = DynamoDbFindingStore::new(aws_sdk_dynamodb::Client::from_conf(config), "findings");
+    let store = local_store(&server);
     let (run, findings) = super::fixture();
     store
         .record_embedded_findings(&run, &findings, &[super::vector(vec![1.0])])
