@@ -396,4 +396,59 @@ mod tests {
         assert_eq!(result.walkthrough, "walkthrough text");
         assert_eq!(result.mermaid, "graph TD");
     }
+
+    #[test]
+    fn complete_requires_exactly_one_verdict_per_finding() {
+        let keep = |finding_index| VerificationVerdict {
+            finding_index,
+            keep: true,
+            reasoning: String::new(),
+        };
+        assert!(apply_verdicts(out(2), &[keep(0), keep(1)]).complete);
+        assert!(!apply_verdicts(out(2), &[keep(0), keep(1), keep(1)]).complete);
+        let partial = apply_verdicts(out(2), &[keep(0), keep(0)]);
+        assert!(!partial.complete);
+        assert_eq!(partial.uncertain.len(), 1);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "inspect scripted requests")]
+    fn verification_requests_a_deterministic_schema_and_logs_only_drops() {
+        use crate::pipeline::tests::diagnostics::assert_events;
+        use ar_llm::testing::ScriptedProvider;
+        use tokio::runtime::Builder;
+        let runtime = Builder::new_current_thread().build().expect("runtime");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"verdicts":[{"finding_index":0,"keep":false}]}"#,
+            r#"{"verdicts":[{"finding_index":0,"keep":true}]}"#,
+        ]));
+        let router =
+            Router::new().with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider));
+        assert_events(
+            || {
+                for (diff, count) in [("patch", 0), ("patch\n", 1)] {
+                    let result = runtime
+                        .block_on(verify_findings(&router, out(1), diff))
+                        .expect("verify");
+                    assert_eq!(result.findings.len(), count);
+                }
+            },
+            "dropped",
+            &[(tracing::Level::INFO, "1")],
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.temperature, Some(0.0));
+            assert!(
+                matches!(request.response_format, Some(ResponseFormat::JsonSchema { name, schema }) if name == "Verification" && schema == *verification_schema())
+            );
+            assert!(request
+                .messages
+                .first()
+                .expect("prompt")
+                .content
+                .contains("```diff\npatch\n```"));
+        }
+    }
 }

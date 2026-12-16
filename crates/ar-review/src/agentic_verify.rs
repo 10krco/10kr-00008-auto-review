@@ -152,7 +152,7 @@ pub(super) async fn verify_agentic_with_evidence(
     diff: &str,
     rules_digest: &str,
 ) -> Verification {
-    if router.provider(ModelTier::Cheap).is_err() || output.findings.is_empty() {
+    if router.provider(ModelTier::Cheap).is_err() {
         return Verification::unavailable(output);
     }
 
@@ -830,5 +830,56 @@ const F: fn() = target;",
                 && !message.content.contains("lib.rs:1")));
         }
         assert_eq!(result.findings.len(), 0);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "inspect scripted verification")]
+    fn agentic_verdicts_log_only_drops_and_preserve_diff_boundaries() {
+        use crate::pipeline::tests::diagnostics::assert_events;
+        use tokio::runtime::Builder;
+        let runtime = Builder::new_current_thread().build().expect("runtime");
+        let dir = tempfile::tempdir().expect("workspace");
+        let toolbox = Toolbox::new(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"tool":"verdict","keep":false,"reason":"spurious"}"#,
+            r#"{"tool":"verdict","keep":true,"reason":"valid"}"#,
+        ]));
+        let router =
+            Router::new().with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider));
+        let candidates = || output(vec![finding(1, "bad", "a.rs")]);
+        let missing = runtime.block_on(verify_agentic_with_evidence(
+            &Router::new(),
+            candidates(),
+            &toolbox,
+            "patch",
+            "",
+        ));
+        assert!(!missing.complete);
+        assert_eq!(missing.uncertain.len(), 1);
+        assert_events(
+            || {
+                for (diff, count) in [("patch", 0), ("patch\n", 1)] {
+                    let result = runtime.block_on(verify_agentic_with_evidence(
+                        &router,
+                        candidates(),
+                        &toolbox,
+                        diff,
+                        "",
+                    ));
+                    assert!(result.complete);
+                    assert_eq!(result.output.findings.len(), count);
+                }
+            },
+            "dropped",
+            &[(tracing::Level::INFO, "1")],
+        );
+        for request in provider.requests() {
+            assert!(request
+                .messages
+                .first()
+                .expect("prompt")
+                .content
+                .contains("```diff\npatch\n```"));
+        }
     }
 }
