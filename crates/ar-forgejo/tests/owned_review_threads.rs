@@ -280,9 +280,9 @@ mod tests {
     #[expect(clippy::expect_used, reason = "assert public host response")]
     async fn inline_review_comments_follow_clamped_review_pages() {
         let (server, client) = setup("16.0.0", json!({})).await;
-        for (page, id, links) in [
-            ("1", 1, "<https://example.test/reviews?page=2>; rel=\"next\", <https://example.test/reviews?page=2>; rel=\"last\""),
-            ("2", 2, "<https://example.test/reviews?page=1>; rel=\"prev\", <https://example.test/reviews?page=2>; rel=\"last\""),
+        for (page, id, count, links) in [
+            ("1", 1, 1, "<https://example.test/reviews?page=2>; rel=\"next\", <https://example.test/reviews?page=2>; rel=\"last\""),
+            ("2", 2, 2, "<https://example.test/reviews?page=1>; rel=\"prev\", <https://example.test/reviews?page=2>; rel=\"last\""),
         ] {
             reviews(
                 &server,
@@ -290,7 +290,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .insert_header("x-total-count", "2")
                     .insert_header("Link", links)
-                    .set_body_json(json!([{"id":id, "comments_count":1}])),
+                    .set_body_json(json!([{"id":id, "comments_count":count}])),
             )
             .await;
         }
@@ -302,7 +302,9 @@ mod tests {
             &server,
             2,
             json!([{
-                "id":11, "user":{"login":"human"}, "path":"src/lib.rs", "position":0, "original_position":8, "body":"reply"
+                "id":11, "user":{"login":"human"}, "path":"src/lib.rs", "position":0, "original_position":8, "extra_lines_count":0, "body":"reply"
+            },{
+                "id":12, "path":"src/lib.rs", "position":0, "original_position":0, "body":"file comment"
             }]),
         )
         .await;
@@ -310,7 +312,9 @@ mod tests {
             .list_inline_review_comments("acme", "demo", 7)
             .await
             .expect("inventory");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].line, None);
+        assert_eq!(rows[2].side, None);
         let first = &rows[0];
         let second = &rows[1];
         assert_eq!(first.id, 10);
