@@ -58,6 +58,7 @@ pub trait DynamoDbFindingStoreClient: Send + Sync {
         prefix: &str,
     ) -> Result<BTreeMap<String, String>, Error>;
     /// One strongly consistent page of the newest repository postings and run headers.
+    /// A continuation cursor must differ from the input cursor, even on an empty page.
     async fn recent(
         &self,
         table: &str,
@@ -276,6 +277,9 @@ impl FindingStore for DynamoDbFindingStore {
             }
             if next.is_none() || remaining == 0 {
                 break;
+            }
+            if next == cursor {
+                return Err(invalid(()));
             }
             cursor = next;
         }
