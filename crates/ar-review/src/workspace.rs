@@ -1492,16 +1492,17 @@ where
         let read = stdout.take(limit).read_to_end(&mut out).await;
         // Stop git once the bound is reached; it would otherwise block on a
         // full pipe and never close stderr.
-        if out.len() > max_bytes {
+        let truncated = out.len() > max_bytes;
+        if truncated {
             child.start_kill()?;
         }
-        read
+        read.map(|_| truncated)
     };
     let (stdout_read, stderr_read) = tokio::join!(read_stdout, stderr.read_to_end(&mut err));
-    stdout_read?;
+    let truncated = stdout_read?;
     stderr_read?;
     let status = child.wait().await?;
-    if out.len() > max_bytes {
+    if truncated {
         // The cut happens before ignored paths are dropped, so files git
         // lists after an oversized ignored file (vendored code, lockfiles)
         // never reach the model, though the changed-file list stays whole.
@@ -3295,5 +3296,88 @@ C100\0src.rs\0copy.rs\0T\0link\0";
 
     fn shell_single_quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "local Git fixture and expected blob reads"
+    )]
+    async fn pinned_reads_use_the_committed_blob_at_the_exact_byte_limit() {
+        let (workspace, base, _, head) = restored_workspace().await;
+        assert_eq!(workspace.comparison_base(), Some(base.as_str()));
+        let dir = workspace.path();
+        fs::write(dir.join("source"), "edited checkout").unwrap();
+        let expected = "propagate error\n";
+        assert_eq!(
+            workspace.head_text("source", 16).await.unwrap().as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            evidence_text(dir, &head, "source", 16).as_deref(),
+            Some(expected)
+        );
+        assert!(matches!(
+            workspace.head_text("source", 15).await,
+            Err(HeadTextError::TooLarge(15))
+        ));
+        assert_eq!(evidence_text(dir, &head, "source", 15), None);
+        assert_eq!(workspace.head_text("missing", 16).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn pinned_reads_reject_link_blobs_even_with_valid_object_ids() {
+        let (mut workspace, _, _, _) = restored_workspace().await;
+        let dir = workspace.path();
+        let oid = fixture_git(dir, &["rev-parse", "HEAD:source"]).await;
+        fixture_git(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "120000",
+                oid.trim(),
+                "link",
+            ],
+        )
+        .await;
+        let tree = fixture_git(dir, &["write-tree"]).await;
+        workspace.head_sha = tree.trim().to_owned();
+        assert!(matches!(
+            workspace.head_text("link", 256).await,
+            Err(HeadTextError::Unavailable)
+        ));
+        assert_eq!(
+            evidence_text(workspace.path(), &workspace.head_sha, "link", 256),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the bounded reader must finish and return whole lines"
+    )]
+    async fn pinned_reads_finish_with_whole_lines_for_an_oversized_blob() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(LOCAL_DIFF_MAX_BYTES, 32 * MIB);
+        let dir = TempDir::new().unwrap();
+        fixture_git(dir.path(), &["init", "--quiet"]).await;
+        fs::write(
+            dir.path().join("large"),
+            format!("first\n{}", "x".repeat(2_000_000)),
+        )
+        .unwrap();
+        let oid = fixture_git(dir.path(), &["hash-object", "-w", "large"]).await;
+        let (bytes, truncated) = time::timeout(
+            Duration::from_secs(5),
+            git_stdout_bounded_in(dir.path(), 10, &["cat-file", "blob", oid.trim()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bytes, b"first\n");
+        assert!(truncated);
     }
 }
