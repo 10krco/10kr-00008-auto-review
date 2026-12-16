@@ -232,6 +232,20 @@ async fn app_review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is
     Ok(())
 }
 
+async fn host(server: &MockServer) -> TestResult<AppReviewHost> {
+    Mock::given(method("POST"))
+        .and(path("/app/installations/77/access_tokens"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({"token":"installation","expires_at":"2099-01-01T00:00:00Z"})),
+        )
+        .mount(server)
+        .await;
+    let host = AppReviewHost::new(app_client(&server.uri())?);
+    host.remember_installation("owner", "repo", 77).await;
+    Ok(host)
+}
+
 #[cfg(test)]
 #[expect(
     clippy::panic_in_result_fn,
@@ -239,30 +253,15 @@ async fn app_review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is
 )]
 #[expect(clippy::default_numeric_fallback, reason = "untyped JSON fixture IDs")]
 mod statuses {
-    use super::{app_client, TestResult};
+    use super::{host, TestResult};
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
-    use ar_github::{AppReviewHost, ReviewWaitEnd};
+    use ar_github::ReviewWaitEnd;
     use serde_json::{json, Value};
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const CANCELED: &str = "auto_review watch canceled; no review ran";
     const TIMED_OUT: &str = "auto_review watch timed out; use the re-review command to retry";
-
-    async fn host(server: &MockServer) -> TestResult<AppReviewHost> {
-        Mock::given(method("POST"))
-            .and(path("/app/installations/77/access_tokens"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(
-                    json!({"token":"installation","expires_at":"2099-01-01T00:00:00Z"}),
-                ),
-            )
-            .mount(server)
-            .await;
-        let host = AppReviewHost::new(app_client(&server.uri())?);
-        host.remember_installation("owner", "repo", 77).await;
-        Ok(host)
-    }
 
     async fn history(server: &MockServer, page: &str, statuses: Value) {
         Mock::given(method("GET"))
@@ -391,6 +390,192 @@ mod statuses {
                     target_url: String::new(),
                 },
             )
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "host errors propagate with ?, assertions compare public results"
+)]
+#[expect(clippy::default_numeric_fallback, reason = "untyped JSON fixture IDs")]
+mod delegation {
+    use super::{host, TestResult};
+    use ar_forge::ReviewHost;
+    use ar_github::{Client, InstallationReviewHost};
+    use serde_json::json;
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn hosts(server: &MockServer) -> TestResult<[Box<dyn ReviewHost>; 2]> {
+        let client = Client::new(&server.uri(), "app-jwt")?;
+        Ok([
+            Box::new(host(server).await?),
+            Box::new(InstallationReviewHost::new(client, "installation")),
+        ])
+    }
+
+    fn repository_request(verb: &'static str, route: &str) -> wiremock::MockBuilder {
+        Mock::given(method(verb))
+            .and(path(format!("/repos/owner/repo{route}")))
+            .and(header("authorization", "Bearer installation"))
+    }
+
+    #[tokio::test]
+    async fn both_hosts_report_github_inventory_limits() -> TestResult {
+        let server = MockServer::start().await;
+        for adapter in hosts(&server).await? {
+            assert_eq!(adapter.provider(), "github");
+            for (count, capped) in [(2999, false), (3000, true), (3001, true)] {
+                assert_eq!(adapter.issue_comments_may_be_capped(count).await, capped);
+                assert_eq!(adapter.file_list_may_be_capped(count).await, capped);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn both_hosts_read_changed_files_and_content_at_the_requested_revision() -> TestResult {
+        let server = MockServer::start().await;
+        repository_request("GET", "/pulls/7/files")
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"filename":"lib.rs","status":"modified"}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        repository_request("GET", "/contents/lib.rs")
+            .and(query_param("ref", "head"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fn main() {}"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        for adapter in hosts(&server).await? {
+            let files = adapter.list_changed_files("owner", "repo", 7).await?;
+            assert_eq!(
+                files.first().map(|file| file.filename.as_str()),
+                Some("lib.rs")
+            );
+            assert_eq!(
+                adapter
+                    .get_file_content("owner", "repo", "lib.rs", "head")
+                    .await?
+                    .as_deref(),
+                Some("fn main() {}")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn both_hosts_read_and_post_conversation_comments() -> TestResult {
+        let server = MockServer::start().await;
+        repository_request("GET", "/issues/7/comments")
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"id":25,"body":"check","user":{"login":"alice"}}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        repository_request("POST", "/issues/7/comments")
+            .and(body_json(json!({"body":"checked"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":39})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        for adapter in hosts(&server).await? {
+            let comments = adapter.list_pr_review_comments("owner", "repo", 7).await?;
+            assert_eq!(comments.first().map(|comment| comment.id), Some(25));
+            assert_eq!(
+                adapter
+                    .post_issue_comment("owner", "repo", 7, "checked")
+                    .await?,
+                39
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_reads_reviews_for_display_and_update_and_fetches_inline_comments() -> TestResult {
+        let server = MockServer::start().await;
+        repository_request("GET", "/pulls/7/reviews")
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"id":42,"state":"APPROVED","user":{"login":"alice"}}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        repository_request("GET", "/pulls/7/reviews/42/comments")
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"id":48,"body":"ok","user":{"login":"alice"}}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let app = host(&server).await?;
+        for reviews in [
+            app.list_pull_reviews("owner", "repo", 7).await?,
+            app.list_pull_reviews_for_update("owner", "repo", 7).await?,
+        ] {
+            assert_eq!(reviews.first().map(|review| review.id), Some(42));
+        }
+        let inline = app
+            .list_pull_review_comments("owner", "repo", 7, 42)
+            .await?;
+        assert_eq!(inline.first().map(|comment| comment.id), Some(48));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_fetches_clone_and_compare_inputs() -> TestResult {
+        let server = MockServer::start().await;
+        repository_request("GET", "")
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"clone_url":"https://github.example.com/owner/repo.git"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        repository_request("GET", "/compare/base...head")
+            .and(header("accept", "application/vnd.github.v3.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("+line"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let app = host(&server).await?;
+        assert_eq!(
+            app.clone_url("owner", "repo").await?,
+            "https://x-access-token:installation@github.example.com/owner/repo.git"
+        );
+        assert_eq!(
+            app.get_compare_diff("owner", "repo", "base", "head")
+                .await?,
+            "+line"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_patches_only_requested_metadata() -> TestResult {
+        let server = MockServer::start().await;
+        repository_request("PATCH", "/pulls/7")
+            .and(body_json(json!({"title":"Updated"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        host(&server)
+            .await?
+            .update_pull_request("owner", "repo", 7, Some("Updated"), None)
             .await?;
         Ok(())
     }
