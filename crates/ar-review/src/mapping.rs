@@ -1121,6 +1121,154 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn marker_requires_all_three_fingerprints_to_have_their_exact_widths() {
+        let marker = |id: &str, anchor: &str, text: &str| {
+            parse_marker(&format!(
+                "body\n\n<!-- auto-review:finding v1 id={id} a={anchor} t={text} -->"
+            ))
+            .is_some()
+        };
+        let id = "a".repeat(32);
+        let hash = "b".repeat(12);
+        assert!(marker(&id, &hash, &hash));
+        assert!(!marker("a", &hash, &hash));
+        assert!(!marker(&id, "b", &hash));
+        assert!(!marker(&id, &hash, "c"));
+        assert!(!marker(&id, &hash, "nothexabcdef"));
+    }
+
+    #[test]
+    fn partial_reviews_count_file_duplicates_and_label_only_old_blockers() {
+        let file = finding(ReviewSeverity::Error, 0, None);
+        let mut other = file.clone();
+        other.path = "other.rs".into();
+        let mut removed = finding(ReviewSeverity::Error, 3, None);
+        removed.side = FindingSide::Old;
+        let mut warning = finding(ReviewSeverity::Warning, 4, None);
+        warning.side = FindingSide::Old;
+        let (body, event) = render_partial(
+            &output(
+                "",
+                vec![
+                    file,
+                    other,
+                    removed,
+                    warning,
+                    finding(ReviewSeverity::Error, 5, None),
+                ],
+            ),
+            "Partial",
+        );
+        assert_eq!(event, ReviewEvent::RequestChanges);
+        assert!(body.contains("Duplicate findings removed: 1."));
+        assert!(body.contains("Verified findings (4)"));
+        assert!(body.contains("src/x.rs:3 (old)"));
+        assert_eq!(body.matches("(old)").count(), 1);
+    }
+
+    #[test]
+    fn open_matches_affect_the_decision_but_only_new_rows_count_as_published() {
+        let mut note = finding(ReviewSeverity::Note, 2, None);
+        note.category = FindingCategory::Style;
+        let mut warning = finding(ReviewSeverity::Warning, 3, None);
+        warning.message = "second warning".into();
+        let report = output(
+            "",
+            vec![finding(ReviewSeverity::Warning, 1, None), warning, note],
+        );
+        let labels = Annotations {
+            deduplicated: vec![ReviewSeverity::Error, ReviewSeverity::Note],
+            ..Default::default()
+        };
+        let (request, _, mapped) = map_review_with_evidence(
+            &report,
+            &Posting::new("github", "org/repo", 1, "head", ""),
+            (false, CheckResult::Pass),
+            &labels,
+            &ThreadStatus::default(),
+            Vec::new(),
+            ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
+        );
+        assert!(request
+            .body
+            .contains("Blocking findings: 1. Non-blocking findings: 4. Notes: 2."));
+        let bytes = mapped.section_bytes();
+        let (body, published) = render_body(&report, "", mapped, "", "", "");
+        assert_eq!(bytes, body.len());
+        assert_eq!(
+            (published.errors, published.warnings, published.notes),
+            (0, 2, 1)
+        );
+        assert_eq!(published.category_counts, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn equal_endpoints_and_old_ranges_do_not_request_native_ranges() {
+        let mut old = finding(ReviewSeverity::Error, 3, Some(4));
+        old.side = FindingSide::Old;
+        let report = output(
+            "",
+            vec![
+                finding(ReviewSeverity::Error, 1, Some(1)),
+                old,
+                finding(ReviewSeverity::Error, 0, Some(2)),
+            ],
+        );
+        let request = request_for_head(&report, "head");
+        assert_eq!(request.comments.len(), 2);
+        assert!(!request.body.contains("**Lines 0"));
+        for comment in request.comments {
+            assert_eq!(comment.new_line_end, None);
+            assert_eq!(
+                comment.body.contains("**Lines "),
+                comment.old_position.is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "invalid model evidence should fail the fixture"
+    )]
+    fn evidence_rejects_oversized_notes_and_markup_in_verified_paths() {
+        let mut blocker = finding(ReviewSeverity::Error, 1, None);
+        let [first, second, third]: [u32; 3] = [1, 2, 3];
+        blocker.evidence = serde_json::from_value(serde_json::json!([
+            {"line":second,"path":"src/x.rs","note":"x".repeat(120)},
+            {"line":third,"path":"src/x.rs","note":"y".repeat(121)},
+            {"line":first,"path":"src/<file>.rs","note":"markup"}
+        ]))
+        .expect("valid evidence");
+        let patch="diff --git a/src/x.rs b/src/x.rs\nnew file mode 100644\n@@ -0,0 +1,3 @@\n+a\n+b\n+c\ndiff --git a/src/<file>.rs b/src/<file>.rs\nnew file mode 100644\n@@ -0,0 +1 @@\n+d\n";
+        let request = output_to_review_request(
+            &output("", vec![blocker]),
+            &Posting::new("github", "org/repo", 1, "head", patch),
+        );
+        assert_eq!(request.comments.len(), 1);
+        for comment in request.comments {
+            assert!(comment.body.contains(&"x".repeat(120)));
+            assert!(!comment.body.contains(&"y".repeat(121)));
+            assert!(!comment.body.contains("markup"));
+        }
+    }
+
+    #[test]
+    fn withheld_paths_use_the_last_available_byte_before_the_omission_notice() {
+        let mut notice = String::new();
+        append_withheld_paths(&mut notice, vec!["a".into()]);
+        let omitted = "\n[additional credential-like paths omitted]\n";
+        let remaining = WITHHELD_PATH_NOTICE_MAX_BYTES
+            .saturating_sub(notice.len())
+            .saturating_sub(omitted.len());
+        let path = format!("a{}", "b".repeat(remaining));
+        let mut body = String::new();
+        append_withheld_paths(&mut body, vec![path.clone(), "z".into()]);
+        assert_eq!(body.len(), WITHHELD_PATH_NOTICE_MAX_BYTES);
+        assert!(body.ends_with(&format!("    {path}\n{omitted}")));
+    }
+
     fn request_for_head(out: &ReviewOutput, head: &str) -> CreateReviewRequest {
         let patch = format!(
             "diff --git a/src/x.rs b/src/x.rs\n@@ -0,0 +1,1500 @@\n{}",
