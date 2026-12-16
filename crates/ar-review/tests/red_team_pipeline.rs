@@ -4252,7 +4252,7 @@ fn assert_thread_actions(host: &RecordingHost, addressed: bool) {
 fn assert_addressed_summary(summary: &str, edits: usize) {
     assert!(summary.contains(&format!("{edits} addressed")), "{summary}");
     assert!(
-        summary.contains("### Addressed\n- `src/lib.rs` Original"),
+        summary.contains("### Addressed\n- `src/lib.rs` Original (line 1)"),
         "{summary}"
     );
     for label in [
@@ -4332,7 +4332,7 @@ async fn later_commit_acknowledges_prior_edits_and_preserves_confirmed_reports()
         );
         let label = if edited { "Reappeared" } else { "Still open" };
         assert!(
-            summary.contains(&format!("### {label}\n- `src/lib.rs` Original")),
+            summary.contains(&format!("### {label}\n- `src/lib.rs` Original (line 1)")),
             "{summary}"
         );
         assert!(host.inline_edits.lock().expect("edits").is_empty());
@@ -7219,7 +7219,7 @@ async fn later_commit_acknowledges_one_copy_of_each_new_report() {
         submit_with_history("", vec![candidate.clone(), candidate], fixture, None).await;
     let summary = host.summary();
     assert_eq!(
-        summary.matches("- `src/lib.rs` Original").count(),
+        summary.matches("- `src/lib.rs` Original (line 1)").count(),
         1,
         "{summary}"
     );
@@ -7378,7 +7378,7 @@ async fn later_commit_acknowledges_reappearance_after_reopening() {
     let (host, _, _, _) = submit_with_history("", vec![candidate], fixture, Some(&store)).await;
     assert!(host
         .summary()
-        .contains("### Reappeared\n- `src/lib.rs` Original"));
+        .contains("### Reappeared\n- `src/lib.rs` Original (line 1)"));
     assert!(host.inline_edits.lock().expect("edits").is_empty());
 }
 
