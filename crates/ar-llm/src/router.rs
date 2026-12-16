@@ -400,6 +400,58 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn review_prices_charge_embedding_rates_only_when_available_and_applicable() {
+        const STANDARD: f64 = 2.0;
+        const EMBEDDING: f64 = 2.5;
+        let prices = serde_json::from_str(
+            r#"{"shared":{"input":2,"output":4,"embedding":3},"legacy":{"input":2,"output":4}}"#,
+        )
+        .unwrap();
+        let review = Router::new()
+            .with_review_defaults(prices, Some(REVIEW_LIMIT), None, 0.5)
+            .for_review(None, None);
+        let estimate = |tier, model| {
+            review
+                .prices()
+                .estimate_call_usd(tier, "", model, 500_000, 250_000)
+        };
+        assert_eq!(estimate(ModelTier::Embedding, "shared"), Some(EMBEDDING));
+        assert_eq!(estimate(ModelTier::Reasoning, "shared"), Some(STANDARD));
+        assert_eq!(estimate(ModelTier::Embedding, "legacy"), Some(STANDARD));
+    }
+
+    #[tokio::test]
+    async fn penny_charges_reach_the_soft_and_hard_dollar_limits() {
+        use crate::testing::ScriptedProvider;
+        const DOLLAR: f64 = 1.0;
+        const CENTS_PER_DOLLAR: usize = 100;
+        let prices = serde_json::from_str(r#"{"completion-model":{"input":1}}"#).unwrap();
+        let provider = ScriptedProvider::with_responses(iter::repeat_n(
+            CompleteResponse {
+                content: "ok".into(),
+                input_tokens: 10_000,
+                output_tokens: 0,
+            },
+            CENTS_PER_DOLLAR,
+        ));
+        let review = Router::new()
+            .with(ModelTier::Cheap, Arc::new(provider))
+            .with_review_defaults(prices, Some(DOLLAR), None, 0.5)
+            .for_review(None, None);
+        for cents in 0..CENTS_PER_DOLLAR {
+            assert_eq!(review.soft_exhausted(), cents >= 50, "after {cents} cents");
+            review.complete(ModelTier::Cheap, req()).await.unwrap();
+        }
+        assert!(matches!(
+            review.budget_error(),
+            Some(Error::BudgetExceeded {
+                cap_usd: Some(DOLLAR),
+                spent_usd: DOLLAR
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn accumulated_decimal_charges_reach_the_dollar_limit() {
         const CAP: f64 = 0.07;
