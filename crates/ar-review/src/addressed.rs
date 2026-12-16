@@ -595,6 +595,88 @@ mod tests {
     }
 
     #[test]
+    fn compare_coverage_requires_matching_paths_sources_and_edit_counts() {
+        use ar_forge::ChangedFile;
+        use core::slice::from_ref;
+
+        let diff = "diff --git a/old b/p\nrename from old\nrename to p\n@@ -1 +1,2 @@\n-before\n+after\n+extra\n";
+        let entry = ChangedFile {
+            filename: "p".into(),
+            previous_filename: Some("old".into()),
+            status: "renamed".into(),
+            additions: Some(2),
+            deletions: Some(1),
+            changes: 3,
+            patch: None,
+        };
+        assert!(compare_files(diff, Some(from_ref(&entry))).complete);
+        assert!(!compare_files(diff, Some(&[])).complete);
+        for mismatch in [
+            ChangedFile {
+                filename: "other".into(),
+                ..entry.clone()
+            },
+            ChangedFile {
+                previous_filename: Some("other".into()),
+                ..entry.clone()
+            },
+            ChangedFile {
+                status: "copied".into(),
+                ..entry.clone()
+            },
+            ChangedFile {
+                additions: None,
+                ..entry.clone()
+            },
+            ChangedFile {
+                deletions: Some(0),
+                ..entry
+            },
+        ] {
+            let evidence = compare_files(diff, Some(from_ref(&mismatch)));
+            assert!(!evidence.complete, "{mismatch:?}");
+            assert_eq!(distant_region(&evidence), Some(Region::Touched));
+        }
+    }
+
+    #[test]
+    fn an_empty_comparison_and_an_unreadable_response_are_distinct() {
+        assert!(compare_files("", None).complete);
+        assert!(!compare_files("unavailable", None).complete);
+    }
+
+    #[test]
+    fn ordinary_text_changes_touch_file_findings_but_preserve_distant_lines() {
+        for headers in ["", "old mode 100644\nnew mode 100755\n"] {
+            let evidence = compare_section(&format!("{headers}@@ -1 +1 @@\n-before\n+after"));
+            assert_eq!(distant_region(&evidence), Some(Region::Untouched));
+            assert_eq!(
+                evidence
+                    .files
+                    .get("p")
+                    .map(|file| region_touched(file, 0, None, 0)),
+                Some(Region::Touched)
+            );
+        }
+    }
+
+    #[test]
+    fn a_deletion_supersedes_a_rename_source_but_not_a_replacement() {
+        let rename = "diff --git a/p b/q\nsimilarity index 100%\nrename from p\nrename to q\n";
+        let delete = "diff --git a/p b/p\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-old\n";
+        let add = "diff --git a/p b/p\nnew file mode 120000\n@@ -0,0 +1 @@\n+target\n";
+        for (diff, expected) in [
+            (format!("{rename}{delete}"), Region::FileDeleted),
+            (format!("{delete}{add}"), Region::Touched),
+            (format!("{add}{delete}"), Region::Touched),
+        ] {
+            let evidence = compare_files(&diff, None);
+            assert!(evidence.complete);
+            assert_eq!(distant_region(&evidence), Some(expected), "{diff}");
+        }
+    }
+
+    #[test]
     fn empty_file_operations_need_a_matching_git_blob_pair() {
         for (mode, pair, expected) in [
             ("new", "0000000..e69de29", Region::Touched),
