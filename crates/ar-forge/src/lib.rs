@@ -268,8 +268,12 @@ pub trait ReviewHost: Send + Sync {
     /// Review features this host supports. The default reports none, so a
     /// host that cannot tell gets the plain-comment fallback.
     #[inline]
+    #[expect(
+        clippy::default_trait_access,
+        reason = "the return type fixes this conservative default, and spelling it again generates an equivalent Default::default() mutation in the scheduled sweep"
+    )]
     async fn capabilities(&self) -> HostCapabilities {
-        HostCapabilities::default()
+        Default::default()
     }
 
     #[inline]
@@ -1146,6 +1150,133 @@ mod tests {
             _body: Option<&str>,
         ) -> Result<(), HostError> {
             Err(HostError::new("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn default_host_reports_provider_and_inventory_assumptions() {
+        let host: &dyn ReviewHost = &RequiredOnlyHost;
+        assert_eq!(host.provider(), "forgejo");
+        assert!(!host.file_list_may_be_capped(3000).await);
+        assert!(!host.issue_comments_may_be_capped(100).await);
+        assert_eq!(
+            host.quoted_comment_id(
+                "o",
+                "r",
+                7,
+                "https://forge.example/o/r/pulls/7#issuecomment-42"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a successful host response would violate this contract"
+    )]
+    async fn unavailable_operations_never_report_success_or_an_empty_inventory() {
+        let host = MinimalHost::default();
+        let thread = OwnedReviewThread::new("42".into(), "lib.rs".into(), "finding".into(), vec![]);
+        host.clone_url("o", "r")
+            .await
+            .expect_err("unsupported host operation");
+        host.get_file_content("o", "r", "lib.rs", "head")
+            .await
+            .expect_err("unsupported host operation");
+        host.get_repository_id("o", "r")
+            .await
+            .expect_err("unsupported host operation");
+        host.post_issue_comment("o", "r", 7, "message")
+            .await
+            .expect_err("unsupported host operation");
+        host.dismiss_review("o", "r", 7, 11, "fixed")
+            .await
+            .expect_err("unsupported host operation");
+        host.reply_to_review_comment("o", "r", 7, 42, "fixed")
+            .await
+            .expect_err("unsupported host operation");
+        host.resolve_review_thread("o", "r", 7, 42, Some(11))
+            .await
+            .expect_err("unsupported host operation");
+        host.resolve_owned_review_thread("o", "r", 7, &thread)
+            .await
+            .expect_err("unsupported host operation");
+        host.unresolved_owned_review_threads("o", "r", 7)
+            .await
+            .expect_err("unsupported host operation");
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a successful host response would violate this contract"
+    )]
+    async fn update_inventory_propagates_a_failed_review_listing() {
+        let host = MinimalHost::default();
+        host.list_pull_reviews_for_update("o", "r", 7)
+            .await
+            .expect_err("failed review listing");
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn review_rejection_and_dismissal_refusal_require_distinct_confirmations() {
+        for (error, refused, rejected) in [
+            (HostError::new("timeout"), false, false),
+            (
+                HostError::review_response_error(504, "timeout"),
+                false,
+                false,
+            ),
+            (HostError::review_response_error(403, "denied"), false, true),
+            (HostError::refused_dismissal("denied"), true, false),
+        ] {
+            assert_eq!(error.dismissal_refused(), refused, "{error}");
+            assert_eq!(error.review_rejected(), rejected, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_a_valid_addressed_edit_recovers_the_original_blocker() {
+        let original = "\u{1f534} **Error:** misplaced guard";
+        assert!(OwnedReviewThread::is_blocker(original));
+        for sha in ["a", "deadBEEF", "", "123456789", "not-hex"] {
+            let edit = format!("\u{2705} **Addressed in {sha}**\n\n{original}");
+            let valid = matches!(sha, "a" | "deadBEEF");
+            assert_eq!(
+                OwnedReviewThread::addressed_finding(&edit),
+                valid.then_some(original),
+                "{sha}"
+            );
+            assert_eq!(OwnedReviewThread::is_blocker(&edit), valid, "{sha}");
+        }
+    }
+
+    #[test]
+    fn findings_keep_root_and_additional_blockers_in_order_without_replies() {
+        let mut thread = OwnedReviewThread::new(
+            "42".into(),
+            "lib.rs".into(),
+            "root".into(),
+            vec!["reply".into()],
+        );
+        thread.additional_findings = vec!["second".into(), "third".into()];
+        assert!(thread.findings().eq(["root", "second", "third"]));
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "both reaction payloads must decode")]
+    fn reactions_distinguish_named_and_deleted_users() {
+        for (user, login) in [
+            (serde_json::json!({"login":"alice"}), "alice"),
+            (serde_json::Value::Null, ""),
+        ] {
+            let reaction: Reaction =
+                serde_json::from_value(serde_json::json!({"content":"+1","user":user}))
+                    .expect("reaction");
+            assert_eq!(reaction.user_login, login);
         }
     }
 
