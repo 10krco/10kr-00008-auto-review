@@ -316,4 +316,57 @@ mod tests {
             assert_eq!(budget.remaining, Some(0));
         }
     }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "each value should fit its exact budget")]
+    fn preflight_charges_tags_collections_and_scalar_spellings() {
+        for (yaml, cost) in [
+            ("!tag [abc]", 4 * 16 + 3 + 3),
+            ("{x: -1}", 3 * 16 + 1 + 5),
+            ("1.25", 16 + 5),
+            ("123456", 16 + 6),
+        ] {
+            let mut budget = ExpansionBudget {
+                numeric_bytes: numeric_spelling_bound(yaml),
+                remaining: Some(cost),
+            };
+            budget
+                .deserialize(serde_yaml::Deserializer::from_str(yaml))
+                .expect("exact budget");
+            assert_eq!(budget.remaining, Some(0), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn preflight_describes_the_expected_input_for_unsupported_values() {
+        use serde::de::value::Error as ValueError;
+        let mut budget = ExpansionBudget {
+            numeric_bytes: 5,
+            remaining: Some(16),
+        };
+        let result = budget.visit_bytes::<ValueError>(b"raw");
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("expected a YAML value"))
+        );
+    }
+
+    #[test]
+    fn unknown_keys_fit_the_per_key_and_total_display_limits() {
+        let full = "x".repeat(160);
+        let mut body = String::new();
+        append_unknown_keys(&mut body, &[full.clone(), format!("{full}z")]);
+        assert_eq!(
+            body,
+            format!("Unknown keys:\n\n      \"{full}\"\n      \"{full}…\"\n")
+        );
+
+        // Twelve lines of 119 bytes plus indentation, quotes and newline fill 1536 bytes.
+        let mut keys = vec!["a".repeat(119); 12];
+        keys.push("overflow".into());
+        body.clear();
+        append_unknown_keys(&mut body, &keys);
+        assert_eq!(body.matches("      \"").count(), 12);
+        assert!(!body.contains("overflow"));
+        assert!(body.contains("Additional unknown keys omitted"));
+    }
 }
