@@ -2044,6 +2044,8 @@ fn incomplete_review_status(
 mod tests {
     #[path = "native_eof.rs"]
     mod native_eof;
+    #[path = "readiness.rs"]
+    mod readiness;
 
     use super::*;
 
