@@ -531,13 +531,151 @@ pub(super) async fn bot_review_state(
 )]
 mod tests {
     use super::{clear_stale_change_request, latest_bot_review_state, Cleared};
+    use super::{
+        effective_bot_review, latest_bot_recommendation, ready_verdict, submission_baseline,
+        RecordedRecommendation, CHAT_APPROVAL_RECEIPT,
+    };
+    use ar_forge::{PullRequestSummary, PullReviewSummary};
     use ar_forgejo::Client;
+    use core::slice;
     use serde_json::{json, Value};
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const REVIEWS: &str = "/api/v1/repos/o/r/pulls/7/reviews";
     const SHA: &str = "abc123";
+
+    #[expect(clippy::expect_used, reason = "valid review fixture")]
+    fn decision(id: u64, state: &str, body: &str) -> PullReviewSummary {
+        serde_json::from_value(
+            json!({"id":id,"user":{"login":"bot"},"commit_id":SHA,"state":state,"body":body}),
+        )
+        .expect("review")
+    }
+
+    #[expect(clippy::expect_used, reason = "valid pull request fixture")]
+    fn pull() -> PullRequestSummary {
+        serde_json::from_value(json!({"number":7,"title":"fix","head":{"ref":"branch","sha":SHA},"base":{"ref":"main","sha":"base"}})).expect("pull")
+    }
+
+    #[test]
+    fn ready_requires_matching_metadata_and_identified_reviewers_and_refs() {
+        let mut pr = pull();
+        let body = format!(
+            "Merge recommendation: {}",
+            ready_verdict("main", "base", "fix", "")
+        );
+        let mut entry = decision(1, "COMMENT", &body);
+        let check = |review: &PullReviewSummary, login: &str, request: &PullRequestSummary| {
+            latest_bot_recommendation(slice::from_ref(review), login, request)
+        };
+        assert_eq!(
+            check(&entry, "bot", &pr),
+            Some(RecordedRecommendation::Ready(1))
+        );
+        entry.user.login.clear();
+        assert_eq!(check(&entry, "", &pr), None);
+        entry.user.login = "bot".into();
+        entry.state = "REQUEST_CHANGES".into();
+        assert_eq!(check(&entry, "bot", &pr), None);
+        entry.state = "APPROVED".into();
+        pr.title = "changed".into();
+        assert_eq!(check(&entry, "bot", &pr), None);
+        pr.title = "fix".into();
+        pr.head.sha.clear();
+        entry.commit_id = Some(String::new());
+        assert_eq!(check(&entry, "bot", &pr), None);
+    }
+
+    #[test]
+    fn live_chat_receipt_preserves_a_recommendation_until_dismissed() {
+        let verdict = "Changes requested \u{2014} broken build";
+        let prior = decision(
+            1,
+            "REQUEST_CHANGES",
+            &format!("Merge recommendation: {verdict}"),
+        );
+        let receipt = decision(2, "APPROVED", CHAT_APPROVAL_RECEIPT);
+        let mut entries = [prior, receipt];
+        let check =
+            |reviews: &[PullReviewSummary]| latest_bot_recommendation(reviews, "bot", &pull());
+        let declined = Some(RecordedRecommendation::Declined(verdict.into()));
+        assert_eq!(check(&entries), declined);
+        entries[1].dismissed = true;
+        entries[1].body = format!("Merge recommendation: {verdict}");
+        assert_eq!(check(&entries), None);
+        entries[1].dismissed = false;
+        entries[1].body = "Merge recommendation: Unknown".into();
+        assert_eq!(check(&entries), None);
+        entries[1].user.login = "other".into();
+        assert_eq!(check(&entries), declined);
+        entries[1].user.login = "bot".into();
+        entries[1].commit_id = None;
+        assert_eq!(check(&entries), None);
+    }
+
+    #[test]
+    fn only_generated_counts_and_headers_can_precede_a_decline() {
+        let header = "**Review** \u{2014} Blocking findings: 1.";
+        for (prefix, accepted) in [
+            (
+                format!("{header}\n\n2 previously reported findings still open"),
+                true,
+            ),
+            (
+                format!("{header}\n\n previously reported findings still open"),
+                false,
+            ),
+            (
+                format!("{header}\n\nmany previously reported findings still open"),
+                false,
+            ),
+            ("**Comment**".into(), false),
+            (format!("quoted {header}"), false),
+        ] {
+            let review = decision(
+                1,
+                "COMMENT",
+                &format!(
+                    "{prefix}\n\nMerge recommendation: Needs human review \u{2014} incomplete"
+                ),
+            );
+            assert_eq!(
+                latest_bot_recommendation(&[review], "bot", &pull()).is_some(),
+                accepted,
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_requires_a_newer_comment_and_a_current_approval() {
+        let dismissed = decision(1, "DISMISSED", "");
+        let same = decision(1, "COMMENT", "");
+        assert!(submission_baseline(&[dismissed, same], "bot").is_none());
+        let unknown = decision(2, "COMMENT", "Merge recommendation: Unknown");
+        assert!(
+            effective_bot_review(&[unknown], "bot", SHA, "Merge recommendation: Ready").is_none()
+        );
+        let approval = decision(3, "APPROVED", "");
+        assert!(effective_bot_review(&[approval], "bot", "later", "").is_none());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture has one bot decision")]
+    async fn clearing_approval_reads_notes_only_up_to_the_advisory_count() {
+        for (notes, expected) in [(2, 2), (3, 0)] {
+            let body=format!("**This approval only clears the earlier change request**\n\nNon-blocking findings: 2. Notes: {notes}.");
+            let (_server, client) =
+                fixture(json!([{"id":5,"user":{"login":"bot"},"state":"APPROVED","body":body}]))
+                    .await;
+            let state = latest_bot_review_state(&client, "o", "r", 7, "bot")
+                .await
+                .expect("read")
+                .expect("review");
+            assert_eq!((state.advisory, state.notes), (2, expected));
+        }
+    }
 
     #[expect(
         clippy::expect_used,
