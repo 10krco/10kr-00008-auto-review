@@ -2330,6 +2330,122 @@ fn review_outcome(
 
 #[cfg(test)]
 mod tests {
+    mod diagnostics {
+        use super::{
+            apply_severity_floor, drop_findings_outside_changed_paths, log_review_target,
+            output_with_paths, prepare_diffs, test_base_ref, thread_args, FakeReviewHost, GlobSet,
+            ReviewSeverity, Router, DEFAULT_MAX_DIFF_BYTES,
+        };
+        use alloc::collections::BTreeMap;
+        use alloc::sync::Arc;
+        use core::fmt::Debug;
+        use std::sync::{Mutex, PoisonError};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{subscriber::with_default, Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct Fields(BTreeMap<String, String>);
+
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+
+        #[derive(Default, Clone)]
+        struct Capture(Arc<Mutex<Vec<(Level, Fields)>>>);
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn enter(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((*event.metadata().level(), fields));
+            }
+            fn exit(&self, _: &Id) {}
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+        }
+
+        fn assert_events(action: impl FnOnce(), field: &str, expected: &[(Level, &str)]) {
+            let capture = Capture::default();
+            with_default(capture.clone(), action);
+            let events = capture.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let actual: Vec<_> = events
+                .iter()
+                .filter_map(|entry| entry.1 .0.get(field).map(|value| (entry.0, value.as_str())))
+                .collect();
+            assert_eq!(actual, expected, "{field}");
+        }
+
+        #[test]
+        fn diagnostics_report_only_filters_that_remove_findings() {
+            let mut output = output_with_paths(&["keep.rs", "other.rs", "absent.rs"]);
+            let changed = ["keep.rs".to_owned()];
+            assert_events(
+                || {
+                    assert_eq!(
+                        drop_findings_outside_changed_paths(&mut output, &changed),
+                        2
+                    );
+                    assert_eq!(
+                        drop_findings_outside_changed_paths(&mut output, &changed),
+                        0
+                    );
+                    apply_severity_floor(&mut output, ReviewSeverity::Error);
+                    apply_severity_floor(&mut output, ReviewSeverity::Error);
+                },
+                "dropped",
+                &[(Level::WARN, "2"), (Level::INFO, "1")],
+            );
+        }
+
+        #[test]
+        fn diagnostics_report_diff_size_only_when_shortened() {
+            let ignored = GlobSet::empty();
+            let huge = format!(
+                "diff --git a/a b/a\n+{}\n",
+                "x".repeat(DEFAULT_MAX_DIFF_BYTES)
+            );
+            let size = huge.len().to_string();
+            assert_events(
+                || {
+                    let _small = prepare_diffs("diff --git a/a b/a\n+ok\n", None, &ignored);
+                    let _large = prepare_diffs(&huge, None, &ignored);
+                },
+                "original",
+                &[(Level::INFO, &size)],
+            );
+        }
+
+        #[test]
+        fn diagnostics_identify_the_review_base() {
+            let host = FakeReviewHost::default();
+            let llm = Router::new();
+            let (base, ignored, context) = (
+                test_base_ref(),
+                GlobSet::empty(),
+                crate::ReviewContext::default(),
+            );
+            let args = thread_args(&host, &llm, "head", &base, &ignored, &context);
+            assert_events(
+                || log_review_target(&args),
+                "base_sha",
+                &[(Level::DEBUG, &base.sha)],
+            );
+        }
+    }
+
     use super::*;
     use crate::ReviewHost;
     use alloc::sync::Arc;
