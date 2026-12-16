@@ -796,3 +796,34 @@ pub fn review_installation_token_request(repo: &str) -> InstallationTokenRequest
         .with_permission("pull_requests", Permission::Write)
         .with_permission("statuses", Permission::Write)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{AppReviewHost, Client, Error, STATUS_WRITE_STRIPES};
+    use core::future::ready;
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "propagate client setup errors and assert lock behavior"
+    )]
+    async fn status_locks_share_case_aliases_without_serializing_every_commit() -> Result<(), Error>
+    {
+        let host = AppReviewHost::new(Client::new("https://example.invalid", "unused")?);
+        let _held = host.lock_status("Owner", "Repo", "ABC").await;
+        let available = async |sha: &str| {
+            tokio::select! {
+                biased;
+                _guard = host.lock_status("owner", "repo", sha) => true,
+                () = ready(()) => false,
+            }
+        };
+        assert!(!available("abc").await);
+        let mut independent = false;
+        for index in 0..STATUS_WRITE_STRIPES {
+            independent |= available(&format!("{index:x}")).await;
+        }
+        assert!(independent, "all commits share one status lock");
+        Ok(())
+    }
+}

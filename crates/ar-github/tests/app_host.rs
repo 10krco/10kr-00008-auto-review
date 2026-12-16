@@ -231,3 +231,167 @@ async fn app_review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "request errors propagate with ?, assertions report unexpected status ownership"
+)]
+#[expect(clippy::default_numeric_fallback, reason = "untyped JSON fixture IDs")]
+mod statuses {
+    use super::{app_client, TestResult};
+    use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
+    use ar_github::{AppReviewHost, ReviewWaitEnd};
+    use serde_json::{json, Value};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CANCELED: &str = "auto_review watch canceled; no review ran";
+    const TIMED_OUT: &str = "auto_review watch timed out; use the re-review command to retry";
+
+    async fn host(server: &MockServer) -> TestResult<AppReviewHost> {
+        Mock::given(method("POST"))
+            .and(path("/app/installations/77/access_tokens"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(
+                    json!({"token":"installation","expires_at":"2099-01-01T00:00:00Z"}),
+                ),
+            )
+            .mount(server)
+            .await;
+        let host = AppReviewHost::new(app_client(&server.uri())?);
+        host.remember_installation("owner", "repo", 77).await;
+        Ok(host)
+    }
+
+    async fn history(server: &MockServer, page: &str, statuses: Value) {
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/statuses"))
+            .and(query_param("page", page))
+            .and(query_param("per_page", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(statuses))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn expect_write(server: &MockServer, state: &str, description: &str) {
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/statuses/head"))
+            .and(header("authorization", "Bearer installation"))
+            .and(body_json(
+                json!({"state":state,"context":"auto_review","description":description}),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":91})))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn prior(state: &str, description: &str, login: &str) -> Value {
+        json!({"context":"AUTO_REVIEW","id":71,"state":state,"description":description,"creator":{"login":login}})
+    }
+
+    #[tokio::test]
+    async fn starts_wait_only_when_absent_or_after_own_ended_watch() -> TestResult {
+        for statuses in [
+            json!([]),
+            json!([prior("error", CANCELED, "BOT")]),
+            json!([prior("error", TIMED_OUT, "bot")]),
+        ] {
+            let server = MockServer::start().await;
+            history(&server, "1", statuses).await;
+            expect_write(&server, "pending", "auto_review waiting for CI").await;
+            assert_eq!(
+                host(&server)
+                    .await?
+                    .update_review_wait_status("owner", "repo", "head", "bot", None)
+                    .await?,
+                Some(91)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leaves_unrelated_status_or_newer_watch_untouched() -> TestResult {
+        for (latest, end) in [
+            (prior("error", CANCELED, "other"), None),
+            (prior("success", CANCELED, "bot"), None),
+            (prior("error", "review failed", "bot"), None),
+            (
+                prior("pending", "waiting", "bot"),
+                Some((70, ReviewWaitEnd::Canceled)),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            history(
+                &server,
+                "1",
+                json!([latest, prior("error", TIMED_OUT, "bot")]),
+            )
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/repos/owner/repo/statuses/head"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                host(&server)
+                    .await?
+                    .update_review_wait_status("owner", "repo", "head", "bot", end)
+                    .await?,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ends_matching_wait_on_second_page() -> TestResult {
+        for (reason, description) in [
+            (ReviewWaitEnd::Canceled, CANCELED),
+            (ReviewWaitEnd::TimedOut, TIMED_OUT),
+        ] {
+            let server = MockServer::start().await;
+            history(
+                &server,
+                "1",
+                json!(vec![json!({"context":"ci","state":"success"}); 100]),
+            )
+            .await;
+            history(&server, "2", json!([prior("pending", "waiting", "bot")])).await;
+            expect_write(&server, "error", description).await;
+            assert_eq!(
+                host(&server)
+                    .await?
+                    .update_review_wait_status("owner", "repo", "head", "bot", Some((71, reason)))
+                    .await?,
+                Some(91)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_host_posts_completed_status() -> TestResult {
+        let server = MockServer::start().await;
+        expect_write(&server, "success", "reviewed").await;
+        host(&server)
+            .await?
+            .post_commit_status(
+                "owner",
+                "repo",
+                "head",
+                &CommitStatus {
+                    context: "auto_review".into(),
+                    description: "reviewed".into(),
+                    state: CommitStatusState::Success,
+                    target_url: String::new(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
