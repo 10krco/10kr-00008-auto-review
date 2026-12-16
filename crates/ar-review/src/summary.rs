@@ -210,7 +210,7 @@ pub(crate) fn bounded(
     }
     let budget = limit.saturating_sub(NOTE.len());
     let mut close = "";
-    let visible = if start < budget && budget < start.saturating_add(sections) {
+    let visible = if (start..start.saturating_add(sections)).contains(&budget) {
         let available = budget.saturating_sub(start);
         let end = ends
             .take_while(|end| {
@@ -492,6 +492,98 @@ mod tests {
     use crate::outstanding::recommendation_paragraph;
 
     #[test]
+    fn disclosure_shows_individual_choices_and_complete_applied_rows() {
+        use ar_prompts::GuidelineStatus;
+        let mut report = super::Guidance::default();
+        let settings = super::ReviewSettings::default();
+        assert!(report
+            .disclosure("standard", &settings, 1, &[])
+            .contains("patterns: 1"));
+        assert!(report
+            .disclosure("standard", &settings, 0, &[7])
+            .contains("Learning IDs: 7"));
+        report.record(
+            &"x".repeat(2048),
+            "base",
+            "general",
+            12,
+            GuidelineStatus::Applied,
+        );
+        let body = report.disclosure("standard", &settings, 0, &[]);
+        assert!(body.contains("| 12 | applied |"));
+        assert!(!body.contains("sources omitted"));
+    }
+
+    #[test]
+    fn truncation_closes_only_visible_overflow_rows() {
+        const HEADER: &str = "Review";
+        const FIRST: &str = "<details>\n- first\n";
+        const MORE: &str = "- second finding\n";
+        const CLOSE: &str = "\n</details>";
+        let rows = format!("{FIRST}{MORE}{CLOSE}");
+        let first = FIRST.len();
+        let second = first.saturating_add(MORE.len());
+        for (budget, kept, end) in [
+            (0, "", 0),
+            (1, "", 0),
+            (first, "", 0),
+            (first.saturating_add(CLOSE.len()), FIRST, first),
+            (rows.len(), rows.as_str(), rows.len()),
+        ] {
+            let mut body = format!("{HEADER}{rows}{}", "history".repeat(10));
+            let visible = super::bounded(
+                &mut body,
+                HEADER
+                    .len()
+                    .saturating_add(budget)
+                    .saturating_add(super::NOTE.len()),
+                HEADER.len(),
+                rows.len(),
+                rows.len(),
+                [first, second].into_iter(),
+            );
+            assert_eq!(visible, HEADER.len().saturating_add(end));
+            let close = if kept == FIRST { CLOSE } else { "" };
+            assert_eq!(body, format!("{HEADER}{kept}{close}{}", super::NOTE));
+        }
+    }
+
+    #[test]
+    fn file_table_accepts_exact_header_and_row_budgets() {
+        let file = super::ChangedFile {
+            filename: "a.rs".into(),
+            status: "added".into(),
+            additions: Some(1),
+            deletions: Some(0),
+            changes: 1,
+            patch: None,
+            previous_filename: None,
+        };
+        let header = Header {
+            custom: CheckResult::Pass,
+            disclosure: "",
+            guidance: String::new(),
+            files: vec![&file],
+            inventory: Inventory::Complete,
+            decision: Decision::WouldApprove,
+            metadata: false,
+            mode: Mode::Shadow,
+            profile: "standard",
+            suppressed: &Suppressed::default(),
+            verdict: "Ready",
+        };
+        let table = |bytes| super::file_table(&header, &Counts::default(), bytes);
+        let title="\n\n<details><summary>Changed files (1)</summary>\n\n| File | Status | +/- | Findings |\n| --- | --- | ---: | ---: |\n";
+        let row = "| `a.rs` | added | +1/-0 | 0 |\n";
+        let partial = format!("{title}\n+1 more\n\n</details>");
+        let limit = partial.len().saturating_add(row.len());
+        assert_eq!(table(partial.len().saturating_sub(1)), "");
+        assert_eq!(table(partial.len()), partial);
+        assert_eq!(table(limit.saturating_sub(1)), partial);
+        assert_eq!(table(limit), format!("{title}{row}\n</details>"));
+    }
+
+    #[test]
     fn guidelines_applied_bounds_complete_rows_and_reports_settings() {
         use ar_prompts::GuidelineStatus;
         let mut report = super::Guidance::default();
@@ -531,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_header_preserves_notice_and_footer_in_both_bodies() {
+    fn both_bodies_keep_guidance_when_it_fits_and_notice_when_truncated() {
         let header = Header {
             custom: CheckResult::Pass,
             disclosure: "",
@@ -568,6 +660,26 @@ mod tests {
             assert!(body.len() <= super::REVIEW_BODY_MAX_BYTES);
             assert!(body.ends_with("\n\n[review body truncated]\ncost"));
         }
+        let mut small = Header {
+            guidance: "guidance details".into(),
+            verdict: "Changes requested",
+            ..header
+        };
+        let (short_summary, short_fallback, _) = super::render(
+            &output,
+            &small,
+            "",
+            super::MappedFindings::default(),
+            "",
+            "",
+        );
+        assert!(short_summary.contains("guidance details"));
+        assert!(short_fallback.contains("guidance details"));
+        assert!(short_fallback.contains("<!-- Changes requested -->"));
+        small.decision = Decision::ClearedStale;
+        assert!(
+            preamble(&Counts::default(), &small).contains("only clears the earlier change request")
+        );
     }
 
     #[test]

@@ -3736,6 +3736,54 @@ async fn persistent_summary_serializes_after_ownership_check() {
 #[expect(
     clippy::tests_outside_test_module,
     clippy::expect_used,
+    reason = "scripted review and summary inventory"
+)]
+async fn summary_confirmation_checks_the_link_and_requires_a_matching_verdict() {
+    use ar_review::pipeline::summary_confirms_ready;
+    const READY: &str = "Merge recommendation: Ready";
+    const FIRST: u64 = 1;
+    for (review, summary, id, confirmed) in [
+        (READY, READY, FIRST, true),
+        (READY, READY, 2, false),
+        (READY, "Merge recommendation: Withdrawn", 1, false),
+        ("unknown", "unknown", 1, false),
+    ] {
+        let host = RecordingHost::default();
+        host.issue_comments
+            .lock()
+            .expect("posts")
+            .push(format!("<!-- auto-review:summary v1 -->\n\n{summary}"));
+        let entry=serde_json::from_value(serde_json::json!({"id":id,"body":format!("{review}\n\n[Review summary](#issuecomment-{id})")})).expect("review");
+        assert_eq!(
+            summary_confirms_ready(&host, "owner", "repo", 7, "bot", &entry).await,
+            confirmed
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect standalone advisory receipt"
+)]
+async fn summary_fallback_retains_advisory_counts() {
+    const LINE: u32 = 1;
+    let fixture = RecordingHost {
+        cap: Some(0),
+        ..Default::default()
+    };
+    let warning = serde_json::json!({"path":"src/lib.rs","line_start":LINE,"severity":"warning","category":"correctness","message":"handle missing rows"});
+    let (host, _, _, _) = submit_to(fixture, "", vec![warning]).await;
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    let body = &reviews.first().expect("review").body;
+    assert!(body.contains("Non-blocking findings: 1."), "{body}");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
     reason = "check fallback review"
 )]
 async fn persistent_summary_incomplete_history_keeps_review_self_contained() {
