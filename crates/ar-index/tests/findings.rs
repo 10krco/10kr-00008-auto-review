@@ -391,12 +391,7 @@ async fn evaluation_head_is_atomic_on_failure() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<dyn Error>> {
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+fn staged_review() -> (ReviewRun, Vec<Finding>) {
     let (mut run, [finding]) = fixture();
     run.findings_posted = 17;
     let findings: Vec<_> = (0..run.findings_posted)
@@ -405,6 +400,16 @@ async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<d
             ..finding.clone()
         })
         .collect();
+    (run, findings)
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<dyn Error>> {
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, findings) = staged_review();
     *fake.pause_after.lock().await = Some(2);
     let replacement = async {
         assert_eq!(store.purge_older_than(11).await?, 1);
@@ -468,6 +473,16 @@ async fn same_head_unknown_preserves_stronger_evidence_and_state() -> Result<(),
         let addressed = updated.first().ok_or("posting")?;
         assert_eq!(addressed.outcome, "addressed");
         assert_eq!(addressed.pr_state_at_eval.as_deref(), Some("closed"));
+
+        evaluation.final_head_sha = "next".into();
+        store
+            .set_outcome_if_current(&key, &evaluation, Some("last"))
+            .await?;
+        let next = store.findings_for_pr(&run.pr).await?;
+        assert_eq!(
+            next.first().ok_or("next")?.pr_state_at_eval.as_deref(),
+            Some("open")
+        );
     }
     Ok(())
 }
@@ -1260,4 +1275,137 @@ fn external_store_can_construct_a_bounded_dismissal_history() {
     assert_eq!(ranked.len(), WINDOW);
     assert_eq!(ranked.first().map(|row| row.0.as_str()), Some("0"));
     assert_eq!(ranked.last().map(|row| row.0.as_str()), Some("4999"));
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn purging_a_staged_upload_prevents_its_writer_from_restarting() -> Result<(), Box<dyn Error>>
+{
+    let fake = Arc::new(dynamo::Fake::default());
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
+    let (run, findings) = staged_review();
+    *fake.pause_after.lock().await = Some(1);
+    let purge = async {
+        assert_eq!(store.purge_older_than(11).await?, 1);
+        Ok::<_, sqlx::Error>(())
+    };
+    let result = fake
+        .interleave(store.record_findings(&run, &findings), purge)
+        .await;
+    assert!(
+        matches!(result, Err(sqlx::Error::Protocol(message)) if message == "run purged during upload")
+    );
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn judgment_budget_counts_distinct_heads_across_retries() -> Result<(), Box<dyn Error>> {
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    assert_eq!(store.recorded_judgment_slots(&run.pr).await?, 0);
+    for (head, allowed) in [("a", true), ("a", false), ("b", true), ("c", false)] {
+        store.begin_evaluation(&run.pr, head, "open").await?;
+        assert_eq!(store.reserve_judgment(&key, head, 2).await?, allowed);
+    }
+    assert_eq!(store.recorded_judgment_slots(&run.pr).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn comment_signals_require_a_bound_current_comment_and_head() -> Result<(), Box<dyn Error>> {
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    let read = || async {
+        store
+            .findings_for_pr(&run.pr)
+            .await?
+            .pop()
+            .ok_or_else(|| sqlx::Error::Protocol("missing posting".into()))
+    };
+    store
+        .set_comment_signals(&read().await?, Some((9, 9)), None)
+        .await?;
+    assert_eq!(read().await?.reactions_positive, 0);
+    store.set_comment_id(&key, 41).await?;
+    let old = read().await?;
+    store.set_comment_id(&key, 42).await?;
+    store.set_comment_signals(&old, Some((8, 8)), None).await?;
+    assert_eq!(read().await?.reactions_positive, 0);
+    let current = read().await?;
+    store
+        .set_comment_signals(&current, Some((3, 1)), Some(true))
+        .await?;
+    store.begin_evaluation(&run.pr, "next", "open").await?;
+    store
+        .set_comment_signals(&current, Some((0, 0)), Some(false))
+        .await?;
+    let row = read().await?;
+    assert_eq!(
+        (
+            row.reactions_positive,
+            row.reactions_negative,
+            row.thread_resolved
+        ),
+        (3, 1, Some(true))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
+async fn delayed_updates_preserve_the_observed_state_for_each_head() -> Result<(), Box<dyn Error>> {
+    let store =
+        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    let evaluation = Evaluation {
+        final_head_sha: "first".into(),
+        outcome: Verdict::NotAddressed,
+        outcome_source: EvaluationSource::Deterministic,
+        outcome_at: 11,
+        outcome_reason: None,
+        pr_state_at_eval: "open".into(),
+    };
+    store.set_outcome(&key, &evaluation).await?;
+    store.begin_evaluation(&run.pr, "first", "closed").await?;
+    store.begin_evaluation(&run.pr, "second", "open").await?;
+    store
+        .record_addressed(&key, EvaluationSource::Deterministic, 12, Some("first"))
+        .await?;
+    let rows = store.findings_for_pr(&run.pr).await?;
+    let prior = rows.first().ok_or("prior")?;
+    assert_eq!(prior.outcome, "not_addressed");
+    assert_eq!(prior.pr_state_at_eval.as_deref(), Some("closed"));
+    store.begin_evaluation(&run.pr, "first", "merged").await?;
+    let merged = store.begin_evaluation(&run.pr, "second", "closed").await?;
+    // Even after a delayed close the merged head owns new reservations.
+    assert!(store.reserve_judgment(&key, "first", 1).await?);
+    assert_eq!(
+        merged.first().ok_or("merged")?.pr_state_at_eval.as_deref(),
+        Some("merged")
+    );
+    Ok(())
 }
