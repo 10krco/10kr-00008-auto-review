@@ -8426,3 +8426,81 @@ async fn attributed_history_matches_the_exact_untitled_blocker() {
         .body
         .contains("Handle -1"));
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the cheap validation request"
+)]
+async fn metadata_validator_requests_a_strict_decision() {
+    let host = RecordingHost {
+        title: Some("Update parser".into()),
+        ..Default::default()
+    };
+    let (_, _, _, verifier) = submit_to(host, RECHECK_POLICY, Vec::new()).await;
+    let requests = verifier.requests();
+    let validation = requests.first().expect("metadata validation");
+    assert!(validation
+        .system
+        .as_deref()
+        .is_some_and(|system| system.contains("PR metadata quality checker")));
+    assert_eq!(validation.temperature, Some(0.0));
+    let fields = ["passed", "rationale", "offending_text"];
+    assert!(matches!(
+        &validation.response_format,
+        Some(ar_llm::ResponseFormat::JsonSchema { name, schema })
+            if name == "PrMetadataValidation"
+                && schema.get("required").and_then(serde_json::Value::as_array)
+                    .is_some_and(|required| fields.iter().all(|field| required.iter().any(|item| item == field)))
+    ));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "observe the posted verdict after a negative model response"
+)]
+async fn metadata_validator_only_overrides_failures_for_recognizable_titles_and_bodies() {
+    let complete = "## Summary\nHandle whitespace\n## Why\nKeep tokens intact";
+    for (title, body, accepted) in [
+        ("Trim tokens", complete, true),
+        ("T tokens", complete, false),
+        ("trim tokens", complete, false),
+        ("fix(parser): trim tokens", complete, true),
+        ("fix(): trim tokens", complete, false),
+        ("fix(parser: trim tokens", complete, false),
+        ("Trim tokens", "## Summary\nHandle whitespace", false),
+        (
+            "Trim tokens",
+            "## Summary\n \n## Why\nKeep tokens intact",
+            false,
+        ),
+        (
+            "Trim tokens",
+            "## Changes\nHandle whitespace\n## Tests\nUnit tests",
+            false,
+        ),
+        ("chore(release): v2.1", "v2.1", true),
+        ("chore(release): v2", "v2", false),
+        ("chore(release): v2.x", "v2.x", false),
+        ("chore(release): v2..1", "v2..1", false),
+    ] {
+        let fixture = RecordingHost {
+            title: Some(title.into()),
+            body: Some(body),
+            verifier_reply: Some(
+                r#"{"passed":false,"rationale":"too terse","offending_text":"title"}"#,
+            ),
+            ..Default::default()
+        };
+        let (host, _, _, _) = submit_to(fixture, RECHECK_POLICY, Vec::new()).await;
+        let posted = host.posted_reviews.into_inner().expect("reviews");
+        assert_eq!(
+            posted.first().expect("posted review").event == ar_forge::ReviewEvent::RequestChanges,
+            !accepted,
+            "{title} {body}"
+        );
+    }
+}

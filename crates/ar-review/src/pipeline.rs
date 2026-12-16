@@ -5514,6 +5514,11 @@ mod tests {
     {
         let title = "chore: release v0.10.0";
         let concrete_release_prepare_body = "Prepare release v0.10.0 from branch release/v0.10.0 using scripts/release prepare. This version bump updates Cargo.toml, Cargo.lock, and CHANGELOG.md with semver-selected release metadata before merge to main.";
+        let artifact_body = "Prepare release v0.10.0 from branch release/v0.10.0. CI builds release PR artifacts for review; final release assets are rebuilt and published only after merge to main.";
+        assert!(has_clearly_acceptable_release_pr_metadata(
+            title,
+            artifact_body
+        ));
         let weak_generic_body = "Prepare release v0.10.0.\n\nCI builds release PR artifacts for review; final release assets are rebuilt and published only after merge to main.";
 
         assert!(
