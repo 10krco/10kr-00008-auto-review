@@ -26,7 +26,7 @@ exclude = ["crates/*/src/**/tests/**/*.rs", "crates/*/src/**/tests.rs", "crates/
 
 [scopes.deployment]
 category = "source"
-include = ["deploy/*-action/action.yml", "deploy/agentcore/Containerfile", "deploy/agentcore/*.{yml,json}", "deploy/grafana/*.json", "deploy/helm/**/*.{yaml,tpl}", "deploy/prometheus/*.yaml", "deploy/systemd/*.service", "deploy/systemd/*.env.example", ".auto_review.example.yaml"]
+include = ["deploy/*-action/action.yml", "deploy/grafana/*.json", "deploy/helm/**/*.{yaml,tpl}", "deploy/prometheus/*.yaml", "deploy/systemd/*.service", "deploy/systemd/*.env.example", ".auto_review.example.yaml"]
 exclude = ["deploy/prometheus/*.test.yaml"]
 
 [scopes.behavior-tests]

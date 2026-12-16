@@ -7,9 +7,6 @@
 extern crate alloc;
 
 pub mod calls;
-pub mod dynamodb_findings;
-mod dynamodb_findings_aws;
-pub mod dynamodb_learnings;
 pub mod embed;
 pub mod findings;
 pub mod learnings;
@@ -35,10 +32,6 @@ pub mod walker;
 )]
 pub use crate::{
     calls::{extract_call_sites_for_path, CallSite},
-    dynamodb_findings::{DynamoDbFindingStore, DynamoDbFindingStoreClient},
-    dynamodb_learnings::{
-        AwsDynamoDbLearningsClient, DynamoDbLearningsClient, DynamoDbLearningsStore,
-    },
     embed::{
         embed_symbols, embed_symbols_with_config, EmbedConfig, EmbedError, EmbeddedSymbol,
         DEFAULT_EMBED_BATCH_SIZE, DEFAULT_EMBED_INPUT_CAP_BYTES,

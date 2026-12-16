@@ -2283,7 +2283,7 @@ fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     Ok(Some(token))
 }
 
-/// Read the operator setting once at gateway or `AgentCore` startup.
+/// Read the operator setting once at gateway startup.
 #[inline]
 #[must_use = "pass the turn limit to the dispatcher"]
 pub fn agentic_generation_turns() -> usize {

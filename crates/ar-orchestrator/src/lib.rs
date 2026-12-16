@@ -9,7 +9,6 @@
 extern crate alloc;
 
 pub mod dispatcher;
-pub mod dynamodb_history;
 mod findings;
 pub mod outcomes;
 mod publication;
@@ -24,7 +23,7 @@ pub mod state;
 )]
 #[expect(
     clippy::pub_use,
-    reason = "ar-agentcore, ar-chat, ar-gateway (startup, webhook, poller, metrics) and ar-cli \
+    reason = "ar-chat, ar-gateway (startup, webhook, poller, metrics) and ar-cli \
               (commands) import these items from the crate root; dropping the re-exports \
               breaks them"
 )]
@@ -32,10 +31,6 @@ pub use crate::{
     dispatcher::{
         run_review_job, InlineDispatcher, JobDispatcher, MetadataRecheckJob, NoOpDispatcher,
         ReviewJob, ReviewObservation, ReviewObserver, SpawningDispatcher,
-    },
-    dynamodb_history::{
-        AwsDynamoDbReviewHistoryClient, DynamoDbReviewHistory, DynamoDbReviewHistoryClient,
-        HistoryEpochSecondsClock, SystemHistoryEpochSecondsClock,
     },
     review_history::{HistoryError, InMemoryReviewHistory, PrKey, ReviewHistory},
     sqlite_history::SqliteReviewHistory,

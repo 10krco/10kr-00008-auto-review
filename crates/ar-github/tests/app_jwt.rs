@@ -6,7 +6,7 @@ use serde_json::Value;
 
 #[expect(
     clippy::needless_raw_strings,
-    reason = "ar-cli's agentcore tests include this file and locate the key by its `r#\"` and `\"#;` delimiters, so the raw-string form is load-bearing"
+    reason = "ar-cli's outcome tests include this file and locate the key by its `r#\"` and `\"#;` delimiters, so the raw-string form is load-bearing"
 )]
 const TEST_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCTj+cMup5fx8o5

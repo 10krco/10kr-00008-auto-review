@@ -14,12 +14,10 @@ forge's API types. It is not
 a multi-tenant SaaS and does not currently target GitLab, Bitbucket, a web
 dashboard, a web-based OAuth installer, or fine-tuned models.
 
-The primary always-on runtime is a gateway service that receives Forgejo and
+The gateway service receives Forgejo and
 GitHub App traffic, handles chat commands, exposes operator endpoints, and
 dispatches semantic review work. One gateway may serve Forgejo, GitHub, or both
-(ADR-0022). The no-dedicated-server runtime path is
-`auto-review agentcore serve`, an AWS Bedrock AgentCore-compatible HTTP surface
-with `/ping` health checks and `/invocations` for CI-invoked semantic reviews.
+(ADR-0022). All hosted deployments use the gateway (ADR-0038).
 The public operator executable is `auto-review`; the gateway service entrypoint
 is `auto-review gateway`.
 
@@ -44,23 +42,6 @@ The gateway owns external request boundaries:
 - Forgejo chat commands are handled through webhook and polling paths because
   Forgejo does not reliably deliver every inline-thread reply event. GitHub
   delivers review-comment webhooks reliably, so the GitHub path has no poller.
-- AgentCore `/invocations` accepts provider-neutral semantic-review and
-  chat-command payloads. Semantic-review invocations fetch the current PR
-  metadata through `ReviewHost`, reject stale head SHAs, claim an invocation
-  idempotency key, and run a `ReviewJob` inline through the orchestrator before
-  returning.
-  Chat-command invocations parse `comment_body` with the same `@auto-review`
-  parser as the gateway path and post replies through `ar-chat` over
-  `ReviewHost`. Duplicate invocations with the same provider, kind, repository,
-  PR number, head SHA, and comment identity return a structured duplicate
-  response without re-running the review or chat command. The initial
-  runtime startup wires Forgejo invocations from the existing
-  `FORGEJO_BASE_URL`, `AR_FORGEJO_TOKEN`, `LLM_BASE_URL`, and
-  `LLM_REASONING_MODEL` configuration names. GitHub startup wires
-  `GITHUB_API_URL`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `LLM_BASE_URL`,
-  and `LLM_REASONING_MODEL`; each GitHub invocation must include
-  `installation_id` so the runtime can mint a repository-scoped installation
-  token before repository-host operations.
 
 [ADR 0029](./ADR-0029-share-automatic-review-policy-across-forges.md) defines
 webhook admission for both hosts. Eligible webhook revisions queue immediately
@@ -175,7 +156,7 @@ compare-diff reads for incremental review, pull-review and review-comment
 listing for prior discussion context, and PR metadata updates for
 override-marker maintenance. Commit-status posting and clone URL construction
 are also part of the common host boundary, so the orchestrator can dispatch
-GitHub AgentCore reviews through the same semantic review pipeline as Forgejo.
+GitHub reviews through the same semantic review pipeline as Forgejo.
 
 Deterministic linters, tests, and builds belong in CI before semantic review is
 requested. The normal review runtime does not execute bundled linters, tests,
@@ -241,25 +222,12 @@ The default single-tenant persistence model is embedded SQLite. SQLite-backed
 stores persist review history, learnings, vector embeddings, and webhook delivery
 deduplication state across restarts. In-memory stores remain appropriate for
 tests and development paths where persistence is not the behavior under test.
-AgentCore has an invocation idempotency trait seam with in-memory and DynamoDB
-implementations. The DynamoDB implementation claims keys with a conditional
-write and stores an `expires_at` epoch-seconds attribute suitable for DynamoDB
-Time To Live. Review history also has a DynamoDB implementation for
-cold-start-safe last-reviewed-SHA tracking, and learnings have a DynamoDB
-implementation for remembered guidance across AgentCore cold starts.
-`auto-review agentcore serve` defaults to in-memory idempotency and
-review-history stores, uses the DynamoDB idempotency implementation when
-`AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE` or `--idempotency-dynamodb-table` is
-configured, and uses DynamoDB review history when
-`AGENTCORE_HISTORY_DYNAMODB_TABLE` or `--history-dynamodb-table` is configured.
-AgentCore uses DynamoDB learnings when `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` or
-`--learnings-dynamodb-table` is configured.
 
 The gateway uses the `ar-index` findings store for per-review costs, posted
 inline findings and their outcomes. Both providers share a separate SQLite
 file. The provider scopes each run and the review ID disambiguates repeated
 markers on the same head. [ADR-0031](./ADR-0031-finding-identity-and-state.md)
-records the feedback rules and future AgentCore storage model.
+records the feedback rules.
 
 After signature verification and delivery deduplication, a Forgejo or
 GitHub `pull_request` close returns 202 and schedules background evaluation
@@ -281,8 +249,7 @@ reviewed repository's scope; chat `remember`, review corrections and `forget`
 use the scope of the PR's repository. Mirrored repositories with the same
 lowercased `owner/repo` on different forges share learnings. Opening an older
 SQLite store adds the columns and backfills the scope from the legacy
-"Repository `<owner>/<repo>` only." text prefix; DynamoDB items without a `repo`
-attribute get the same treatment at read time. Rows with no recoverable scope
+"Repository `<owner>/<repo>` only." text prefix. Rows with no recoverable scope
 are excluded from retrieval, and the gateway logs their count at startup.
 Vector stores use the same `RepoScope` for writes and reads (ADR-0025). SQLite
 keys cached symbols by `(repo, path, name, line_start)` and rebuilds the legacy
@@ -375,7 +342,7 @@ obligations.
 ## Automatic approval
 
 The shared dispatcher supplies the base-branch approval policy to
-`ar-review` for gateway, CLI and AgentCore jobs. Mapping derives blockers
+`ar-review` for gateway and CLI jobs. Mapping derives blockers
 and the merge recommendation. The pipeline applies the mode before review
 submission, including dismissal of stale change requests via `ReviewHost`.
 [ADR-0030](./ADR-0030-opt-in-automatic-approval.md) explains the shadow

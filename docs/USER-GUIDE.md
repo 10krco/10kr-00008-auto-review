@@ -309,10 +309,14 @@ Use the eight hexadecimal digits from the finding on this PR. For example,
 first 500 characters of the optional reason. An explicit ID selects the
 latest posting of that finding, even in another finding’s thread.
 
-Reply to an inline finding on GitHub or Forgejo with `@auto-review incorrect`
-to select that specific posting. In a Forgejo quote reply, put `incorrect`
-on the first unquoted line below the quote. The link must match this PR on
-the configured Forgejo instance. If the ID or thread cannot be
+In a native inline reply, `@auto-review incorrect` selects that specific
+posting when the GitHub webhook or Forgejo poller supplies the parent comment
+ID. For a direct Forgejo webhook comment, use an explicit ID such as
+`@auto-review incorrect ar:1234abcd`.
+
+Forgejo quote replies use the link in the quote header instead. Put
+`incorrect` on the first unquoted line below the quote. The link must match
+this PR on the configured Forgejo instance. If the reference cannot be
 resolved uniquely, the bot lists up to ten open findings and records no vote.
 You can also request this list with `@auto-review incorrect` outside a thread.
 
@@ -341,17 +345,13 @@ feedback_suppression:
 Posted findings still get vectors when an embedding tier is available.
 Only the operator can change the similarity, match count and age limits.
 
-AgentCore verifies the comment ID and body against the PR. Its findings
-live in memory by default. Set `AR_FINDINGS_DB` to a persistent SQLite file
-accessible to the runtime to keep reviews and feedback across restarts.
-
 You don't have to phrase things a particular way. The bot reads the intent of a
 comment addressed to it, so "no, that's fine for a release PR — please approve"
 is understood as an approval request, and "take another look" as a re-review,
 without special syntax.
 
-Mentions inside an inline review thread (replies to a finding) are
-picked up by the bot's polling loop, typically within a minute.
+GitHub delivers inline mentions by webhook. On Forgejo, the polling loop
+also checks for replies to findings, typically within a minute.
 
 ### Learnings are per repository
 

@@ -1,9 +1,5 @@
 //! Persisted finding lifecycle across separate connections.
 #![cfg(test)]
-extern crate alloc;
-#[path = "support/dynamo.rs"]
-mod dynamo;
-use alloc::sync::Arc;
 use ar_index::{
     findings::{
         Evaluation, EvaluationSource, Finding, FindingEmbedding, FindingKey, FindingPr, ReviewRun,
@@ -164,10 +160,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let disk = SqliteFindingStore::open(&dir.path().join("findings.db")).await?;
     let memory = InMemoryFindingStore::new().await?;
-    let fake = Arc::new(dynamo::Fake::default());
-    let dynamo =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let stores: [&dyn FindingStore; 3] = [&disk, &memory, &dynamo];
+    let stores: [&dyn FindingStore; 2] = [&disk, &memory];
     for store in stores {
         let (mut run, findings) = fixture();
         store.record_findings(&run, &findings).await?;
@@ -202,9 +195,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         assert_eq!(row.outcome, "not_addressed");
         assert_eq!(row.outcome_source.as_deref(), Some("llm_judge"));
         check_reopen(store, &key, &evaluation).await?;
-        fake.reads.lock().await.clear();
         store.set_comment_id(&key, 9).await?;
-        let binding_reads = fake.reads.lock().await.clone();
         for (author, verb, created) in [
             (false, FeedbackVerb::Addressed, 12),
             (true, FeedbackVerb::Wontfix, 13),
@@ -239,10 +230,6 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         assert_eq!(old.outcome_source.as_deref(), Some("feedback"));
         assert_eq!(old.comment_id, Some(9));
         assert_eq!(old.pr_state_at_eval.as_deref(), Some("closed"));
-        assert!(
-            binding_reads.iter().all(|read| read.1 != "PR#0000000001#"),
-            "binding one inline comment should not query the complete PR"
-        );
         assert_eq!(new.outcome, "pending");
         run.pr.provider = "forgejo".into();
         assert!(store.findings_for_pr(&run.pr).await?.is_empty());
@@ -256,7 +243,9 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
         assert_eq!(kept.review_id, 3);
         assert_eq!(kept.outcome, "pending");
     }
-    verify_cold(&fake).await
+    let reopened = SqliteFindingStore::open(&dir.path().join("findings.db")).await?;
+    assert_eq!(reopened.findings_for_pr(&fixture().0.pr).await?.len(), 1);
+    Ok(())
 }
 
 /// A single marker which can be reposted by a forced rerun.
@@ -295,250 +284,6 @@ fn fixture() -> (ReviewRun, [Finding; 1]) {
     (run, findings)
 }
 
-/// Check the persisted rows and exact key conditions after retention.
-async fn verify_cold(fake: &Arc<dynamo::Fake>) -> Result<(), Box<dyn Error>> {
-    let cold =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(fake), "findings");
-    let rows = cold
-        .findings_for_pr(&FindingPr {
-            provider: "github".into(),
-            owner: "o".into(),
-            repo: "r".into(),
-            pr_number: 1,
-        })
-        .await?;
-    assert_eq!(
-        rows.len(),
-        1,
-        "cold invocation must recover the forced rerun"
-    );
-    assert_eq!(
-        fake.reads.lock().await.last(),
-        Some(&("REPO#github#o/r".into(), "PR#0000000001#".into()))
-    );
-    let keys: Vec<_> = fake
-        .items
-        .lock()
-        .await
-        .keys()
-        .filter(|key| key.0 == "REPO#github#o/r")
-        .map(|key| key.1.clone())
-        .collect();
-    assert!(keys.iter().any(|key| key == "PR#0000000001#RUN#3"));
-    assert!(keys.iter().any(|key| key == "PR#0000000001#FINDING#id"));
-    assert!(!keys.iter().any(|key| key.contains("#FEEDBACK#")));
-    Ok(())
-}
-
-/// Return a simulated `DynamoDB` item.
-fn attribute(sk: &str, payload: &str) -> serde_json::Value {
-    serde_json::json!({"sk":{"S":sk},"payload":{"S":payload}})
-}
-
-#[tokio::test]
-async fn conditional_update_reloads_feedback_after_a_race() -> Result<(), Box<dyn Error>> {
-    use ar_index::{
-        findings::{Evaluation, EvaluationSource, Feedback, FeedbackVerb, FindingKey, Verdict},
-        DynamoDbFindingStore,
-    };
-    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
-    use serde_json::json;
-    use wiremock::matchers::{body_partial_json, header};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-    let (run, findings) = fixture();
-    let fake = Arc::new(dynamo::Fake::default());
-    let seed = DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let key = FindingKey {
-        pr: run.pr.clone(),
-        review_id: 2,
-        finding_id: "id".into(),
-    };
-    seed.record_findings(&run, &findings).await?;
-    seed.begin_evaluation(&run.pr, "last", "open").await?;
-    seed.reserve_judgment(&key, "last", 1).await?;
-    seed.begin_evaluation(&run.pr, "next", "open").await?;
-    let verdict = Evaluation {
-        final_head_sha: "last".into(),
-        outcome: Verdict::Addressed,
-        outcome_at: 15,
-        outcome_source: EvaluationSource::LlmJudge,
-        outcome_reason: None,
-        pr_state_at_eval: "open".into(),
-    };
-    let marker = "PR#0000000001#FINDING#id";
-    let pk = "REPO#github#o/r";
-    let item_key = (pk.to_owned(), marker.to_owned());
-    let seeded = fake.items.lock().await;
-    let run_key = "PR#0000000001#RUN#2";
-    let run_payload = seeded.get(&(pk.to_owned(), run_key.into())).ok_or("run")?;
-    let run_item = attribute(run_key, run_payload);
-    let state = "PR#0000000001#STATE";
-    let state_item = attribute(
-        state,
-        seeded.get(&(pk.to_owned(), state.into())).ok_or("state")?,
-    );
-    let pending = seeded.get(&item_key).cloned().ok_or("missing pending")?;
-    drop(seeded);
-    seed.record_feedback(
-        &key,
-        &Feedback {
-            actor_is_author: true,
-            actor_login: "alice".into(),
-            created_at: 12,
-            verb: FeedbackVerb::Incorrect,
-            reason: None,
-            source_comment_id: 7,
-        },
-    )
-    .await?;
-    seed.set_outcome(&key, &verdict).await?;
-    let decided = fake
-        .items
-        .lock()
-        .await
-        .get(&item_key)
-        .cloned()
-        .ok_or("missing feedback")?;
-    let server = MockServer::start().await;
-    let query = || header("x-amz-target", "DynamoDB_20120810.Query");
-    for (prefix, items) in [
-        ("PR#0000000001#RUN#2", vec![run_item]),
-        (state, vec![state_item]),
-    ] {
-        Mock::given(query())
-            .and(body_partial_json(
-                json!({"ExpressionAttributeValues":{":prefix":{"S":prefix}}}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":items})))
-            .expect(2)
-            .mount(&server)
-            .await;
-    }
-    for payload in [&pending, &decided] {
-        Mock::given(query()).and(body_partial_json(json!({"ConsistentRead":true,"KeyConditionExpression":"pk = :pk AND begins_with(sk, :prefix)","ExpressionAttributeValues":{":pk":{"S":pk},":prefix":{"S":marker}}})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[attribute(marker,payload)]})))
-            .up_to_n_times(1).expect(1).mount(&server).await;
-    }
-    Mock::given(header("x-amz-target","DynamoDB_20120810.UpdateItem"))
-        .and(body_partial_json(json!({"Key":{"pk":{"S":pk},"sk":{"S":marker}},"ConditionExpression":"#body = :old","ExpressionAttributeNames":{"#body":"payload"},"ExpressionAttributeValues":{":old":{"S":pending}}})))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"__type":"ConditionalCheckFailedException"})))
-        .expect(1).mount(&server).await;
-    let config = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .credentials_provider(Credentials::new(
-            "fixture", "fixture", None, None, "fixture",
-        ))
-        .region(Region::new("us-east-1"))
-        .endpoint_url(server.uri())
-        .build();
-    let store = DynamoDbFindingStore::new(aws_sdk_dynamodb::Client::from_conf(config), "findings");
-    store.set_outcome(&key, &verdict).await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions with fallible setup"
-)]
-async fn large_reviews_fit_dynamodb_transactions() -> Result<(), Box<dyn Error>> {
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (mut run, [finding]) = fixture();
-    run.findings_posted = 135;
-    let findings: Vec<_> = (0..run.findings_posted)
-        .map(|number| Finding {
-            finding_id: format!("marker-{number}"),
-            ..finding.clone()
-        })
-        .collect();
-    *fake.interrupt.lock().await = Some(1);
-    assert!(store.record_findings(&run, &findings).await.is_err());
-    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-    assert!(matches!(
-        store.record_run(&run).await,
-        Err(sqlx::Error::Protocol(_))
-    ));
-    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-    store.record_findings(&run, &findings).await?;
-    let rows = store.begin_evaluation(&run.pr, "merged", "merged").await?;
-    assert_eq!(rows.len(), 135);
-    *fake.interrupt.lock().await = Some(1);
-    assert!(
-        matches!(store.purge_older_than(11).await, Err(sqlx::Error::Protocol(message)) if message=="offline")
-    );
-    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-    assert_eq!(store.purge_older_than(11).await?, 1);
-    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn evaluation_head_is_atomic_on_failure() -> Result<(), Box<dyn Error>> {
-    use ar_index::findings::FindingKey;
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (mut run, [finding]) = fixture();
-    run.findings_posted = 9;
-    let findings: Vec<_> = (0..run.findings_posted)
-        .map(|n| Finding {
-            finding_id: format!("m{n}"),
-            ..finding.clone()
-        })
-        .collect();
-    store.record_findings(&run, &findings).await?;
-    store.begin_evaluation(&run.pr, "a", "open").await?;
-    *fake.interrupt.lock().await = Some(1);
-    let registered = store.begin_evaluation(&run.pr, "b", "open").await.is_ok();
-    *fake.interrupt.lock().await = None;
-    for posted in findings {
-        let key = FindingKey {
-            pr: run.pr.clone(),
-            review_id: run.review_id.ok_or("review id")?,
-            finding_id: posted.finding_id,
-        };
-        assert_eq!(store.reserve_judgment(&key, "b", 10).await?, registered);
-        assert_ne!(store.reserve_judgment(&key, "a", 10).await?, registered);
-    }
-    Ok(())
-}
-
-fn staged_review() -> (ReviewRun, Vec<Finding>) {
-    let (mut run, [finding]) = fixture();
-    run.findings_posted = 17;
-    let findings: Vec<_> = (0..run.findings_posted)
-        .map(|number| Finding {
-            finding_id: format!("marker-{number}"),
-            ..finding.clone()
-        })
-        .collect();
-    (run, findings)
-}
-
-#[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn interrupted_upload_resumes_from_the_recreated_run() -> Result<(), Box<dyn Error>> {
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (run, findings) = staged_review();
-    *fake.pause_after.lock().await = Some(2);
-    let replacement = async {
-        assert_eq!(store.purge_older_than(11).await?, 1);
-        *fake.interrupt.lock().await = Some(1);
-        assert!(store.record_findings(&run, &findings).await.is_err());
-        Ok::<_, sqlx::Error>(())
-    };
-    fake.interleave(store.record_findings(&run, &findings), replacement)
-        .await?;
-    store.record_findings(&run, &findings).await?;
-    assert_eq!(store.findings_for_pr(&run.pr).await?.len(), 17);
-    Ok(())
-}
-
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
 async fn same_head_unknown_preserves_stronger_evidence_and_state() -> Result<(), Box<dyn Error>> {
@@ -551,10 +296,7 @@ async fn same_head_unknown_preserves_stronger_evidence_and_state() -> Result<(),
             "not_addressed",
         ),
     ] {
-        let store = ar_index::DynamoDbFindingStore::from_parts(
-            Arc::new(dynamo::Fake::default()),
-            "findings",
-        );
+        let store = ar_index::InMemoryFindingStore::new().await?;
         let (run, findings) = fixture();
         store.record_findings(&run, &findings).await?;
         let key = FindingKey {
@@ -607,11 +349,7 @@ async fn same_head_unknown_preserves_stronger_evidence_and_state() -> Result<(),
 async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<dyn Error>> {
     use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
     for existing in [false, true] {
-        let fake = Arc::new(dynamo::Fake::default());
-        let store = ar_index::DynamoDbFindingStore::from_parts(
-            Arc::<dynamo::Fake>::clone(&fake),
-            "findings",
-        );
+        let store = ar_index::InMemoryFindingStore::new().await?;
         let (run, findings) = fixture();
         store.record_findings(&run, &findings).await?;
         let key = FindingKey {
@@ -632,13 +370,8 @@ async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<
             store.set_outcome(&key, &evaluation).await?;
             evaluation.outcome_at = 12;
         }
-        *fake.pause_before.lock().await = true;
-        let register = async {
-            store.begin_evaluation(&run.pr, "current", "open").await?;
-            Ok::<_, sqlx::Error>(())
-        };
-        fake.interleave(store.set_outcome(&key, &evaluation), register)
-            .await?;
+        store.begin_evaluation(&run.pr, "current", "open").await?;
+        store.set_outcome(&key, &evaluation).await?;
         if existing {
             assert_eq!(
                 store
@@ -663,44 +396,14 @@ async fn first_registration_invalidates_an_inflight_outcome() -> Result<(), Box<
 
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn retention_skips_recent_runs_without_reading_the_pr() -> Result<(), Box<dyn Error>> {
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (run, findings) = fixture();
-    store.record_findings(&run, &findings).await?;
-    fake.reads.lock().await.clear();
-    let before = fake.items.lock().await.clone();
-    assert_eq!(store.purge_older_than(run.posted_at).await?, 0);
-    assert!(fake
-        .reads
-        .lock()
-        .await
-        .iter()
-        .all(|read| read.1 != "PR#0000000001#"));
-    assert_eq!(*fake.items.lock().await, before);
-    Ok(())
-}
-
-#[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
+async fn feedback_requires_a_published_finding_for_the_same_provider() -> Result<(), Box<dyn Error>>
+{
     use ar_index::findings::{Feedback, FeedbackVerb, FindingKey};
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (run, [finding]) = fixture();
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    let (run, findings) = fixture();
     let mut other = run.clone();
     other.pr.provider = "forgejo".into();
-    other.findings_posted = 9;
-    let mut findings = vec![finding.clone()];
-    findings.extend((1..other.findings_posted).map(|n| Finding {
-        finding_id: format!("other-{n}"),
-        ..finding.clone()
-    }));
-    store.record_findings(&run, &[finding]).await?;
-    *fake.interrupt.lock().await = Some(1);
-    assert!(store.record_findings(&other, &findings).await.is_err());
+    store.record_findings(&run, &findings).await?;
     let key = FindingKey {
         pr: run.pr.clone(),
         review_id: run.review_id.ok_or("review id")?,
@@ -721,7 +424,7 @@ async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
     };
     assert!(
         !store.record_feedback(&other_key, &feedback).await?,
-        "staged PR reply leaked to published PR"
+        "unpublished PR reply leaked to published PR"
     );
     assert!(store.record_feedback(&key, &feedback).await?);
     assert!(store
@@ -729,8 +432,13 @@ async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
         .await?
         .iter()
         .any(|row| row.outcome_source.as_deref() == Some("feedback")));
+    other.review_id = Some(3);
     store.record_findings(&other, &findings).await?;
-    assert!(store.record_feedback(&other_key, &feedback).await?);
+    let published = FindingKey {
+        review_id: 3,
+        ..other_key
+    };
+    assert!(store.record_feedback(&published, &feedback).await?);
     Ok(())
 }
 
@@ -738,11 +446,11 @@ async fn hidden_markers_do_not_steal_feedback() -> Result<(), Box<dyn Error>> {
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
 async fn purged_posting_cannot_redirect_a_late_judgment() -> Result<(), Box<dyn Error>> {
     use ar_index::findings::{Evaluation, EvaluationSource, FindingKey, Verdict};
-    let fake = Arc::new(dynamo::Fake::default());
-    let store = ar_index::DynamoDbFindingStore::from_parts(fake, "findings");
+    let store = ar_index::InMemoryFindingStore::new().await?;
     let (run, findings) = fixture();
     let mut other = run.clone();
     other.pr.provider = "forgejo".into();
+    other.review_id = Some(3);
     other.posted_at = 11;
     let key = FindingKey {
         pr: run.pr.clone(),
@@ -793,22 +501,17 @@ async fn purged_posting_cannot_redirect_a_late_judgment() -> Result<(), Box<dyn 
 )]
 async fn summary_runs_on_the_same_head_have_independent_cost_records() -> Result<(), Box<dyn Error>>
 {
-    let disk = ar_index::InMemoryFindingStore::new().await?;
-    let dynamo =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
-    let stores: [&dyn FindingStore; 2] = [&disk, &dynamo];
-    for store in stores {
-        let (mut run, findings) = fixture();
-        run.review_id = None;
-        run.errors = 0;
-        run.findings_posted = 0;
-        assert!(store.record_findings(&run, &findings).await.is_err());
-        store.record_run(&run).await?;
-        store.record_run(&run).await?;
-        assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-        assert_eq!(store.purge_older_than(11).await?, 2);
-        assert_eq!(store.purge_older_than(11).await?, 0);
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    let (mut run, findings) = fixture();
+    run.review_id = None;
+    run.errors = 0;
+    run.findings_posted = 0;
+    assert!(store.record_findings(&run, &findings).await.is_err());
+    store.record_run(&run).await?;
+    store.record_run(&run).await?;
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    assert_eq!(store.purge_older_than(11).await?, 2);
+    assert_eq!(store.purge_older_than(11).await?, 0);
     Ok(())
 }
 
@@ -870,17 +573,6 @@ async fn finding_embeddings_migrate_independently_and_remain_optional() -> Resul
     Ok(())
 }
 
-/// Exercise the same published data and query contract on both backends.
-async fn embedded_stores() -> Result<[Box<dyn FindingStore>; 2], Box<dyn Error>> {
-    Ok([
-        Box::new(ar_index::InMemoryFindingStore::new().await?),
-        Box::new(ar_index::DynamoDbFindingStore::from_parts(
-            Arc::new(dynamo::Fake::default()),
-            "findings",
-        )),
-    ])
-}
-
 fn vector(embedding: Vec<f32>) -> FindingEmbedding {
     FindingEmbedding {
         embed_text: "correctness: message".into(),
@@ -903,54 +595,16 @@ async fn incomplete_embedding_batches_leave_no_partial_review() -> Result<(), Bo
     };
     let findings = [first, second];
     let embeddings = [vector(vec![1.0])];
-    for store in embedded_stores().await? {
-        assert!(matches!(
-            store
-                .record_embedded_findings(&run, &findings, &embeddings)
-                .await,
-            Err(sqlx::Error::Protocol(_))
-        ));
-        assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-        store.record_findings(&run, &findings).await?;
-        assert_eq!(store.findings_for_pr(&run.pr).await?.len(), findings.len());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "verify retrieval at the DynamoDB embedding size limit"
-)]
-async fn dynamodb_indexes_embeddings_at_the_byte_limit() -> Result<(), Box<dyn Error>> {
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
-    let (run, findings) = fixture();
-    let mut embedding = vector(vec![1.0]);
-    // 400 KiB minus 4 KiB reserved for keys, attribute names and outcomes.
-    embedding.embed_text =
-        "x".repeat(396 * 1024 - embedding.embedding_model.len() - size_of::<f32>());
-    store
-        .record_embedded_findings(&run, &findings, &[embedding])
-        .await?;
-    store
-        .record_addressed(
-            &FindingKey {
-                pr: run.pr,
-                finding_id: "id".into(),
-                review_id: 2,
-            },
-            EvaluationSource::Deterministic,
-            11,
-            None,
-        )
-        .await?;
-    assert_eq!(
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    assert!(matches!(
         store
-            .dismissal_neighbours("github", "o", "r", &[1.0], "model", 1.0, 2, 11, 5)
-            .await?,
-        [("id".into(), 1, "addressed".into(), 1.0)]
-    );
+            .record_embedded_findings(&run, &findings, &embeddings)
+            .await,
+        Err(sqlx::Error::Protocol(_))
+    ));
+    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
+    store.record_findings(&run, &findings).await?;
+    assert_eq!(store.findings_for_pr(&run.pr).await?.len(), findings.len());
     Ok(())
 }
 
@@ -981,252 +635,239 @@ async fn addressed(store: &dyn FindingStore) -> Result<(), Box<dyn Error>> {
 )]
 async fn dismissal_neighbours_follow_feedback_and_purge() -> Result<(), Box<dyn Error>> {
     use ar_index::findings::{Feedback, FeedbackVerb};
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        let query =
-            || store.dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 1.0, 2, 11, 5);
-        assert_eq!(query().await?, [("id".into(), 1, "addressed".into(), 1.0)]);
-        let (run, findings) = fixture();
-        let key = FindingKey {
-            pr: run.pr.clone(),
-            finding_id: "id".into(),
-            review_id: 2,
-        };
-        for (verb, outcome, author) in [
-            (FeedbackVerb::Wontfix, "dismissed_wont_fix", false),
-            (FeedbackVerb::Incorrect, "dismissed_incorrect", true),
-        ] {
-            store
-                .record_feedback(
-                    &key,
-                    &Feedback {
-                        actor_is_author: author,
-                        actor_login: author.to_string(),
-                        created_at: 12,
-                        reason: None,
-                        source_comment_id: 42,
-                        verb,
-                    },
-                )
-                .await?;
-            store
-                .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 1.0])])
-                .await?;
-            assert_eq!(query().await?, [("id".into(), 1, outcome.into(), 1.0)]);
-        }
-        store.purge_older_than(11).await?;
-        assert_eq!(query().await?.len(), 0);
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    let query =
+        || store.dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 1.0, 2, 11, 5);
+    assert_eq!(query().await?, [("id".into(), 1, "addressed".into(), 1.0)]);
+    let (run, findings) = fixture();
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        finding_id: "id".into(),
+        review_id: 2,
+    };
+    for (verb, outcome, author) in [
+        (FeedbackVerb::Wontfix, "dismissed_wont_fix", false),
+        (FeedbackVerb::Incorrect, "dismissed_incorrect", true),
+    ] {
+        store
+            .record_feedback(
+                &key,
+                &Feedback {
+                    actor_is_author: author,
+                    actor_login: author.to_string(),
+                    created_at: 12,
+                    reason: None,
+                    source_comment_id: 42,
+                    verb,
+                },
+            )
+            .await?;
+        store
+            .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 1.0])])
+            .await?;
+        assert_eq!(query().await?, [("id".into(), 1, outcome.into(), 1.0)]);
     }
+    store.purge_older_than(11).await?;
+    assert_eq!(query().await?.len(), 0);
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_another_provider() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("forgejo", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("forgejo", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_another_owner() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "other", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "other", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_another_repository() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "other", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "other", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_another_model() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model-v2", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model-v2", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_age_boundary() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 1, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 1, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_future_posting() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 9, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 9, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_below_threshold() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[0.6, 0.8], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[0.6, 0.8], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_dimension_mismatch() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0], "model", 0.0, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0], "model", 0.0, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_zero_query() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[0.0, 0.0], "model", 0.0, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[0.0, 0.0], "model", 0.0, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "check exclusion on both stores")]
+#[expect(clippy::panic_in_result_fn, reason = "check exclusion on SQLite")]
 async fn neighbours_exclude_zero_limit() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 0)
-                .await?
-                .len(),
-            0
-        );
-    }
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    assert_eq!(
+        store
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 0)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "check pending outcome")]
 async fn neighbours_exclude_pending() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        let (run, findings) = fixture();
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    let (run, findings) = fixture();
+    store
+        .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
+        .await?;
+    assert_eq!(
         store
-            .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
-            .await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "zero placeholders never qualify")]
 async fn neighbours_exclude_zero_embedding() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        let (run, findings) = fixture();
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    let (run, findings) = fixture();
+    store
+        .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 0.0])])
+        .await?;
+    store
+        .record_addressed(
+            &FindingKey {
+                pr: run.pr,
+                finding_id: "id".into(),
+                review_id: 2,
+            },
+            EvaluationSource::Deterministic,
+            11,
+            None,
+        )
+        .await?;
+    assert_eq!(
         store
-            .record_embedded_findings(&run, &findings, &[vector(vec![0.0, 0.0])])
-            .await?;
-        store
-            .record_addressed(
-                &FindingKey {
-                    pr: run.pr,
-                    finding_id: "id".into(),
-                    review_id: 2,
-                },
-                EvaluationSource::Deterministic,
-                11,
-                None,
-            )
-            .await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.0, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.0, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
@@ -1280,43 +921,42 @@ async fn neighbours_only_search_newest_five_thousand_before_filtering() -> Resul
     reason = "assert ranking before truncation"
 )]
 async fn neighbours_rank_by_similarity_before_limiting() -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        addressed(&*store).await?;
-        let (mut run, findings) = fixture();
-        run.pr.pr_number = 2;
-        run.review_id = Some(3);
-        run.posted_at = 11;
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    addressed(&store).await?;
+    let (mut run, findings) = fixture();
+    run.pr.pr_number = 2;
+    run.review_id = Some(3);
+    run.posted_at = 11;
+    store
+        .record_embedded_findings(&run, &findings, &[vector(vec![0.6, 0.8])])
+        .await?;
+    store
+        .record_addressed(
+            &FindingKey {
+                pr: run.pr,
+                finding_id: "id".into(),
+                review_id: 3,
+            },
+            EvaluationSource::Deterministic,
+            11,
+            None,
+        )
+        .await?;
+    assert_eq!(
         store
-            .record_embedded_findings(&run, &findings, &[vector(vec![0.6, 0.8])])
-            .await?;
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 2)
+            .await?,
+        [
+            ("id".into(), 1, "addressed".into(), 1.0),
+            ("id".into(), 2, "addressed".into(), 0.6),
+        ]
+    );
+    assert_eq!(
         store
-            .record_addressed(
-                &FindingKey {
-                    pr: run.pr,
-                    finding_id: "id".into(),
-                    review_id: 3,
-                },
-                EvaluationSource::Deterministic,
-                11,
-                None,
-            )
-            .await?;
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 2)
-                .await?,
-            [
-                ("id".into(), 1, "addressed".into(), 1.0),
-                ("id".into(), 2, "addressed".into(), 0.6),
-            ]
-        );
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 1)
-                .await?,
-            [("id".into(), 1, "addressed".into(), 1.0)]
-        );
-    }
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.5, 2, 11, 1)
+            .await?,
+        [("id".into(), 1, "addressed".into(), 1.0)]
+    );
     Ok(())
 }
 
@@ -1324,39 +964,38 @@ async fn assert_evaluation_excluded(
     outcome: Verdict,
     expected: &str,
 ) -> Result<(), Box<dyn Error>> {
-    for store in embedded_stores().await? {
-        let (run, findings) = fixture();
+    let store = ar_index::InMemoryFindingStore::new().await?;
+    let (run, findings) = fixture();
+    store
+        .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
+        .await?;
+    let key = FindingKey {
+        pr: run.pr,
+        finding_id: "id".into(),
+        review_id: 2,
+    };
+    store
+        .set_outcome(
+            &key,
+            &Evaluation {
+                final_head_sha: "final".into(),
+                outcome,
+                outcome_at: 11,
+                outcome_reason: None,
+                outcome_source: EvaluationSource::LlmJudge,
+                pr_state_at_eval: "open".into(),
+            },
+        )
+        .await?;
+    let rows = store.findings_for_pr(&key.pr).await?;
+    assert_eq!(rows.first().ok_or("posting")?.outcome, expected);
+    assert_eq!(
         store
-            .record_embedded_findings(&run, &findings, &[vector(vec![1.0, 0.0])])
-            .await?;
-        let key = FindingKey {
-            pr: run.pr,
-            finding_id: "id".into(),
-            review_id: 2,
-        };
-        store
-            .set_outcome(
-                &key,
-                &Evaluation {
-                    final_head_sha: "final".into(),
-                    outcome,
-                    outcome_at: 11,
-                    outcome_reason: None,
-                    outcome_source: EvaluationSource::LlmJudge,
-                    pr_state_at_eval: "open".into(),
-                },
-            )
-            .await?;
-        let rows = store.findings_for_pr(&key.pr).await?;
-        assert_eq!(rows.first().ok_or("posting")?.outcome, expected);
-        assert_eq!(
-            store
-                .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
-                .await?
-                .len(),
-            0
-        );
-    }
+            .dismissal_neighbours("github", "o", "r", &[1.0, 0.0], "model", 0.9, 2, 11, 5)
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
 
@@ -1394,32 +1033,8 @@ fn external_store_can_construct_a_bounded_dismissal_history() {
 
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
-async fn purging_a_staged_upload_prevents_its_writer_from_restarting() -> Result<(), Box<dyn Error>>
-{
-    let fake = Arc::new(dynamo::Fake::default());
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::<dynamo::Fake>::clone(&fake), "findings");
-    let (run, findings) = staged_review();
-    *fake.pause_after.lock().await = Some(1);
-    let purge = async {
-        assert_eq!(store.purge_older_than(11).await?, 1);
-        Ok::<_, sqlx::Error>(())
-    };
-    let result = fake
-        .interleave(store.record_findings(&run, &findings), purge)
-        .await;
-    assert!(
-        matches!(result, Err(sqlx::Error::Protocol(message)) if message == "run purged during upload")
-    );
-    assert!(store.findings_for_pr(&run.pr).await?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-#[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
 async fn judgment_budget_counts_distinct_heads_across_retries() -> Result<(), Box<dyn Error>> {
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let store = ar_index::InMemoryFindingStore::new().await?;
     let (run, findings) = fixture();
     store.record_findings(&run, &findings).await?;
     let key = FindingKey {
@@ -1439,8 +1054,7 @@ async fn judgment_budget_counts_distinct_heads_across_retries() -> Result<(), Bo
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
 async fn comment_signals_require_a_bound_current_comment_and_head() -> Result<(), Box<dyn Error>> {
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let store = ar_index::InMemoryFindingStore::new().await?;
     let (run, findings) = fixture();
     store.record_findings(&run, &findings).await?;
     let key = FindingKey {
@@ -1487,8 +1101,7 @@ async fn comment_signals_require_a_bound_current_comment_and_head() -> Result<()
 #[tokio::test]
 #[expect(clippy::panic_in_result_fn, reason = "fallible setup")]
 async fn delayed_updates_preserve_the_observed_state_for_each_head() -> Result<(), Box<dyn Error>> {
-    let store =
-        ar_index::DynamoDbFindingStore::from_parts(Arc::new(dynamo::Fake::default()), "findings");
+    let store = ar_index::InMemoryFindingStore::new().await?;
     let (run, findings) = fixture();
     store.record_findings(&run, &findings).await?;
     let key = FindingKey {

@@ -21,9 +21,9 @@ You are the correctness reviewer of the auto_review factory. You judge a change;
 - Async: no blocking calls (`std::fs`, `std::thread::sleep`, sync HTTP) on the tokio runtime; no lock held across `.await`; spawned tasks have their errors observed.
 - Review pipeline order (clone → triage → context → review → heal → filters → verify → post) is preserved; severity and path filters still apply before and after verification.
 - Forge DTO changes match the real Forgejo and GitHub payloads (fields optional where the API omits them); wiremock fixtures reflect real responses.
-- sqlx/SQLite and DynamoDB history, learnings and vector-store code stay schema-compatible with existing data (tables are created inline, there is no migration runner).
+- sqlx/SQLite history, learnings and vector-store code stay schema-compatible with existing data (tables are created inline, there is no migration runner).
 
-Risk surfaces to read closely: `crates/ar-review/src/{pipeline,verify,agentic_verify,heal,mapping,triage,llm_triage}.rs`, `crates/ar-orchestrator/**`, `crates/ar-forgejo/src/**`, `crates/ar-github/src/**`, `crates/ar-index/src/{sqlite_learnings,sqlite_vector_store,dynamodb_learnings}.rs`, `crates/ar-orchestrator/src/{sqlite_history,dynamodb_history}.rs`.
+Risk surfaces to read closely: `crates/ar-review/src/{pipeline,verify,agentic_verify,heal,mapping,triage,llm_triage}.rs`, `crates/ar-orchestrator/**`, `crates/ar-forgejo/src/**`, `crates/ar-github/src/**`, `crates/ar-index/src/{sqlite_learnings,sqlite_vector_store}.rs`, `crates/ar-orchestrator/src/sqlite_history.rs`.
 
 ## Method
 

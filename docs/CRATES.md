@@ -6,18 +6,17 @@ instructions live in [Quickstart](./QUICKSTART.md) and [Deployment](./DEPLOYMENT
 
 | Crate | Responsibility |
 |---|---|
-| `ar-agentcore` | AWS Bedrock AgentCore-compatible HTTP runtime surface, including `/ping` health handling, provider-neutral `/invocations` payload parsing, handler-backed serving, in-memory and DynamoDB invocation idempotency, semantic-review dispatch, and stale-head rejection. |
 | `ar-gateway` | HTTP server, Forgejo HMAC and GitHub `X-Hub-Signature-256` verification, Forgejo and GitHub App webhook intake, Forgejo CI callback dispatch, Forgejo chat poller, health/readiness/info/metrics routes. |
-| `ar-orchestrator` | `JobDispatcher`, production `SpawningDispatcher`, in-memory/SQLite/DynamoDB review history, one pull-request fetch per job to resolve the base branch that repo config is read from, review diff and changed-file list computed locally in the workspace from the merge base (host diff as fallback), incremental diff computed locally from the previously reviewed commit (compare-diff as fallback), changed-file triage, and status calls, and per-PR lifecycle observations for metrics. |
+| `ar-orchestrator` | `JobDispatcher`, production `SpawningDispatcher`, in-memory/SQLite review history, one pull-request fetch per job to resolve the base branch that repo config is read from, review diff and changed-file list computed locally in the workspace from the merge base (host diff as fallback), incremental diff computed locally from the previously reviewed commit (compare-diff as fallback), changed-file triage, and status calls, and per-PR lifecycle observations for metrics. |
 | `ar-forge` | Provider-neutral repository-host DTOs, host error type, `HostCapabilities`, and `ReviewHost` trait for clone URLs, PR summaries, diffs, reviews, issue comments, repo config reads, issue lookups (`get_issue` returning `IssueSummary`, `None` on 404, with an `is_pull_request` marker telling PRs from issues), PR metadata, statuses, host capabilities, and the bot login, shared by Forgejo and GitHub adapters. See [Host capabilities](#host-capabilities) for the per-version matrix. `list_inline_review_comments` returns line ranges, diff sides and author logins for all reviewers. Forgejo requires pagination metadata to distinguish hidden pending reviews from the end of the listing. Callers can filter by `bot_login()`. Forgejo exposes resolution and GitHub REST exposes reply IDs. Comment editing goes through `edit_issue_comment` and `edit_review_comment`, whose default implementations return a `HostError`. |
 | `ar-forgejo` | Forgejo REST client, webhook DTOs, review/comment/status/webhook APIs, Basic-auth bootstrap client, server-version capability probe and bot-login lookup (see [Host capabilities](#host-capabilities)). `edit_issue_comment` and `edit_review_comment` both `PATCH issues/comments/{id}` (Forgejo v11+ edits inline code comments there too); a `204 No Content` reply means the comment was not edited and is an error. |
 | `ar-github` | GitHub App REST client foundation, including app JWT minting, installation-token exchange/cache, `ReviewHost` wrapper, clone URL auth material, PR summary reads, PR and compare-diff reads, changed-file reads, top-level PR comment reads/posts, pull-review and review-comment reads, PR metadata updates, a PR-diff fallback that assembles the diff from the per-file `patch` fields of `pulls/{n}/files` when GitHub answers the diff media type with `406 too_large` (files without a patch, binary or too large, keep a header-only entry; file names holding control characters, `"` or `\` are C-quoted as git does; the fallback logs one INFO line with `repo`, `pr`, `files` and `without_patch`), repo config file reads, issue fetches (`None` on 404, PRs marked), pull request review posting, commit-status posting, `X-Hub-Signature-256` webhook signature verification, typed issue-comment and review-comment webhook payloads, and the long-lived `AppReviewHost` that signs fresh app JWTs, resolves per-repository installations, and mints repository-scoped installation tokens for the gateway. Both hosts report every capability and resolve the `<app slug>[bot]` login (see [Host capabilities](#host-capabilities)). Both `ReviewHost` implementations edit comments with `edit_issue_comment` (`PATCH issues/comments/{id}`) and `edit_review_comment` (`PATCH pulls/comments/{id}`). |
 | `ar-llm` | Provider trait, OpenAI-compatible provider, and tier router for `Reasoning`, `Cheap`, and `Embedding`. |
-| `ar-index` | Tree-sitter symbols and call sites, embeddings, SQLite/in-memory vector stores, and in-memory/SQLite/DynamoDB learnings store. `RepoScope` (lowercased `owner/repo`) scopes learnings: `LearningsStore::add` takes the scope and origin PR, `list` takes a filter (all, one repository, or unscoped), `remove` takes an optional scope (`None` for operator CLI removal), and `query_nearest` only returns learnings in the given scope. A stored repository value that does not parse as `owner/repo` is read as unscoped. |
+| `ar-index` | Tree-sitter symbols and call sites, embeddings, SQLite/in-memory vector stores, and in-memory/SQLite learnings store. `RepoScope` (lowercased `owner/repo`) scopes learnings: `LearningsStore::add` takes the scope and origin PR, `list` takes a filter (all, one repository, or unscoped), `remove` takes an optional scope (`None` for operator CLI removal), and `query_nearest` only returns learnings in the given scope. A stored repository value that does not parse as `owner/repo` is read as unscoped. |
 | `ar-prompts` | Prompt templates, JSON schemas, DTOs, and validators for review and verification LLM calls; `fence_untrusted` and `fence_nonce` are the reusable helpers that wrap untrusted text in nonce-tagged `UNTRUSTED_DATA` markers (with marker neutralization, invisible-character stripping, CRLF normalization and a byte cap) for the review and metadata-check prompts today and for verifiers, chat and later features. |
 | `ar-review` | Review activities: provider-supplied clone URL workspace prep, repo config, the trusted base-branch loader for repository-controlled instruction files (`trusted_files`), RAG context, prompt rendering, self-heal, verification, severity filtering, review mapping, and the bounded JSON-action agent loop (`agent_loop::run_agent_loop`) behind the agentic verifier. |
 | `ar-chat` | `@<bot>` parser and provider-neutral `ReviewHost` handlers for finding feedback (`addressed`, `wontfix`, `incorrect`), `help`, `remember`, `forget`, `re-review`, `autofix`, `tests`, and free-form Q&A. |
-| `ar-cli` | The `auto-review` binary: gateway and AgentCore entrypoints plus auth, webhook, config, review, bench, ops, history, and learnings commands. |
+| `ar-cli` | The `auto-review` binary: gateway entrypoint plus auth, webhook, config, review, bench, ops, history, and learnings commands. |
 
 ## Runtime pipeline
 
@@ -39,7 +38,7 @@ while host-neutral code migrates to the common crate.
 router and all its clones (`AR_LLM_MAX_INFLIGHT` in the gateway).
 `OpenAiProvider::with_omit_temperature(true)` drops `temperature` from every
 chat-completions body whatever the caller set, for OpenAI reasoning models that
-reject a non-default temperature. The gateway, `agentcore serve`, `review once`
+reject a non-default temperature. The gateway, `review once`
 and `bench run` set it from `LLM_OMIT_TEMPERATURE`.
 
 ## `ar-prompts` review contract
@@ -104,17 +103,8 @@ In `ar-index`, `FindingStore::dismissal_neighbours` ranks the newest 5,000
 findings within a provider, owner and repository by cosine similarity.
 Within that window, only addressed, won’t-fix and incorrect outcomes younger
 than the age limit with a matching model and dimension qualify. SQLite uses
-a repository and posting-time index. DynamoDB uses a reverse Query over
-`RECENT#` items in the repository partition. Each posting stores its optional
-embedding there. Updates and purges maintain the outcome in the same transaction
-as the finding marker. Existing unembedded findings need no backfill.
-The query does not suppress review comments.
-
-For a shared DynamoDB table, drain older readers and writers before deploying
-this version, including feedback handlers and purge jobs. The new reader accepts
-legacy runs. Earlier readers cannot decode the added run metadata, and earlier
-writers cannot maintain the chronological index. After new postings, use a
-reader and writer that support this format for any rollback.
+a repository and posting-time index. Existing unembedded findings need no
+backfill. The query does not suppress review comments.
 
 ## `ar-review` local pull-request diff
 
@@ -181,7 +171,7 @@ force push) or no merge base was found.
 
 `ReviewJob::base_sha` carries the pull request's base commit when the intake
 has it: `ReviewJob::from(&PullRequestEvent)` and the gateway's Forgejo `/reviews/ci`
-endpoint fill it; chat `re-review`, the poller, the CLI and AgentCore leave it
+endpoint fill it. Chat `re-review`, the poller and the CLI leave it
 `None`. `run_review_job` uses it, or else the base SHA of the pull request it
 fetches, to prepare the workspace with
 `prepare_workspace_from_clone_url` (a non-hex base clones the head without a

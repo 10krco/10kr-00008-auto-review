@@ -477,10 +477,9 @@ excluded from retrieval. The operator CLI (`auto-review learnings`) can list
 and remove across scopes. Stored learnings are plain text and pass through the
 same untrusted-data framing in the review prompt as any other repo content.
 _Tests:_ the per-store scoped-query tests for the in-memory store
-(`crates/ar-index/src/learnings.rs`), the SQLite store
-(`crates/ar-index/src/sqlite_learnings.rs`) and the DynamoDB store
-(`crates/ar-index/src/dynamodb_learnings.rs`, including the legacy-item
-prefix tests), each showing that `query_nearest` for repository B excludes
+(`crates/ar-index/src/learnings.rs`) and the SQLite store
+(`crates/ar-index/src/sqlite_learnings.rs`), each showing that
+`query_nearest` for repository B excludes
 repository A's learnings and unscoped rows, and that a scoped `remove` leaves
 other scopes' and unscoped rows in place; the context-builder test with two scopes
 (`crates/ar-review/src/context_builder.rs`), showing a learning remembered in
@@ -493,8 +492,7 @@ Finding feedback is a separate durable write. Anyone who can comment can
 influence outcomes. A guessed marker must match a finding on the same
 provider, owner, repository and PR. Missing or ambiguous references cannot
 write. The handler records the actor login, PR author status, source comment
-ID and up to 500 characters of untrusted reason text. AgentCore checks the
-ID and body against host comments on the PR to identify the actor. PR author
+ID and up to 500 characters of untrusted reason text. PR author
 feedback takes precedence. Feedback never becomes a learning through this
 command. The red-team test `feedback_only_changes_the_referenced_finding_on_this_pr`
 in `crates/ar-chat/src/handler.rs` exercises foreign PR and repository IDs.
@@ -525,9 +523,7 @@ so a commenter could have stored that prefix naming another repository; after
 the upgrade such a row is retrieved into that repository's reviews (a narrower
 exposure than before, when it reached every repository). After upgrading,
 operators should audit learnings with `auto-review learnings list` and remove
-suspicious rows with `auto-review learnings forget`; AgentCore operators with a
-DynamoDB store use the AWS CLI steps in the
-[Operations Guide](./OPERATIONS.md#8-learnings-store) instead. Operators using cloud embedding
+suspicious rows with `auto-review learnings forget`. Operators using cloud embedding
 providers should treat embedded snippets like other LLM-bound repository
 content and choose `AR_VECTOR_DB=:memory:` or rotate/delete the SQLite store if
 long-term snippet retention is undesirable.

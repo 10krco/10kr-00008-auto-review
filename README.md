@@ -20,7 +20,7 @@ If the bot is already installed, try `@auto-review help` on a PR. On GitHub,
 use your App’s configured handle. The [User Guide](docs/USER-GUIDE.md)
 explains findings, feedback, re-reviews and repository settings.
 
-- [Deployment](docs/DEPLOYMENT.md) covers systemd, NixOS, containers and AgentCore.
+- [Deployment](docs/DEPLOYMENT.md) covers systemd, NixOS and containers.
 - [Operations](docs/OPERATIONS.md) covers health checks, metrics, upgrades and troubleshooting.
 - [CLI reference](docs/CLI.md) lists commands for the `auto-review` executable.
 - [Threat model](docs/THREAT-MODEL.md) describes what the gateway reads and sends to model providers.
