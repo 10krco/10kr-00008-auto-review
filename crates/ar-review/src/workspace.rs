@@ -3304,7 +3304,10 @@ C100\0src.rs\0copy.rs\0T\0link\0";
         reason = "local Git fixture and expected blob reads"
     )]
     async fn pinned_reads_use_the_committed_blob_at_the_exact_byte_limit() {
+        use crate::workspace_tools::has_evidence_line;
         let (workspace, base, _, head) = restored_workspace().await;
+        assert!(!has_evidence_line(workspace.path(), &head, "source", 0));
+        assert!(has_evidence_line(workspace.path(), &head, "source", 1));
         assert_eq!(workspace.comparison_base(), Some(base.as_str()));
         let dir = workspace.path();
         fs::write(dir.join("source"), "edited checkout").unwrap();

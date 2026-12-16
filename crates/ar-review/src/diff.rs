@@ -418,12 +418,8 @@ pub fn cap_diff(diff: &str, max_bytes: usize) -> String {
               an expectation"
 )]
 pub(crate) fn char_boundary_prefix(text: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(text.len());
-    // Don't truncate in the middle of a UTF-8 codepoint.
-    while end > 0 && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    text.get(..end).unwrap_or_default()
+    text.get(..text.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 /// Split `diff` into per-file chunks, each starting at a `diff --git `
@@ -479,6 +475,14 @@ mod tests {
             category: ar_prompts::FindingCategory::Correctness,
         };
         assert!(!ranges.suggestion_is_postable(&finding));
+        finding.suggestion = Some("ok\n".repeat(50));
+        assert!(ranges.suggestion_is_postable(&finding));
+        finding.line_start = 0;
+        let malformed = super::right_side_ranges("diff --git a/x b/x\n@@ -0,0 +0,1 @@\n+bad\n");
+        finding.line_end = None;
+        assert!(!malformed.suggestion_is_postable(&finding));
+        finding.line_start = 1;
+        finding.line_end = Some(2);
         finding.suggestion = Some("new\r\ncontext\r\n".into());
         assert!(!ranges.suggestion_is_postable(&finding));
         finding.suggestion = Some("new\r\nchanged\r\n".into());
@@ -725,5 +729,66 @@ diff --git a/b b/b
         assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         // Cut must land on a char boundary at or before byte 100.
         assert!(out.len() <= 100);
+    }
+
+    #[test]
+    fn byte_caps_preserve_complete_files_and_line_breaks() {
+        assert_eq!(super::CHEAP_TIER_DIFF_CAP, 40_960);
+        assert_eq!(super::cap_for_prompt("a\nb", 2, "..."), "a\n...\n");
+        assert_eq!(super::cap_for_embed("ab\u{e9}", 3), "ab");
+        let patch = "diff --git a/x b/x\n+added\n";
+        assert_eq!(
+            super::cap_diff(&format!("preamble\n{patch}"), patch.len()),
+            patch
+        );
+        let inventory = super::delta_files(
+            "diff --git a/x b/x\n--- a/x differ\n+++ b/x differ\n@@ -1 +1 @@\n-old\n+new\n",
+            false,
+        );
+        assert_eq!(inventory.first().and_then(|file| file.additions), Some(1));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "temporary checkout for excerpt selection"
+    )]
+    fn old_ranges_use_the_matching_patch_and_new_context_reads_only_when_missing() {
+        use crate::scope::posted_range;
+        use std::fs;
+        let dir = tempfile::tempdir().expect("checkout");
+        fs::write(dir.path().join("x"), "checkout\nsecond\n").expect("write");
+        let patch = "diff --git a/y b/y\n@@ -1 +1 @@\n-other\n+unrelated\ndiff --git a/x b/x\n@@ -1 +1,2 @@\n-old\n\\ No newline at end of file\n+new\n+next\n";
+        let mut finding = ar_prompts::ReviewFinding {
+            agent: None,
+            original_message: None,
+            evidence: Vec::new(),
+            suggestion: Some("new\ncontext\n".into()),
+            path: "x".into(),
+            line_start: 1,
+            line_end: Some(2),
+            side: ar_prompts::FindingSide::New,
+            severity: ar_prompts::ReviewSeverity::Error,
+            message: "fix".into(),
+            title: String::new(),
+            category: ar_prompts::FindingCategory::Correctness,
+        };
+
+        assert_eq!(
+            super::anchor_text(patch, Some(dir.path()), &finding),
+            "new\nnext"
+        );
+        finding.side = ar_prompts::FindingSide::Old;
+        assert_eq!(super::anchor_text(patch, Some(dir.path()), &finding), "old");
+        finding.line_start = 2;
+        assert_eq!(posted_range(patch, &finding), (3, Some(3)));
+        finding.side = ar_prompts::FindingSide::New;
+        let scope = crate::scope::PrScope::from_diff(patch);
+        assert!(scope.contains_edit(&finding));
+        finding.line_start = 3;
+        finding.line_end = None;
+        assert!(!scope.contains_finding(&finding));
+        finding.severity = ar_prompts::ReviewSeverity::Warning;
+        assert!(scope.contains_finding(&finding));
     }
 }
