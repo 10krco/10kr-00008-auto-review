@@ -1174,6 +1174,34 @@ mod policy {
         )
         .await;
         assert!(endpoint.ends_with("/comments"), "{response}");
+        assert!(
+            response
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|body| body.contains("authored by the review bot")),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_policy_rejects_replacement_even_when_both_reviews_are_ready() {
+        let (endpoint, reply) = policy_with_first_read(
+            "pr-author",
+            "carol",
+            "approval: {mode: on}",
+            &[policy_review(1, "Ready"), policy_review(2, "Ready")],
+            Some((&[policy_review(1, "Ready")], Change::DuringThreadScan)),
+            None,
+        )
+        .await;
+        assert!(endpoint.ends_with("/comments"), "{reply}");
+        assert!(
+            reply
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|body| body.contains("recommendation changed")),
+            "{reply}"
+        );
     }
 
     #[tokio::test]

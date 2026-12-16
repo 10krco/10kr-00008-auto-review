@@ -2370,6 +2370,11 @@ incorrect",
             assert!(reply.starts_with(expected), "{reply}");
             assert_eq!(rows.first().ok_or("missing row")?.outcome, outcome);
         }
+        let command = crate::parse_chat_command("@auto-review addressed", "auto-review");
+        handler.handle(ctx(), command).await?;
+        let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+        let reply = &replies.last().ok_or("missing help")?.3;
+        assert!(reply.ends_with("Open findings: none"), "{reply}");
         Ok(())
     }
 
@@ -2553,6 +2558,7 @@ incorrect",
         reason = "an out-of-bounds index fails this test just as a failed assertion would; the indexed assertions stay as written"
     )]
     async fn remember_stores_learning_and_replies_with_id() {
+        use std::time::UNIX_EPOCH;
         let (server, forgejo, learnings, llm) = setup().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
@@ -2569,13 +2575,17 @@ incorrect",
             learnings: &learnings,
             dispatcher: None,
         };
+        let before = UNIX_EPOCH.elapsed().expect("clock").as_secs().cast_signed();
+        let text = "\u{e9}".repeat(2048);
         handler
-            .handle(ctx(), ChatCommand::Remember("prefer Result".into()))
+            .handle(ctx(), ChatCommand::Remember(text.clone()))
             .await
             .expect("ok");
         let stored = learnings.list(LearningsFilter::All).await.expect("list");
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].text, "prefer Result");
+        assert_eq!(stored[0].text, text);
+        let after = UNIX_EPOCH.elapsed().expect("clock").as_secs().cast_signed();
+        assert!((before..=after).contains(&stored[0].created_at));
         assert_eq!(stored[0].source, LearningSource::Chat);
         assert_eq!(stored[0].embedding, vec![0.5, 0.5]);
         assert_eq!(stored[0].repo, Some(RepoScope::new("alice", "widgets")));
@@ -3266,6 +3276,9 @@ incorrect",
             learnings: &learnings,
             dispatcher: Some(dispatcher),
         };
+        let route = handler.resolve_route(&ctx(), &ChatCommand::ReReview).await;
+        assert!(route.is_re_review());
+        assert!(route.needs_automatic_admission());
         handler
             .handle(ctx(), ChatCommand::ReReview)
             .await
@@ -4369,5 +4382,110 @@ incorrect",
             .handle(ctx(), ChatCommand::TestScaffolds)
             .await
             .expect("ok");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert captured requests while propagating fixture errors"
+    )]
+    async fn intent_and_reason_use_the_comment_as_untrusted_input() -> Result<(), Box<dyn Error>> {
+        let provider = Arc::new(RecordingAssistProvider::default());
+        let cheap: Arc<dyn LlmProvider> = Arc::<RecordingAssistProvider>::clone(&provider);
+        let handler = ChatHandler {
+            findings: None,
+            host: &RecordingReviewHost::default(),
+            llm: &Router::new().with(ModelTier::Cheap, cheap),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        let route = handler
+            .resolve_route(&ctx(), &ChatCommand::Freeform("any updates?".into()))
+            .await;
+        assert!(!route.is_re_review());
+        assert!(!route.needs_automatic_admission());
+        assert_eq!(handler.judge_override_reason("please approve").await, None);
+        let requests = provider.requests.lock().map_err(|_poisoned| "requests")?;
+        assert_eq!(requests.len(), 2);
+        for (req, text) in requests.iter().zip(["any updates?", "please approve"]) {
+            assert!(req
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("untrusted data")));
+            assert_eq!(req.temperature, Some(0.0));
+            assert_eq!(req.messages.len(), 1);
+            assert_eq!(req.messages.first().ok_or("missing comment")?.content, text);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn classified_re_review_without_dispatcher_is_not_automatic() {
+        let handler = ChatHandler {
+            findings: None,
+            host: &RecordingReviewHost::default(),
+            llm: &Router::new().with(
+                ModelTier::Cheap,
+                Arc::new(CannedCheapProvider {
+                    reply: r#"{"intent":"re_review"}"#.into(),
+                }),
+            ),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        let route = handler
+            .resolve_route(&ctx(), &ChatCommand::Freeform("look again".into()))
+            .await;
+        assert!(route.is_re_review());
+        assert!(!route.needs_automatic_admission());
+    }
+
+    #[tokio::test]
+    async fn override_requires_explanation_or_four_words_without_a_model() {
+        let handler = ChatHandler {
+            findings: None,
+            host: &RecordingReviewHost::default(),
+            llm: &Router::new(),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        assert_eq!(
+            handler.judge_override_reason("please approve this").await,
+            None
+        );
+        assert_eq!(
+            handler
+                .judge_override_reason("  caller already checks bounds ")
+                .await
+                .as_deref(),
+            Some("caller already checks bounds")
+        );
+        assert_eq!(
+            parse_override_reason(r#"{"has_explanation":true,"explanation":"  "}"#),
+            None
+        );
+        assert_eq!(
+            parse_override_reason(r#"{"has_explanation":false,"explanation":"please approve"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn override_records_only_first_line_of_each_finding_on_both_surfaces() {
+        let summaries = [
+            summarize_finding("**Error:** missing guard\ndetails"),
+            summarize_finding("**Error:** invalid range"),
+        ];
+        for body in [
+            render_override_review_body("carol", "checked upstream", &summaries),
+            render_override_pr_section("carol", "checked upstream", &summaries),
+        ] {
+            assert!(body.contains("@carol"));
+            assert!(body.contains("Reason: checked upstream"));
+            assert!(body.contains("2 finding(s)"));
+
+            assert!(body.contains("- missing guard\n- invalid range"));
+            assert!(!body.contains("details"));
+        }
     }
 }
