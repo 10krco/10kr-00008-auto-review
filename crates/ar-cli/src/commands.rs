@@ -3983,6 +3983,7 @@ mod tests {
     #[test]
     fn parse_metric_counters_skips_help_type_and_label_lines() {
         let text = "\
+# 42 numeric comment
 # HELP auto_review_jobs_dispatched_total docs
 # TYPE auto_review_jobs_dispatched_total counter
 auto_review_jobs_dispatched_total 7
@@ -3991,6 +3992,7 @@ auto_review_reviews_completed_count 2
 ";
         let map = parse_metric_counters(text);
         assert_eq!(map.get("auto_review_jobs_dispatched_total"), Some(&7));
+        assert!(!map.contains_key("#"));
         assert_eq!(map.get("auto_review_reviews_completed_count"), Some(&2));
         // The label-bearing line is skipped (we don't surface
         // histograms in the summary).
