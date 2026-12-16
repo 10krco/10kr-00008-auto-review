@@ -2198,7 +2198,14 @@ async fn finding_embeddings_batch_only_posted_messages_without_changing_the_revi
         "correctness: bad result".to_owned(),
     ];
     let valid = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-    for vectors in [Some(valid.clone()), None, Some(vec![vec![1.0]])] {
+    for vectors in [
+        Some(valid.clone()),
+        None,
+        Some(vec![vec![1.0]]),
+        Some(vec![vec![], vec![]]),
+        Some(vec![vec![1.0], vec![1.0, 2.0]]),
+        Some(vec![vec![1.0], vec![f32::NAN]]),
+    ] {
         let success = vectors.as_ref() == Some(&valid);
         let expected_cost = if vectors.is_some() {
             "0.000020"
