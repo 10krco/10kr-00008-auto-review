@@ -734,3 +734,209 @@ async fn report_wait_end(
     tracing::info!(owner = %revision.owner, repo = %revision.repo, pr = revision.number,
         sha = %revision.sha, ?reason, "GitHub review watch ended without dispatch");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github_webhook::tests::{github_deps, mount_installation_token};
+    use ar_github::WebhookUser;
+    use ar_orchestrator::dispatcher::ReviewPreparation;
+    use ar_orchestrator::{JobDispatcher, NoOpDispatcher};
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+    use tokio::time::advance;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const INSTALLATION: u64 = 42;
+    const PR: u64 = 42;
+    const PULL: &str = "/repos/o/r/pulls/42";
+
+    struct Queue(UnboundedSender<ReviewPreparation>);
+
+    #[async_trait]
+    impl JobDispatcher for Queue {
+        async fn dispatch(&self, _job: ReviewJob) {}
+        async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
+            let _closed = self.0.send(prepare);
+        }
+    }
+
+    fn revision() -> Revision {
+        Revision {
+            number: PR,
+            owner: "o".into(),
+            repo: "r".into(),
+            sha: "deadbeef".into(),
+        }
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            base: "main".into(),
+            config: GitHubAutomaticReview::default(),
+        }
+    }
+
+    #[test]
+    fn revision_requires_safe_segments_and_a_nonempty_hex_head() {
+        assert!(revision().is_valid());
+        for (owner, repo, sha) in [
+            ("", "r", "abc"),
+            ("o", "..", "abc"),
+            ("o", "r", ""),
+            ("o", "r", "xyz"),
+        ] {
+            assert!(!Revision {
+                owner: owner.into(),
+                repo: repo.into(),
+                sha: sha.into(),
+                number: PR
+            }
+            .is_valid());
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The fixture starts with a free lookup slot"
+    )]
+    async fn invalid_comment_paths_release_lookup_capacity_immediately() {
+        let server = MockServer::start().await;
+        let github = github_deps(&server.uri(), Arc::new(NoOpDispatcher));
+        let state = AppState::new("unused", Arc::new(NoOpDispatcher));
+        for (owner, name) in [("", "r"), ("o", "..")] {
+            let repository = WebhookRepository {
+                full_name: format!("{owner}/{name}"),
+                name: name.into(),
+                owner: WebhookUser {
+                    login: owner.into(),
+                    kind: "User".into(),
+                },
+            };
+            let permit = github.review_candidates.reserve_comment().expect("slot");
+            schedule_comment(
+                &state,
+                github.clone(),
+                &repository,
+                PR,
+                InstallationRef { id: INSTALLATION },
+                permit,
+            );
+            assert!(github.review_candidates.fill_lookup_pool().is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_preparation_retries_only_within_the_watch_window() {
+        let server = MockServer::start().await;
+        let (send, recv) = unbounded_channel();
+        drop(recv);
+        let github = github_deps(&server.uri(), Arc::new(Queue(send)));
+        let started = Instant::now();
+        let first = admit(&github, &revision(), &policy(), started, &Arc::default()).await;
+        assert!(matches!(first, Admission::Retry));
+        advance(WATCH_WINDOW).await;
+        let last = admit(&github, &revision(), &policy(), started, &Arc::default()).await;
+        assert!(matches!(last, Admission::Expired));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The mock worker must receive the admission check"
+    )]
+    async fn canceled_watch_does_not_start_a_queued_lookup() {
+        let server = MockServer::start().await;
+        let (send, mut queued) = unbounded_channel();
+        let github = github_deps(&server.uri(), Arc::new(Queue(send)));
+        let revision = revision();
+        let policy = policy();
+        let force = Arc::new(AtomicBool::new(true));
+        let prepare = tokio::select! {
+            _ = admit(&github,&revision,&policy,Instant::now(),&force) => None,
+            job=queued.recv()=>job,
+        }
+        .expect("queued preparation");
+        assert!(prepare.await.is_none());
+        assert!(force.load(Ordering::Relaxed));
+        assert!(server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty());
+    }
+
+    async fn installed(server: &MockServer) -> GitHubDeps {
+        mount_installation_token(server, INSTALLATION).await;
+        let github = github_deps(&server.uri(), Arc::new(NoOpDispatcher));
+        github
+            .host
+            .remember_installation("o", "r", INSTALLATION)
+            .await;
+        github
+    }
+
+    fn pull(base: &str, merge: Option<&str>) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number":PR,"title":"title","state":"open","merge_commit_sha":merge,
+            "head":{"ref":"topic","sha":"deadbeef"},"base":{"ref":"main","sha":base}
+        }))
+    }
+
+    #[tokio::test]
+    async fn admission_consumes_force_only_for_a_dispatched_follow_up() {
+        let server = MockServer::start().await;
+        let github = installed(&server).await;
+        Mock::given(path(PULL))
+            .respond_with(pull("abcd", None))
+            .mount(&server)
+            .await;
+        for follow_up in [true, false] {
+            let force = Arc::new(AtomicBool::new(follow_up));
+            let result = admit(&github, &revision(), &policy(), Instant::now(), &force).await;
+            assert!(matches!(result, Admission::Dispatched));
+            assert!(!force.load(Ordering::Relaxed));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_results_must_still_match_the_base_and_merge_ref() {
+        for (base, merge) in [("abcd", Some("bbbb")), ("aaaa", None), ("abcd", None)] {
+            let server = MockServer::start().await;
+            let github = installed(&server).await;
+            Mock::given(path(PULL))
+                .respond_with(pull("abcd", None))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path(PULL))
+                .respond_with(pull(base, merge))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let one: usize = 1;
+            Mock::given(path("/repos/o/r/commits/deadbeef/check-runs")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count":one,"check_runs":[{"name":"Test","status":"completed","conclusion":"success"}]
+            }))).mount(&server).await;
+            Mock::given(path("/repos/o/r/commits/deadbeef/statuses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
+            let mut gated = policy();
+            gated
+                .config
+                .required_checks
+                .insert("Test".into(), CheckRequirement::Pass);
+            let result = reconcile(&github, &revision(), &gated).await;
+            if base == "abcd" && merge.is_none() {
+                assert!(matches!(result, Ok(Readiness::Ready(_))));
+            } else {
+                assert!(matches!(result, Ok(Readiness::Waiting)));
+            }
+        }
+    }
+}

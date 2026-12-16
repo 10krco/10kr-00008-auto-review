@@ -558,7 +558,11 @@ fn reject(status: StatusCode, msg: &str) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Share GitHub fixtures with scheduler tests using rustfmt visibility"
+)]
+pub(crate) mod tests {
     use super::DELIVERY_HEADER;
     use crate::dedup::RecentDeliveries;
     use crate::feedback_fixture;
@@ -677,12 +681,12 @@ mod tests {
         Arc::new(ar_github::AppReviewHost::new(client))
     }
 
-    fn github_deps(base: &str, dispatcher: Arc<dyn JobDispatcher>) -> GitHubDeps {
+    pub(crate) fn github_deps(base: &str, dispatcher: Arc<dyn JobDispatcher>) -> GitHubDeps {
         GitHubDeps::new("github-secret", app_host(base), dispatcher)
             .with_bot_identity("auto-review[bot]", "auto-review")
     }
 
-    async fn mount_installation_token(github: &MockServer, installation_id: u64) {
+    pub(crate) async fn mount_installation_token(github: &MockServer, installation_id: u64) {
         Mock::given(method("POST"))
             .and(path(format!(
                 "/app/installations/{installation_id}/access_tokens"
@@ -1604,6 +1608,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn github_comment_stops_after_a_closed_or_missing_pull_request() {
+        for response in [
+            ResponseTemplate::new(404),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number":PR_NUMBER,"title":"closed","state":"closed",
+                "head":{"ref":"topic","sha":"deadbeef"},"base":{"ref":"main","sha":"cafef00d"}
+            })),
+        ] {
+            let github = MockServer::start().await;
+            mount_installation_token(&github, INSTALLATION_ID).await;
+            Mock::given(path("/repos/o/r/pulls/42"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&github)
+                .await;
+            let dispatcher = RecordingDispatcher::new();
+            let deps = github_deps(
+                &github.uri(),
+                Arc::<RecordingDispatcher>::clone(&dispatcher),
+            );
+            let app = build_router(
+                AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps.clone()),
+            );
+            let request = followup_request(&deps.webhook_secret, "comment", "terminal");
+            assert_eq!(
+                app.oneshot(request).await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+            wait_for_watch_exit(&deps).await;
+            assert!(dispatcher.jobs().is_empty());
+        }
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::unwrap_used,
         reason = "Constructing and sending the GitHub webhook fixture must succeed"
@@ -1726,7 +1764,8 @@ mod tests {
             .unwrap()
             .iter()
             .all(|request| {
-                !request.url.path().contains("/commits/")
+                !request.url.path().contains("/contents/")
+                    && !request.url.path().contains("/commits/")
                     && !request.url.path().contains("/statuses/")
             }));
     }
