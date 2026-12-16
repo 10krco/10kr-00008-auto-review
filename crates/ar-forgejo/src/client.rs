@@ -1827,6 +1827,7 @@ where
 mod tests {
     use super::*;
     use crate::types::{CommitStatus, CommitStatusState, ReviewComment, ReviewEvent};
+    use ar_forge::ReviewHost;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1916,8 +1917,74 @@ mod tests {
             .mount(&server)
             .await;
 
-        let diff = client.get_pr_diff("o", "r", 7).await.expect("diff");
+        let diff = ReviewHost::get_pr_diff(&client, "o", "r", 7)
+            .await
+            .expect("diff");
         assert!(diff.contains("+hi"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "require the public outcome comparison")]
+    async fn outcome_diff_uses_only_valid_blobs_present_in_both_truncated_trees() {
+        use ar_forge::PathEvidence;
+        use serde_json::json;
+        use wiremock::matchers::query_param;
+
+        let (server, client) = mock_client().await;
+        let sha = "a".repeat(40);
+        for (revision, content, mode) in [
+            ("base", &sha, "100644"),
+            ("head", &"b".repeat(40), "120000"),
+        ] {
+            let tree = json!({
+                "truncated": true,
+                "tree": [
+                    {"path":"stable","type":"blob","mode":"100755","sha":"c".repeat(64)},
+                    {"path":"edited","type":"blob","mode":"100644","sha":content},
+                    {"path":"link","type":"blob","mode":mode,"sha":sha},
+                    {"path":revision,"type":"blob","mode":"100644","sha":sha},
+                    {"path":"directory","type":"tree","mode":"040000","sha":sha},
+                    {"path":"unsupported","type":"blob","mode":"160000","sha":sha},
+                    {"path":"short","type":"blob","mode":"100644","sha":"abc"},
+                    {"path":"nonhex","type":"blob","mode":"100644","sha":"g".repeat(40)},
+                    {"path":"zero","type":"blob","mode":"100644","sha":"0".repeat(40)}
+                ]
+            });
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v1/repos/o/r/git/trees/{revision}")))
+                .and(query_param("recursive", "true"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(tree))
+                .mount(&server)
+                .await;
+        }
+        // A missing rendered diff does not invalidate independent tree evidence.
+        let outcome = client
+            .get_outcome_diff("o", "r", "base", "head")
+            .await
+            .expect("outcome");
+        assert_eq!(outcome.diff, "");
+        assert!(outcome.inventory.is_none());
+        assert_eq!(
+            outcome.path_evidence,
+            HashMap::from([
+                ("stable".to_owned(), PathEvidence::Unchanged),
+                ("edited".to_owned(), PathEvidence::Changed),
+                ("link".to_owned(), PathEvidence::WholeFile),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_and_full_file_pages_do_not_require_server_settings() {
+        let (server, client) = mock_client().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert!(!client.file_list_may_be_capped(0).await);
+        assert!(!client.file_list_may_be_capped(50).await);
     }
 
     #[tokio::test]
@@ -1996,7 +2063,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let files = client.list_changed_files("o", "r", 7).await.expect("files");
+        let files = ReviewHost::list_changed_files(&client, "o", "r", 7)
+            .await
+            .expect("files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "src/x.rs");
         assert_eq!(files[0].additions, Some(3));
@@ -2310,8 +2379,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("diff --git a/x b/x\n+y\n"))
             .mount(&server)
             .await;
-        let diff = client
-            .get_compare_diff("o", "r", "abc", "def")
+        let diff = ReviewHost::get_compare_diff(&client, "o", "r", "abc", "def")
             .await
             .expect("ok");
         assert!(diff.contains("+y"));
@@ -2556,8 +2624,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let contents = client
-            .get_file_content("o", "r", ".auto_review.yaml", "main")
+        let contents = ReviewHost::get_file_content(&client, "o", "r", ".auto_review.yaml", "main")
             .await
             .expect("ok");
         assert_eq!(
