@@ -2331,11 +2331,11 @@ mod tests {
             .and(path("/api/v1/repos/o/r/statuses/abc123"))
             .and(body_json(&status))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
             .mount(&server)
             .await;
 
-        client
-            .post_commit_status("o", "r", "abc123", &status)
+        ReviewHost::post_commit_status(&client, "o", "r", "abc123", &status)
             .await
             .expect("ok");
     }
