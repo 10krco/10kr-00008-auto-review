@@ -109,6 +109,22 @@ mod tests {
         assert!(body.ends_with("commands\n```\n\n</details>"));
     }
 
+    #[test]
+    fn numbered_accepts_an_exact_fit_and_stops_at_overflow() {
+        let mut finding = sample();
+        finding.line_end = Some(finding.line_start);
+        let first = numbered([(&finding, false)].into_iter(), "head").remove(0);
+        assert!(first.starts_with("1. lib.rs:9 (old)"));
+        finding.path.push_str(&"x".repeat(LIMIT - first.len()));
+        let entries = numbered(repeat_n((&finding, false), 2), "head");
+        assert_eq!(entries.iter().map(String::len).collect::<Vec<_>>(), [LIMIT]);
+        finding.path.push('x');
+        assert_eq!(
+            numbered([(&finding, false), (&sample(), false)].into_iter(), "head"),
+            Vec::<String>::new()
+        );
+    }
+
     fn sample() -> ReviewFinding {
         ReviewFinding {
             category: FindingCategory::Correctness,

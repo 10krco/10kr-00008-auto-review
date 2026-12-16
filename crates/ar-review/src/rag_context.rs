@@ -169,6 +169,22 @@ mod tests {
     }
 
     #[test]
+    fn learning_ids_count_the_separator_before_the_last_visible_byte() {
+        let overhead = "### Project conventions and past feedback\n- (Chat) \n- (Chat) x".len();
+        let mut first = "a".repeat(REPO_CONTEXT_MAX_BYTES - overhead);
+        let mut second = learning("x", LearningSource::Chat);
+        second.learning.id = 2;
+        let exact = format_repo_context(
+            &[],
+            &[learning(&first, LearningSource::Chat), second.clone()],
+        );
+        assert_eq!(exact.learning_ids, [1, 2]);
+        first.push('a');
+        let over = format_repo_context(&[], &[learning(&first, LearningSource::Chat), second]);
+        assert_eq!(over.learning_ids, [1]);
+    }
+
+    #[test]
     fn learning_ids_follow_normalized_prompt_budget() {
         let mut second = learning("not injected", LearningSource::Chat);
         second.learning.id = 2;
