@@ -11,6 +11,7 @@ use super::{
 use crate::capabilities::parse_major_version;
 use ar_forge::{CommitStatus, CommitStatusState};
 use core::array;
+use core::cmp::Ordering;
 use core::future::Future;
 use core::hash::{Hash as _, Hasher as _};
 use core::time::Duration;
@@ -260,11 +261,10 @@ impl Client {
                     ids.push(run.id);
                 }
             }
-            if seen.len() == rows.total_count {
-                return Ok(ids);
-            }
-            if empty || seen.len() > rows.total_count {
-                break;
+            match (seen.len().cmp(&rows.total_count), empty) {
+                (Ordering::Equal, _) => return Ok(ids),
+                (Ordering::Less, false) => {}
+                (Ordering::Less, true) | (Ordering::Greater, _) => break,
             }
         }
         Err(incomplete("Actions run"))
@@ -687,6 +687,164 @@ mod tests {
                 .await,
             Err(Error::Api { status: 200, body }) if body == "incomplete Forgejo commit status pagination"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn action_jobs_reject_more_runs_than_reported_without_reading_another_page(
+    ) -> Result<(), Error> {
+        let (server, client) = fixture().await?;
+        version(&server, "17.0.0").await;
+        runs(&server, "1", 1, &[run(1, "head", 42), run(2, "head", 42)]).await;
+        assert!(matches!(
+            client.action_job_progress("base", "repo", 42, "head").await,
+            Err(Error::Api { status: 200, body }) if body == "incomplete Forgejo Actions run pagination"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_writers_serialize_case_aliases_but_allow_unrelated_revisions() {
+        let writers = StatusWriters::default();
+        let _held = writers.lock("base", "repo", "head").await;
+        // Poll once without waiting on a busy stripe. Different revisions can
+        // collide, so check for concurrency across a range of keys.
+        let available = async |sha: &str| {
+            tokio::select! {
+                biased;
+                _ = writers.lock("BASE", "REPO", sha) => true,
+                () = async {} => false,
+            }
+        };
+        assert!(!available("HEAD").await);
+        let mut concurrent = false;
+        let samples: usize = 64;
+        for revision in 0..samples {
+            if available(&format!("{revision:040x}")).await {
+                concurrent = true;
+                break;
+            }
+        }
+        assert!(concurrent, "every revision was blocked by the same writer");
+    }
+
+    #[tokio::test]
+    async fn review_wait_only_restarts_its_own_canceled_or_timed_out_wait() -> Result<(), Error> {
+        for (status, description, creator, restart) in [
+            ("error", CANCELED, "BOT", true),
+            ("error", TIMED_OUT, "bot", true),
+            ("error", CANCELED, "other", false),
+            ("error", "review failed", "bot", false),
+            ("success", TIMED_OUT, "bot", false),
+        ] {
+            let (server, client) = fixture().await?;
+            let previous: u64 = 41;
+            let row = json!({
+                "id": previous, "context": REVIEW_CONTEXT, "status": status,
+                "description": description, "creator": {"login": creator}
+            });
+            status_page(&server, "1", &[row]).await;
+            Mock::given(method("GET"))
+                .and(path("/forgejo/api/v1/user"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":"bot"})))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(STATUSES))
+                .and(body_json(json!({
+                    "state": "pending", "description": WAITING,
+                    "context": REVIEW_CONTEXT, "target_url": ""
+                })))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":previous + 1})))
+                .expect(u64::from(restart))
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client
+                    .update_review_wait_status("base", "repo", "head", None)
+                    .await?,
+                restart.then_some(42),
+                "{status} {description} by {creator}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_wait_does_not_close_a_newer_pending_status() -> Result<(), Error> {
+        let (server, client) = fixture().await?;
+        status_page(&server, "1", &[status_row(43, REVIEW_CONTEXT, "pending")]).await;
+        assert_eq!(
+            client
+                .update_review_wait_status(
+                    "base",
+                    "repo",
+                    "head",
+                    Some((42, ReviewWaitEnd::Canceled))
+                )
+                .await?,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_wait_requires_consistent_totals_before_starting_a_new_wait() -> Result<(), Error>
+    {
+        let id_created: u64 = 45;
+        for (total, complete) in [("2", true), ("3", false)] {
+            let (server, client) = fixture().await?;
+            for (page, count, id) in [("1", "2", 44), ("2", total, 43)] {
+                Mock::given(method("GET"))
+                    .and(path(STATUSES))
+                    .and(query_param("page", page))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("x-total-count", count)
+                            .set_body_json([status_row(id, "tests", "success")]),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path(STATUSES))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":id_created})))
+                .expect(u64::from(complete))
+                .mount(&server)
+                .await;
+            let result = client
+                .update_review_wait_status("base", "repo", "head", None)
+                .await;
+            if complete {
+                assert_eq!(result?, Some(45));
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Api { status: 200, body }) if body == "incomplete Forgejo commit status pagination")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_wait_rejects_invalid_status_rows_before_using_a_review() -> Result<(), Error> {
+        for (total, id) in [("0", 41), ("1", 0)] {
+            let (server, client) = fixture().await?;
+            Mock::given(method("GET"))
+                .and(path(STATUSES))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", total)
+                        .set_body_json([status_row(id, REVIEW_CONTEXT, "success")]),
+                )
+                .mount(&server)
+                .await;
+            assert!(matches!(
+                client.update_review_wait_status("base", "repo", "head", None).await,
+                Err(Error::Api { status: 200, body }) if body == "incomplete Forgejo commit status pagination"
+            ));
+        }
         Ok(())
     }
 }
