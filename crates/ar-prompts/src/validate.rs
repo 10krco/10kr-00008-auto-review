@@ -264,4 +264,82 @@ mod tests {
         let err = validate_review_output(json).expect_err("should err");
         assert!(matches!(err, ValidationError::SchemaMismatch(_)));
     }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the surrounding finding must remain valid"
+    )]
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "JSON fixture integers have no Rust type contract"
+    )]
+    fn malformed_citations_do_not_consume_evidence_slots() {
+        let note = "\u{e9}".repeat(120);
+        let json = serde_json::json!({"summary":"ok","findings":[{
+            "path":"a.rs","line_start":1,"severity":"warning","message":"m",
+            "evidence":[
+                {"path":"b.rs","line":0,"note":"zero"},
+                {"path":"","line":1,"note":"empty"},
+                {"path":"b.rs","line":2,"note":format!("{note}x")},
+                {"path":"b.rs","line":3,"note":note},
+                {"path":"b.rs","line":4,"note":"four"},
+                {"path":"b.rs","line":5,"note":"five"},
+                {"path":"b.rs","line":6,"note":"six"}
+            ]
+        }]});
+        let output = validate_review_output(&json.to_string()).expect("review");
+        let evidence = &output.findings.first().expect("finding").evidence;
+        assert_eq!(
+            evidence.iter().map(|item| item.line).collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        assert_eq!(evidence.first().expect("citation").note, note);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid findings must parse")]
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "JSON fixture integers have no Rust type contract"
+    )]
+    fn shortening_counts_each_affected_finding_once_and_preserves_original_messages() {
+        let title = "\u{e9}".repeat(100);
+        let message = "z".repeat(600);
+        let long_title = format!("word {title}");
+        let long_message = format!("more {message}");
+        for (headline, detail, count) in [
+            (&title, &message, 0),
+            (&long_title, &message, 1),
+            (&title, &long_message, 1),
+            (&long_title, &long_message, 1),
+        ] {
+            let json = serde_json::json!({"summary":"ok","findings":[{
+                "path":"a.rs","line_start":1,"severity":"warning","title":headline,"message":detail
+            }]});
+            let (output, affected) = with_truncation_count(&json.to_string()).expect("review");
+            let finding = output.findings.first().expect("finding");
+            assert_eq!(affected, count);
+            assert_eq!(
+                finding.title,
+                if headline == &title {
+                    title.as_str()
+                } else {
+                    "word\u{2026}"
+                }
+            );
+            assert_eq!(
+                finding.message,
+                if detail == &message {
+                    message.as_str()
+                } else {
+                    "more\u{2026}"
+                }
+            );
+            assert_eq!(
+                finding.original_message.as_ref(),
+                (detail == &long_message).then_some(&long_message)
+            );
+        }
+    }
 }

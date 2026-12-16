@@ -189,10 +189,7 @@ fn push_capped(out: &mut String, text: &str, max_bytes: usize, marker: &str) {
         out.push_str(text);
         return;
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
+    let cut = text.floor_char_boundary(max_bytes);
     out.push_str(text.get(..cut).unwrap_or_default());
     out.push_str(marker);
 }

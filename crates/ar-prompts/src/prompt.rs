@@ -994,6 +994,35 @@ mod tests {
     }
 
     #[test]
+    fn linked_issues_stop_when_only_an_empty_truncated_fence_fits() {
+        let overhead = fence_untrusted("linked_issue", &[], "x", 0, &TEST_NONCE).len();
+        let framing = fence_untrusted("linked_issue", &[], "x", 1, &TEST_NONCE).len() - 1;
+        for spare in [0, 1] {
+            let mut issues = LinkedIssues::default();
+            assert!(issues.push(&"a".repeat(4096), &TEST_NONCE));
+            let size = 8192 - issues.rendered.len() - overhead - framing - spare;
+            assert_eq!(issues.push(&"b".repeat(size), &TEST_NONCE), spare == 1);
+            assert_eq!(8192 - issues.rendered.len(), overhead + spare);
+        }
+    }
+
+    #[test]
+    fn prompt_keeps_full_checklists_and_one_newline_before_the_diff_closer() {
+        let checks = "x".repeat(8192);
+        let mut inputs = inputs_with_all_fields(&[]);
+        inputs.review_checklists = &checks;
+        for diff in ["+line", "+line\n"] {
+            inputs.diff = diff;
+            let rendered = render_review_prompt(&inputs);
+            assert_eq!(
+                fenced(&rendered, "review_checklists"),
+                format!("{checks}\n")
+            );
+            assert!(rendered.contains("```diff\n+line\n```\n"));
+        }
+    }
+
+    #[test]
     fn linked_issues_fit_complete_fences_inside_both_byte_limits() {
         let mut inputs = inputs_with_all_fields(&[]);
         let text = format!("Issue title\n{}", "\u{e9}".repeat(5_000));
