@@ -2493,9 +2493,11 @@ mod tests {
         deny_resolution: bool,
         inventory_error: bool,
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        reviews: Vec<PullReviewSummary>,
         revision: Option<(String, String)>,
         summary: Mutex<String>,
         threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
+        title_updates: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -2618,7 +2620,7 @@ mod tests {
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
-            Ok(Vec::new())
+            Ok(self.reviews.clone())
         }
 
         async fn post_commit_status(
@@ -2684,9 +2686,15 @@ mod tests {
             _owner: &str,
             _repo: &str,
             _pr_number: u64,
-            _title: Option<&str>,
+            title: Option<&str>,
             _body: Option<&str>,
         ) -> Result<(), ar_forge::HostError> {
+            if let Some(updated) = title {
+                self.title_updates
+                    .lock()
+                    .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                    .push(updated.to_owned());
+            }
             Ok(())
         }
     }
@@ -8043,5 +8051,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn submitted_approval() -> PullReviewSummary {
+        PullReviewSummary {
+            id: 2,
+            dismissed: false,
+            body: "Approved\nprior details".into(),
+            comments_count: Some(0),
+            commit_id: Some("head".into()),
+            state: "APPROVED".into(),
+            user: ar_forge::PrReviewCommentUser {
+                login: "review-bot".into(),
+                is_bot: true,
+            },
+        }
+    }
+
+    #[test]
+    fn submission_history_starts_after_the_budget_notice() {
+        let notice = PullReviewSummary {
+            body: budget_preamble(),
+            ..submitted_approval()
+        };
+        let mut reviews = vec![
+            PullReviewSummary {
+                id: 3,
+                ..submitted_approval()
+            },
+            notice,
+            PullReviewSummary {
+                id: 1,
+                ..submitted_approval()
+            },
+        ];
+        retain_after_exhaustion(&mut reviews, "review-bot", "head");
+        assert_eq!(
+            reviews
+                .into_iter()
+                .map(|review| review.id)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "inspect recorded title updates")]
+    async fn submission_refreshes_policy_evidence_and_clears_a_title_only_override() {
+        let host = FakeReviewHost {
+            reviews: vec![submitted_approval()],
+            ..Default::default()
+        };
+        let (llm, base, ignored, context) = (
+            Router::new(),
+            test_base_ref(),
+            GlobSet::empty(),
+            crate::ReviewContext::default(),
+        );
+        let mut args = thread_args(&host, &llm, "head", &base, &ignored, &context);
+        args.pr_metadata_check.enabled = true;
+        let mut request = CreateReviewRequest {
+            body: "Approved\nupdated details".into(),
+            comments: vec![],
+            commit_id: "head".into(),
+            event: ReviewEvent::Approved,
+        };
+        assert!(!submission_required(&args, &request, "review-bot").await);
+        request.body = "Policy changed".into();
+        assert!(submission_required(&args, &request, "review-bot").await);
+
+        args.pr_metadata_check.enabled = false;
+        assert!(!submission_required(&args, &request, "review-bot").await);
+        args.pr_title = "[override-approved] fix: propagate errors";
+        assert!(submission_required(&args, &request, "review-bot").await);
+        strip_override_marker_after_clean_review(&args, &request.event).await;
+        assert_eq!(
+            host.title_updates.into_inner().expect("title updates"),
+            ["fix: propagate errors"]
+        );
     }
 }

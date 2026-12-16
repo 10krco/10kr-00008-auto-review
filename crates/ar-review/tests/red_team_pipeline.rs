@@ -8625,3 +8625,64 @@ async fn history_replay_skips_replies_when_acknowledging_fixes() {
     let (_, outcome, _, _) = submit_with_history("", vec![], fixture, None).await;
     assert_eq!(outcome.publication.addressed, 0);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "recorded summary rollback through public submission"
+)]
+async fn submission_rejection_does_not_restore_an_oversized_summary() {
+    const ID: u64 = 8;
+    let old = format!("<!-- auto-review:summary v1 --> {}", "x".repeat(32 * 1024));
+    let fixture = RecordingHost {
+        rejection: Some(Rejection::Isolated(422)),
+        prior: vec![serde_json::from_value(
+            serde_json::json!({"id":ID,"user":{"login":"bot"},"body":old}),
+        )
+        .expect("summary")],
+        ..Default::default()
+    };
+    let (host, result, _, _) = try_submit(fixture, "", Vec::new(), None).await;
+    result.expect_err("rejected");
+    let edits = host.edits.into_inner().expect("edits");
+    let rollback = edits.last().expect("rollback");
+    assert_eq!(rollback.0, 8);
+    assert_eq!(
+        rollback.1,
+        "<!-- auto-review:summary v1 -->\n\nReview submission was not confirmed."
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "recorded review during summary publication"
+)]
+async fn submission_rechecks_an_approval_arriving_during_a_summary_only_update() {
+    let fixture = RecordingHost {
+        prior_event: Some("COMMENT"),
+        during_summary: Some(ar_forge::PullReviewSummary {
+            body: String::new(),
+            comments_count: Some(0),
+            commit_id: Some("head".to_owned()),
+            dismissed: false,
+            id: 23,
+            state: "APPROVED".into(),
+            user: ar_forge::PrReviewCommentUser {
+                is_bot: true,
+                login: "bot".into(),
+            },
+        }),
+        ..Default::default()
+    };
+    let (host, outcome, _, _) = submit_to(fixture, "", Vec::new()).await;
+    assert!(!host.summary().contains("Pending"));
+    assert!(outcome.review_id.is_some());
+    let reviews = host.posted_reviews.lock().expect("reviews");
+    assert_eq!(
+        reviews.first().expect("review").event,
+        ar_forge::ReviewEvent::Comment
+    );
+}
