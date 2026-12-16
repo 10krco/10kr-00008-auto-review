@@ -58,10 +58,12 @@ async fn doctor_distinguishes_reachability_from_authentication() -> TestResult {
     assert!(report.contains("[SKIP] llm"));
     assert!(report.contains("[PASS] webhook-secret") && report.contains("16 chars, OK"));
     let git = Command::new("git").arg("--version").output()?;
-    assert!(
-        report.contains(String::from_utf8(git.stdout)?.trim()),
-        "{report}"
-    );
+    let version = String::from_utf8(git.stdout)?;
+    if let Some(warning) = ar_review::local_diff_git_version_warning(&version) {
+        assert!(report.contains(&warning), "{report}");
+    } else {
+        assert!(report.contains(version.trim()), "{report}");
+    }
     let authenticated = cmd.args(["--token", "fixture"]).output()?;
     assert!(authenticated.status.success(), "{authenticated:?}");
     let result = String::from_utf8(authenticated.stdout)?;
