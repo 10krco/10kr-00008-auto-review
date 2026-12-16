@@ -2113,3 +2113,210 @@ async fn forgejo_transition_retries_an_obsolete_watch_but_push_does_not() {
         assert_eq!(fixture.recorder.jobs().len(), expected);
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    reason = "The signed review fixture requires a repository name"
+)]
+async fn forgejo_routing_rejects_invalid_submission_paths_before_inventory() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    for (owner, name) in [("..", "r"), ("o", "r/extra")] {
+        let mut event: Value =
+            serde_json::from_slice(&pr_payload("reviewed", false)).expect("review");
+        event["repository"]["owner"]["login"] = owner.into();
+        event["repository"]["name"] = name.into();
+        assert_eq!(
+            fixture
+                .post_payload("pull_request_review_comment", event, owner)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert!(fixture.requests().await.is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "Only one close is eligible for the outcome queue"
+)]
+async fn forgejo_routing_queues_only_a_safe_close_with_a_hex_head() {
+    use tokio::sync::mpsc;
+    let (tx, mut queue) = mpsc::channel(8);
+    let mut state = AppState::new("unused", Arc::new(NoOpDispatcher));
+    state.outcomes = Some(tx);
+    for (owner, name, head) in [
+        ("..", "r", "abcd"),
+        ("o", "r/r", "abcd"),
+        ("o", "r", ""),
+        ("o", "r", "xyz"),
+        ("o", "r", "deadbeef"),
+    ] {
+        assert_eq!(
+            accept_close(
+                &state,
+                "forgejo",
+                owner.into(),
+                name.into(),
+                PR,
+                head.into(),
+                true
+            )
+            .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    let (key, head, outcome) = queue.try_recv().expect("valid close");
+    assert_eq!(key.pr_number, PR);
+    assert_eq!(head, "deadbeef");
+    assert_eq!(outcome, "merged");
+    assert!(queue.is_empty());
+}
+
+#[test]
+#[expect(clippy::expect_used, reason = "Fixture pull requests must deserialize")]
+fn forgejo_routing_announces_only_actionable_non_drafts() {
+    use std::io::sink;
+    use tracing::subscriber::set_default;
+    let announcements = Arc::new(AtomicUsize::default());
+    let count = Arc::clone(&announcements);
+    let _guard = set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                sink()
+            })
+            .finish(),
+    );
+    for (payload, announced) in [
+        (pr_payload("opened", false), true),
+        (pr_payload("opened", true), false),
+        (pr_payload("assigned", false), false),
+        (
+            review_requested_pr_payload("Auto-Review", false, "open"),
+            true,
+        ),
+        (review_requested_pr_payload("other", false, "open"), false),
+        (
+            review_requested_pr_payload("auto-review", false, "closed"),
+            false,
+        ),
+    ] {
+        let event = serde_json::from_slice(&payload).expect("pull request");
+        assert_eq!(
+            accept_without_review(&event, "auto-review").status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            announcements.swap(0, Ordering::Relaxed),
+            usize::from(announced)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "The webhook fixture must have a Forgejo client and a valid mention"
+)]
+async fn forgejo_routing_pending_chat_needs_a_follow_up_to_join_the_poller() {
+    use std::io::sink;
+    use tracing::subscriber::set_default;
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let cursors = SharedCommentCursors::default();
+    let key = PrKey {
+        owner: "o".into(),
+        repo: "r".into(),
+        pr_number: PR,
+    };
+    let route = match claim_chat_route(&cursors, key, ROOT).await {
+        ChatClaim::Owned(route) => Some(route),
+        ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped => None,
+    }
+    .expect("poller owns the initial claim");
+    let holders = Arc::strong_count(&route);
+    let state = chat_state(&fixture).with_chat_comment_cursors(cursors);
+    let mention = || serde_json::from_value(mention_payload(ROOT)).expect("mention");
+    let diagnostics = Arc::new(AtomicUsize::default());
+    let count = Arc::clone(&diagnostics);
+    let guard = set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                sink()
+            })
+            .finish(),
+    );
+    route_comment_chat(&state, mention(), ChatCommand::Help, None::<fn()>).await;
+    drop(guard);
+    assert_eq!(diagnostics.load(Ordering::Relaxed), 1);
+    // On this current-thread runtime no spawned classifier can run before we yield.
+    assert_eq!(
+        Arc::strong_count(&route),
+        holders,
+        "no extra classifier holds the route"
+    );
+    let (tx, rx) = oneshot::channel();
+    route_comment_chat(
+        &state,
+        mention(),
+        ChatCommand::Help,
+        Some(move || {
+            let _sent = tx.send(());
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("follow-up deadline")
+        .expect("follow-up");
+    assert!(route.get().is_some());
+    assert!(fixture.requests().await.is_empty());
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "The signed mention fixture requires a Forgejo client"
+)]
+fn chat_state(fixture: &Fixture) -> AppState {
+    fixture.state.clone().with_chat(crate::ChatDeps {
+        forgejo: Arc::clone(&fixture.state.forgejo.as_ref().expect("forgejo").host),
+        llm: Arc::new(ar_llm::Router::new()),
+        learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+    })
+}
+
+#[tokio::test]
+async fn forgejo_routing_without_a_poller_admits_help_and_its_follow_up() {
+    let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let comments = "/api/v1/repos/o/r/issues/7/comments";
+    Mock::given(method("POST"))
+        .and(path(comments))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":ROOT})))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    fixture.app = build_router(chat_state(&fixture));
+    assert_eq!(
+        fixture
+            .post_payload("issue_comment", mention_payload(ROOT), "help")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    eventually(|| async {
+        fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.url.path() == comments)
+    })
+    .await;
+    fixture.idle().await;
+    assert_eq!(fixture.recorder.jobs().len(), 1);
+}

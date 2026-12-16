@@ -1728,12 +1728,17 @@ mod tests {
 
     #[tokio::test]
     async fn ci_review_endpoint_fetches_matching_pr_and_dispatches_review_job() {
-        ci_review_with_worker_policy(false).await;
+        ci_review_with_worker_policy(false, false).await;
     }
 
     #[tokio::test]
     async fn ci_review_endpoint_discarded_when_repository_switches_before_worker_admission() {
-        ci_review_with_worker_policy(true).await;
+        ci_review_with_worker_policy(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn ci_review_endpoint_discarded_when_pr_becomes_draft_before_worker_admission() {
+        ci_review_with_worker_policy(false, true).await;
     }
 
     #[expect(
@@ -1809,26 +1814,29 @@ mod tests {
         clippy::unwrap_used,
         reason = "The webhook request and its in-process routing must succeed before checking the response"
     )]
-    async fn ci_review_with_worker_policy(switch_to_webhook: bool) {
+    async fn ci_review_with_worker_policy(switch_to_webhook: bool, becomes_draft: bool) {
         use ar_forgejo::Client as ForgejoClient;
         use core::sync::atomic::{AtomicBool, Ordering};
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
         let forgejo = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/repos/o/r/pulls/42"))
-            .and(header("Authorization", "token forgejo-token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "number": PR_NUMBER,
-                "title": "fix: ci-triggered review",
-                "body": "review this exact actions head",
-                "head": {"ref": "topic", "sha": "deadbeef"},
-                "base": {"ref": "main", "sha": "cafef00d"}
-            })))
-            .expect(2)
-            .mount(&forgejo)
-            .await;
+        for draft in [false, becomes_draft] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/repos/o/r/pulls/42"))
+                .and(header("Authorization", "token forgejo-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "number": PR_NUMBER, "draft":draft,
+                    "title": "fix: ci-triggered review",
+                    "body": "review this exact actions head",
+                    "head": {"ref": "topic", "sha": "deadbeef"},
+                    "base": {"ref": "main", "sha": "cafef00d"}
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&forgejo)
+                .await;
+        }
         let policy_read = AtomicBool::new(false);
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
@@ -1840,7 +1848,7 @@ mod tests {
                     ResponseTemplate::new(404)
                 }
             })
-            .expect(2)
+            .expect(if becomes_draft { 1 } else { 2 })
             .mount(&forgejo)
             .await;
 
@@ -1874,7 +1882,7 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let jobs = recorder.jobs();
-        if switch_to_webhook {
+        if switch_to_webhook || becomes_draft {
             assert!(jobs.is_empty());
             return;
         }
