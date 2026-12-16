@@ -2419,6 +2419,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quoted_comment_ids_require_a_matching_pull_and_decimal_digits() {
+        let (server, client) = mock_client().await;
+        let link = |fragment: &str| format!("{}/o/r/pulls/7#issuecomment-{fragment}", server.uri());
+        assert_eq!(client.quoted_comment_id("o", "r", 7, &link("42")), Some(42));
+        assert_eq!(client.quoted_comment_id("o", "r", 8, &link("42")), None);
+        // Rust's unsigned integer parser accepts a leading plus sign.
+        assert_eq!(client.quoted_comment_id("o", "r", 7, &link("+42")), None);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the reaction inventory must be readable"
+    )]
+    async fn comment_reactions_preserve_the_symbol_and_deleted_accounts() {
+        let (server, client) = mock_client().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/issues/comments/42/reactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"content":"+1", "user":{"login":"alice"}},
+                {"content":"eyes", "user":null}
+            ])))
+            .mount(&server)
+            .await;
+        let reactions = client
+            .list_comment_reactions("o", "r", 42)
+            .await
+            .expect("reactions");
+        let observed: Vec<_> = reactions
+            .iter()
+            .map(|reaction| (reaction.content.as_str(), reaction.user_login.as_str()))
+            .collect();
+        assert_eq!(observed, [("+1", "alice"), ("eyes", "")]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "valid timestamps must yield ordering keys"
+    )]
+    fn comment_order_uses_the_instant_then_id_and_requires_a_timestamp() {
+        let order = |id: u64, time: Option<&str>| {
+            let comment = serde_json::from_value(serde_json::json!({
+                "id":id, "created_at":time, "user":{"login":"bob"}
+            }))
+            .expect("review comment");
+            review_comment_order(&comment)
+        };
+        let earlier = order(44, Some("2026-01-02T00:00:00+01:00")).expect("earlier");
+        let first = order(42, Some("2026-01-01T23:00:01Z")).expect("first");
+        let second = order(43, Some("2026-01-02T00:00:01+01:00")).expect("second");
+        assert!(earlier < first);
+        assert_eq!(first.0, second.0);
+        assert_eq!((first.1, second.1), (42, 43));
+        assert_eq!(order(45, None), None);
+        assert_eq!(order(46, Some("invalid")), None);
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::default_numeric_fallback,
         reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
@@ -2438,8 +2497,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let id = client
-            .post_issue_comment("o", "r", 7, "hi from the bot")
+        let id = ReviewHost::post_issue_comment(&client, "o", "r", 7, "hi from the bot")
             .await
             .expect("ok");
         assert_eq!(id, 42);
@@ -2959,8 +3017,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let comments = client
-            .list_pr_review_comments("o", "r", 7)
+        let comments = ReviewHost::list_pr_review_comments(&client, "o", "r", 7)
             .await
             .expect("ok");
         assert_eq!(comments.len(), 51);
@@ -3104,8 +3161,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let got = client
-            .list_pull_review_comments("o", "r", 7, 3)
+        let got = ReviewHost::list_pull_review_comments(&client, "o", "r", 7, 3)
             .await
             .expect("comments");
         assert_eq!(got.len(), 60);
