@@ -166,21 +166,9 @@ fn parse_positive_usize_env(name: &str, raw: Option<String>) -> Option<usize> {
 
 /// Cut `text` to at most `max_bytes` bytes, backing off to the nearest
 /// earlier char boundary so the result stays valid UTF-8.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "the loop condition guarantees cut > 0 before each decrement, so it cannot underflow"
-)]
-fn truncate_at_char_boundary(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = text;
-    out.truncate(cut);
-    out
+fn truncate_at_char_boundary(mut text: String, max_bytes: usize) -> String {
+    text.truncate(text.floor_char_boundary(max_bytes));
+    text
 }
 
 /// Embed each symbol via the router's Embedding tier with the
@@ -789,5 +777,73 @@ mod tests {
         assert_eq!(calls[0].len(), 10);
         assert_eq!(calls[1].len(), 10);
         assert_eq!(calls[2].len(), 5);
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture failures should report the failed operation"
+    )]
+    fn indexing_process_overrides() {
+        use std::process::Command;
+        if env::var_os("AR_TEST_INDEX_CHILD").is_some() {
+            let cfg = EmbedConfig::from_env();
+            assert_eq!(cfg.input_cap_bytes, 7);
+            assert_eq!(cfg.batch_size, 3);
+            return;
+        }
+        let child = Command::new(env::current_exe().expect("test executable"))
+            .args(["--exact", "embed::tests::indexing_process_overrides"])
+            .env("AR_TEST_INDEX_CHILD", "1")
+            .env("AR_EMBED_INPUT_CAP_BYTES", "7")
+            .env("AR_EMBED_BATCH_SIZE", "3")
+            .output()
+            .expect("run isolated lookup");
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn indexing_mismatched_dimensions_have_no_similarity() {
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 1.0]).to_bits(), 0);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture failures should report the failed operation"
+    )]
+    async fn indexing_batches_count_only_shortened_inputs() {
+        use std::fs;
+        let (log, _guard) = crate::debug_log();
+        let embedder = Arc::new(DeterministicEmbedder::new());
+        let router = Router::new().with(
+            ModelTier::Embedding,
+            Arc::<DeterministicEmbedder>::clone(&embedder),
+        );
+        let cfg = EmbedConfig {
+            input_cap_bytes: 4,
+            batch_size: 3,
+        };
+        let files = HashMap::from([("a.rs".into(), "abc\u{e9}\n1234\nx".into())]);
+        let symbols = [
+            isym("a.rs", "a", 1, 1),
+            isym("a.rs", "b", 2, 2),
+            isym("a.rs", "c", 3, 3),
+        ];
+        let _embedded = embed_symbols_with_config(&router, &symbols, &files, &cfg)
+            .await
+            .expect("embed");
+        assert_eq!(
+            *embedder.seen.lock().expect("captured inputs"),
+            [["abc", "1234", "x"]]
+        );
+        let logs = fs::read_to_string(log.path()).expect("read log");
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("embedding batch")
+                    && line.contains("truncated_in_batch=1")),
+            "{logs}"
+        );
     }
 }

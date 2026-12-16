@@ -391,6 +391,7 @@ mod tests {
         let v2 = esym("a.rs", "x", 1, vec![0.0, 1.0]);
         store.upsert(slice::from_ref(&v2), &scope()).await.unwrap();
         assert_eq!(store.len().await, 1);
+        assert!(!store.is_empty().await);
         let r = store.query_nearest(&[0.0, 1.0], 1, &scope()).await.unwrap();
         assert!(r[0].score > 0.99);
         assert_eq!(r[0].symbol.embedding, vec![0.0, 1.0]);
