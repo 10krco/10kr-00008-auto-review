@@ -3387,6 +3387,7 @@ C100\0src.rs\0copy.rs\0T\0link\0";
         use crate::config::ReviewSettings;
         let (mut workspace, _, _, _) = restored_workspace().await;
         let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
         for path in [".github", ".cursor", "src"] {
             fs::create_dir_all(dir.join(path)).unwrap();
         }
@@ -3409,7 +3410,7 @@ C100\0src.rs\0copy.rs\0T\0link\0";
         let mut report = Guidance::default();
         let mut blocks = GuidelineBlocks::default();
         workspace
-            .collect_guidelines(&["src/lib.rs".into()], &mut blocks, "nonce", &mut report)
+            .collect_guidelines(&["src/lib.rs".into()], &mut blocks, &nonce, &mut report)
             .await;
         let disclosure = report.disclosure("default", &ReviewSettings::default(), 0, &[]);
         let rows: Vec<_> = disclosure
@@ -3509,6 +3510,7 @@ C100\0src.rs\0copy.rs\0T\0link\0";
     async fn guideline_collection_accepts_files_at_the_size_limit() {
         let (workspace, _, _, _) = restored_workspace().await;
         let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
         let path = "AGENTS.md";
         fs::write(dir.join(path), "a".repeat(64 * 1024)).unwrap();
         let oid = fixture_git(dir, &["hash-object", "-w", path]).await;
@@ -3522,7 +3524,7 @@ C100\0src.rs\0copy.rs\0T\0link\0";
                 dir,
                 &exact,
                 &mut GuidelineBlocks::default(),
-                "nonce",
+                &nonce,
                 &[],
                 true,
                 &mut None
@@ -3537,9 +3539,11 @@ C100\0src.rs\0copy.rs\0T\0link\0";
     #[expect(clippy::unwrap_used, reason = "local blobs and budget boundaries")]
     async fn guideline_collection_distinguishes_mixed_and_uniform_sections() {
         use ar_prompts::fence_untrusted;
-        const PRIOR_BYTES: usize = 8_160;
+        // Four prior files leave 152 bytes, enough for the file fence but not a section fence.
+        const PRIOR_BYTES: usize = 8_154;
         let (workspace, _, _, _) = restored_workspace().await;
         let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
         let path = "AGENTS.md";
         let rule = format!("## Review guidelines\n{}\n", "a".repeat(7_800));
         let cases: [(usize, usize, GuidelineStatus); 2] = [
@@ -3550,12 +3554,12 @@ C100\0src.rs\0copy.rs\0T\0link\0";
             // Leave room for one complete section only in the mixed case.
             let mut blocks = GuidelineBlocks::default();
             for _ in 0..prior_files {
-                let overhead = fence_untrusted("guidelines", &[("path", "prior")], "x", 1, "nonce")
+                let overhead = fence_untrusted("guidelines", &[("path", "prior")], "x", 1, &nonce)
                     .len()
                     .saturating_sub(1);
                 let size = PRIOR_BYTES.saturating_sub(overhead);
                 assert_eq!(
-                    blocks.push_file("prior", &"x".repeat(size), "nonce"),
+                    blocks.push_file("prior", &"x".repeat(size), &nonce),
                     GuidelineStatus::Applied
                 );
             }
@@ -3566,7 +3570,7 @@ C100\0src.rs\0copy.rs\0T\0link\0";
                 oid: oid.trim().into(),
                 size: rule.len() * count,
             };
-            let status = append_guideline(dir, &entry, &mut blocks, "nonce", &[], true, &mut None)
+            let status = append_guideline(dir, &entry, &mut blocks, &nonce, &[], true, &mut None)
                 .await
                 .unwrap();
             assert_eq!(status, expected);
