@@ -278,6 +278,20 @@ fn check_close(
     Ok(())
 }
 
+/// Retain hunk text only for heads with a remaining judgment budget.
+fn judgment_paths(rows: &[StoredFinding], available: usize) -> HashSet<&str> {
+    if available > 0 {
+        rows.iter().map(|row| row.finding.path.as_str()).collect()
+    } else {
+        HashSet::new()
+    }
+}
+
+/// Earlier findings on the same head may have consumed the last slot.
+fn can_judge(available: usize, current: Verdict) -> bool {
+    available > 0 && matches!(current, Verdict::Pending)
+}
+
 /// Collect bounded evidence across heads and retain the snapshot for conditional writes.
 async fn evaluate(
     host: &dyn ReviewHost,
@@ -304,11 +318,7 @@ async fn evaluate(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
-        let candidates = if available > 0 {
-            rows.iter().map(|row| row.finding.path.as_str()).collect()
-        } else {
-            HashSet::new()
-        };
+        let candidates = judgment_paths(&rows, available);
         let files = compare(host, key, &posted, final_head_sha, &candidates).await;
         for row in rows {
             let current = classify(files.as_ref(), &row);
@@ -320,9 +330,7 @@ async fn evaluate(
             };
             let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
             let unchanged_result = unchanged(&row, final_head_sha, needs_judge, outcome);
-            if let Some(configured) =
-                judge.filter(|_| available > 0 && matches!(current, Verdict::Pending))
-            {
+            if let Some(configured) = judge.filter(|_| can_judge(available, current)) {
                 if let Some(item) = files
                     .as_ref()
                     .and_then(|changes| changes.verified_file(&row.finding.path))
@@ -619,4 +627,128 @@ fn unchanged(
                 | ("pending", Verdict::Pending)
                 | ("not_addressed", Verdict::NotAddressed)
         )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "invalid fixture data or poisoned label storage fails the test"
+)]
+mod tests {
+    use super::{
+        check_close, observe, observed_outcome, unchanged, Comparison, EvaluationError,
+        EvaluationResult, FindingOutcome, OutcomeObserver, PathEvidence, ReviewSeverity,
+        StoredFinding, Verdict,
+    };
+    use core::slice;
+    use std::sync::Mutex;
+
+    /// Collect only the labels exposed by the observer.
+    #[derive(Default)]
+    struct Labels(Mutex<Vec<(FindingOutcome, ReviewSeverity)>>);
+
+    impl OutcomeObserver for Labels {
+        fn evaluation(&self, _: EvaluationResult) {}
+        fn finding(&self, outcome: FindingOutcome, severity: ReviewSeverity) {
+            self.0.lock().expect("labels").push((outcome, severity));
+        }
+        fn judge_call(&self) {}
+    }
+
+    /// A persisted row from a merge, including fields predating the close observation.
+    fn merged_row() -> StoredFinding {
+        serde_json::from_value(serde_json::json!({
+            "pr":{"provider":"github","owner":"o","repo":"r","pr_number":1},
+            "finding":{"finding_id":"a","fp_anchor":"b","fp_text":"c","path":"src/lib.rs",
+                "line_start":1,"severity":"error","category":"correctness","title":"issue","message_excerpt":"short"},
+            "coordinate_version":1,"posted_at":10,"review_id":1,"head_sha":"first",
+            "outcome":"not_addressed","outcome_source":"deterministic",
+            "pr_state_at_eval":"merged","final_head_sha":"last",
+            "reactions_negative":0,"reactions_positive":0
+        })).expect("stored finding")
+    }
+
+    #[test]
+    fn exhausted_budget_skips_hunk_retention_and_later_judgments() {
+        let rows = [merged_row()];
+        assert!(super::judgment_paths(&rows, 0).is_empty());
+        assert!(super::judgment_paths(&rows, 1).contains("src/lib.rs"));
+        assert!(super::can_judge(1, Verdict::Pending));
+        assert!(!super::can_judge(0, Verdict::Pending));
+        assert!(!super::can_judge(1, Verdict::NotAddressed));
+    }
+
+    #[test]
+    fn legacy_merge_rejects_a_close_on_a_different_head() {
+        let rows = [merged_row()];
+        assert!(matches!(
+            check_close(&rows, "other", "closed"),
+            Err(EvaluationError::HeadConflict)
+        ));
+        check_close(&rows, "last", "closed").expect("same head");
+    }
+
+    #[test]
+    fn retry_reuses_only_matching_deterministic_evidence() {
+        let row = merged_row();
+        assert!(matches!(
+            observed_outcome(Verdict::Unknown, &row, "last"),
+            Verdict::NotAddressed
+        ));
+        assert!(matches!(
+            observed_outcome(Verdict::Unknown, &row, "other"),
+            Verdict::Unknown
+        ));
+        assert!(unchanged(&row, "last", false, Verdict::NotAddressed));
+        assert!(!unchanged(&row, "last", false, Verdict::Pending));
+    }
+
+    #[test]
+    fn judgment_requires_a_valid_patch_and_independent_path_evidence() {
+        let mut comparison = Comparison {
+            valid_patch: true,
+            ..Comparison::default()
+        };
+        comparison.files.entry("lib.rs".into()).or_default();
+        assert!(comparison.verified_file("lib.rs").is_none());
+        comparison
+            .path_evidence
+            .insert("lib.rs".into(), PathEvidence::Changed);
+        assert!(comparison.verified_file("lib.rs").is_some());
+        comparison.valid_patch = false;
+        assert!(comparison.verified_file("lib.rs").is_none());
+    }
+
+    #[test]
+    fn merged_findings_keep_their_disposition_and_closed_findings_share_one_label() {
+        let mut row = merged_row();
+        for (name, severity) in [
+            ("error", ReviewSeverity::Error),
+            ("warning", ReviewSeverity::Warning),
+            ("note", ReviewSeverity::Note),
+        ] {
+            row.finding.severity = name.into();
+            for (stored, label) in [
+                ("addressed", FindingOutcome::Addressed),
+                ("not_addressed", FindingOutcome::NotAddressed),
+                ("dismissed_incorrect", FindingOutcome::DismissedIncorrect),
+                ("dismissed_wont_fix", FindingOutcome::DismissedWontFix),
+                ("pending", FindingOutcome::Pending),
+                ("unknown", FindingOutcome::Unknown),
+            ] {
+                row.outcome = stored.into();
+                let labels = Labels::default();
+                observe(&labels, slice::from_ref(&row), "merged");
+                observe(&labels, slice::from_ref(&row), "closed");
+                assert!(
+                    labels.0.into_inner().expect("labels")
+                        == [
+                            (label, severity),
+                            (FindingOutcome::ClosedUnmerged, severity)
+                        ],
+                    "{name} {stored}"
+                );
+            }
+        }
+    }
 }
