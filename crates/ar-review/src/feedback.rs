@@ -482,7 +482,10 @@ pub(crate) fn embedding_text(finding: &ReviewFinding) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_suppression, Decision, Neighbour, Policy};
+    use super::{
+        decide_suppression, disclosure_budget, Batch, Decision, FindingEmbedding, History,
+        Neighbour, Policy, PrScope, Router,
+    };
     use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewSeverity};
 
     fn candidate() -> ReviewFinding {
@@ -499,6 +502,116 @@ mod tests {
             message: "style nit".into(),
             title: String::new(),
             category: FindingCategory::Style,
+        }
+    }
+
+    #[test]
+    fn operator_thresholds_accept_endpoints_but_reject_invalid_or_empty_windows() {
+        for similarity in [0.0, 1.0] {
+            assert_eq!(
+                Policy::configured(None, Some(similarity), Some(1), Some(1)),
+                Ok(Policy {
+                    similarity,
+                    min_matches: 1,
+                    max_age: 86_400,
+                    ..Policy::default()
+                })
+            );
+        }
+        for similarity in [-0.1, 1.1, f32::NAN] {
+            assert_eq!(
+                Policy::configured(None, Some(similarity), None, None),
+                Err("AR_FEEDBACK_SIMILARITY must be between 0 and 1")
+            );
+        }
+        assert_eq!(
+            Policy::configured(None, None, Some(0), None),
+            Err("AR_FEEDBACK_MIN_MATCHES must be positive")
+        );
+        for days in [-1, 0, i64::MAX] {
+            assert_eq!(Policy::configured(None, None, None, Some(days)), Err("AR_FEEDBACK_MAX_AGE_DAYS must be a positive number of days representable in seconds"));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "in-memory history fixture")]
+    async fn protected_only_reviews_need_no_comparison_decisions() {
+        use ar_index::InMemoryFindingStore;
+        let store = InMemoryFindingStore::new().await.expect("store");
+        let history = History {
+            llm: &Router::new(),
+            owner: "o",
+            repo: "r",
+            provider: "forgejo",
+            pr_number: 1,
+            store: &store,
+        };
+        let mut warning = candidate();
+        warning.category = FindingCategory::Correctness;
+        let mut batch = Batch::default();
+        batch.vectors.push(FindingEmbedding {
+            embedding: vec![1.0],
+            embed_text: super::embedding_text(&warning),
+            embedding_model: "fixture".into(),
+        });
+        let mut decisions = Vec::new();
+        history
+            .compare(&[warning], Policy::default(), 0, &mut batch, &mut decisions)
+            .await;
+        assert_eq!(decisions, Vec::<Decision>::new());
+    }
+
+    fn suppress() -> Decision {
+        Decision::Suppress {
+            addressed: 0,
+            dismissed: 3,
+            distinct_prs: 2,
+        }
+    }
+
+    #[test]
+    fn disclosure_uses_patch_scope_when_the_changed_file_list_is_empty() {
+        let scope = PrScope::from_diff(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+ok\n",
+        );
+        for (paths, expected) in [(vec![], 1), (vec!["b.rs".to_owned()], 0)] {
+            let mut batch = Batch::default();
+            let mut findings = vec![candidate()];
+            batch.enforce(&mut findings, vec![suppress()], (&scope, &paths));
+            assert_eq!(batch.suppressed(), expected);
+            assert_eq!(batch.disclosure.is_empty(), expected == 0);
+            assert_eq!(findings.len(), 1 - expected);
+        }
+    }
+
+    #[test]
+    fn disclosure_keeps_a_warning_when_its_complete_row_cannot_fit() {
+        let scope = PrScope::from_diff(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+ok\n",
+        );
+        let row = "- warning | a.rs:1 | style nit | 3 dismissed on 2 PRs, 0 addressed\n";
+        assert_eq!(disclosure_budget(&[candidate()]), 8192);
+        for extra in [0, 1] {
+            let mut protected = candidate();
+            protected.severity = ReviewSeverity::Error;
+            // Reserve 16 KiB for the header, then two 256-byte labels plus both paths and messages.
+            protected.title = "x".repeat(
+                16 * 1024 - 512 - 2 * ("a.rs".len() + "style nit".len()) - row.len() + extra,
+            );
+            let mut findings = vec![candidate(), protected.clone()];
+            let mut batch = Batch::default();
+            batch.enforce(
+                &mut findings,
+                vec![suppress(), Decision::Keep],
+                (&scope, &[]),
+            );
+            if extra == 0 {
+                assert_eq!(findings, [protected]);
+                assert!(batch.disclosure.contains(row));
+            } else {
+                assert_eq!(findings, [candidate(), protected]);
+                assert_eq!(batch.disclosure, "");
+            }
         }
     }
 
