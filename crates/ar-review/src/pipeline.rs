@@ -3645,7 +3645,14 @@ mod tests {
                 crate::ReviewContext::default(),
             );
             let args = thread_args(&host, &llm, head, &base, &ignored, &context);
-            let mut status = reconcile(&args, &llm, diff, "nonce", None).await;
+            let mut status = reconcile(
+                &args,
+                &llm,
+                diff,
+                &fence_nonce(args.head_sha, process_nonce_salt()),
+                None,
+            )
+            .await;
             let request = judge.requests().pop().expect("assessment");
             assert_eq!(request.temperature, Some(0.0));
             assert!(request
@@ -3694,7 +3701,14 @@ mod tests {
             crate::ReviewContext::default(),
         );
         let args = thread_args(&host, &llm, "head", &base, &ignored, &context);
-        let status = reconcile(&args, &llm, "", "nonce", None).await;
+        let status = reconcile(
+            &args,
+            &llm,
+            "",
+            &fence_nonce(args.head_sha, process_nonce_salt()),
+            None,
+        )
+        .await;
         assert!(status.blocks());
         let mut summary = String::new();
         status.append_reasons(&mut summary);
@@ -3745,7 +3759,14 @@ mod tests {
             let ignored = crate::build_glob_set(&["ignored".to_owned()]);
             let context = crate::ReviewContext::default();
             let args = thread_args(&host, &llm, &head, &reference, &ignored, &context);
-            let mut status = reconcile(&args, &llm, "", "nonce", Some(&workspace)).await;
+            let mut status = reconcile(
+                &args,
+                &llm,
+                "",
+                &fence_nonce(args.head_sha, process_nonce_salt()),
+                Some(&workspace),
+            )
+            .await;
             let request = judge.requests().pop().expect("assessment");
             let prompt = &request.messages.first().expect("context").content;
             assert_eq!(prompt.contains("+propagate error"), visible, "{path}");
