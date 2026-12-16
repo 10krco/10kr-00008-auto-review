@@ -2337,8 +2337,12 @@ fn review_outcome(
 }
 
 #[cfg(test)]
-mod tests {
-    mod diagnostics {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "share review fixtures with later revision tests"
+)]
+pub(crate) mod tests {
+    pub mod diagnostics {
         use super::{
             apply_severity_floor, drop_findings_outside_changed_paths, log_review_target,
             output_with_paths, prepare_diffs, test_base_ref, thread_args, FakeReviewHost, GlobSet,
@@ -2385,7 +2389,7 @@ mod tests {
             fn record_follows_from(&self, _: &Id, _: &Id) {}
         }
 
-        fn assert_events(action: impl FnOnce(), field: &str, expected: &[(Level, &str)]) {
+        pub fn assert_events(action: impl FnOnce(), field: &str, expected: &[(Level, &str)]) {
             let capture = Capture::default();
             with_default(capture.clone(), action);
             let events = capture.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2613,23 +2617,31 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeReviewHost {
-        capped: bool,
-        deny_resolution: bool,
-        inventory_error: bool,
-        inventory_reads: AtomicUsize,
-        posted_reviews: Mutex<Vec<CreateReviewRequest>>,
-        reviews: Vec<PullReviewSummary>,
-        revision: Option<(String, String)>,
-        summary: Mutex<String>,
-        threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
-        title_updates: Mutex<Vec<String>>,
+    pub struct FakeReviewHost {
+        pub capabilities: ar_forge::HostCapabilities,
+        pub capped: bool,
+        pub comparisons: Mutex<Vec<String>>,
+        pub delta: String,
+        pub deny_resolution: bool,
+        pub inventory_error: bool,
+        pub inventory_reads: AtomicUsize,
+        pub posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        pub reads: AtomicUsize,
+        pub reviews: Vec<PullReviewSummary>,
+        pub revision: Option<(String, String)>,
+        pub summary: Mutex<String>,
+        pub threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
+        pub title_updates: Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl ReviewHost for FakeReviewHost {
         async fn bot_login(&self) -> Result<String, ar_forge::HostError> {
             Ok("review-bot".to_owned())
+        }
+
+        async fn capabilities(&self) -> ar_forge::HostCapabilities {
+            self.capabilities
         }
 
         #[expect(
@@ -2662,6 +2674,35 @@ mod tests {
             _head: &str,
         ) -> Result<String, ar_forge::HostError> {
             Ok("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned())
+        }
+
+        async fn get_file_content(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>, ar_forge::HostError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        async fn get_outcome_diff(
+            &self,
+            _: &str,
+            _: &str,
+            base: &str,
+            _: &str,
+        ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+            self.comparisons
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(base.to_owned());
+            Ok(ar_forge::OutcomeDiff {
+                diff: self.delta.clone(),
+                inventory: None,
+                path_evidence: HashMap::new(),
+            })
         }
 
         async fn get_pr_diff(
@@ -2926,7 +2967,7 @@ mod tests {
         }
     }
 
-    fn test_base_ref() -> BaseRef {
+    pub fn test_base_ref() -> BaseRef {
         BaseRef {
             name: "main".to_owned(),
             sha: "base".to_owned(),
@@ -3506,7 +3547,11 @@ mod tests {
         run_follow_up(anchor, addressed, suffix, deny_resolution, None, "", None).await
     }
 
-    fn follow_up_router(addressed: bool, token_cap: Option<u64>, quote: Option<&str>) -> Router {
+    pub fn follow_up_router(
+        addressed: bool,
+        token_cap: Option<u64>,
+        quote: Option<&str>,
+    ) -> Router {
         use ar_llm::testing::ScriptedProvider;
         let quoted =
             serde_json::json!({"addressed":true, "source":"finding","evidence":quote}).to_string();
@@ -3709,7 +3754,7 @@ mod tests {
     }
 
     #[expect(clippy::absolute_paths, reason = "test fixture types")]
-    fn thread_args<'fixture>(
+    pub fn thread_args<'fixture>(
         host: &'fixture FakeReviewHost,
         llm: &'fixture Router,
         head: &'fixture str,

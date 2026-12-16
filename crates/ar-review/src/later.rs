@@ -552,3 +552,162 @@ async fn relocate(
         .map(|end| line.saturating_add(end.saturating_sub(finding.line_start)));
     finding.line_start = line;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::tests::{
+        diagnostics::assert_events, follow_up_router, test_base_ref, thread_args, FakeReviewHost,
+    };
+    use core::sync::atomic::Ordering;
+    use globset::GlobSet;
+
+    fn posting(id: u64, head: &str, path: &str) -> Open {
+        Open {
+            body: String::new(),
+            final_head: None,
+            head: Some(head.into()),
+            id,
+            key: None,
+            review_id: None,
+            finding: Finding {
+                path: path.into(),
+                line_start: 1,
+                line_end: None,
+                category: String::new(),
+                severity: String::new(),
+                title: "subject".into(),
+                message_excerpt: "excerpt".into(),
+                finding_id: String::new(),
+                fp_anchor: String::new(),
+                fp_text: String::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_revisions_disable_the_summary() {
+        let host = FakeReviewHost::default();
+        let router = Router::new();
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        for (previous, head) in [(" ", "head"), ("previous", " ")] {
+            let mut args = thread_args(&host, &router, head, &base, &ignored, &context);
+            args.previous_review_sha = Some(previous);
+            assert!(assess(
+                &History::default(),
+                &args,
+                &router,
+                None,
+                None,
+                &Annotations::default()
+            )
+            .await
+            .is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "inspect recorded comparisons")]
+    async fn compare_each_eligible_revision_once_and_keep_paths_separate() {
+        let host = FakeReviewHost {
+        delta: "diff --git a/a.rs b/a.rs\ndeleted file mode 100644\n--- a/a.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n".into(), ..FakeReviewHost::default()};
+        let router = follow_up_router(false, None, None);
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        let mut args = thread_args(&host, &router, "head", &base, &ignored, &context);
+        args.previous_review_sha = Some("previous");
+        let history = History {
+            open: vec![
+                posting(1, "previous", "a.rs"),
+                posting(2, "previous", "b.rs"),
+                posting(3, "head", "c.rs"),
+                posting(4, "older", "d.rs"),
+                posting(5, "older", "e.rs"),
+                posting(6, "oldest", "f.rs"),
+                posting(7, "excluded", ".env"),
+            ],
+            ..History::default()
+        };
+        let fixes = assess(
+            &history,
+            &args,
+            &router,
+            None,
+            None,
+            &Annotations::default(),
+        )
+        .await
+        .expect("assessment");
+        assert_eq!(fixes.len(), 1);
+        assert!(matches!(
+            fixes.get(&1),
+            Some(EvaluationSource::Deterministic)
+        ));
+        assert_eq!(
+            host.comparisons.lock().expect("comparisons").as_slice(),
+            ["previous", "older", "oldest"]
+        );
+        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn relocation_requires_both_line_boundaries() {
+        let host = FakeReviewHost::default();
+        let router = Router::new();
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        let args = thread_args(&host, &router, "head", &base, &ignored, &context);
+        for (line, expected) in [("prefix old", 1), ("old suffix", 1), ("old", 2)] {
+            let mut finding = posting(1, "posted", "a.rs").finding;
+            let mut cache = Contents::from([
+                (("a.rs".into(), "posted".into()), Some("old".into())),
+                (
+                    ("a.rs".into(), "previous".into()),
+                    Some(format!("first\n{line}\n")),
+                ),
+            ]);
+            relocate(&mut cache, &args, &mut finding, "posted", "previous").await;
+            assert_eq!(finding.line_start, expected);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "run thread operations under the local tracing subscriber"
+    )]
+    fn warn_when_either_native_operation_is_missing() {
+        use tokio::runtime::Builder;
+        let runtime = Builder::new_current_thread().build().expect("runtime");
+        let router = Router::new();
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        assert_events(
+            || {
+                for (id, thread_replies, resolve_threads) in
+                    [(1, false, true), (2, true, false), (3, true, true)]
+                {
+                    let host = FakeReviewHost {
+                        capabilities: ar_forge::HostCapabilities {
+                            thread_replies,
+                            resolve_threads,
+                            ..ar_forge::HostCapabilities::all()
+                        },
+                        ..FakeReviewHost::default()
+                    };
+                    let args = thread_args(&host, &router, "head", &base, &ignored, &context);
+                    let _result = runtime.block_on(
+                        posting(id, "previous", "a.rs").acknowledge_thread(&args, &mut false),
+                    );
+                }
+            },
+            "comment",
+            &[(tracing::Level::WARN, "1"), (tracing::Level::WARN, "2")],
+        );
+    }
+}
