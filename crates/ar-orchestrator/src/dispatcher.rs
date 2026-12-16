@@ -1123,28 +1123,11 @@ async fn run_review_input(
         None => None,
     };
 
-    // The agentic verifier needs the cloned workspace to inspect.
-    // Operators opt in by setting AR_AGENTIC_VERIFIER=1; without it,
-    // the simple verifier (one-pass diff judgement) keeps running.
-    // Either way we silently downgrade to Simple when no workspace
-    // was prepared (e.g. workspace prep failed) — but log the
-    // downgrade so operators who set the flag aren't left wondering
-    // why findings stopped being verified against the workspace.
-    let agentic_requested = env::var("AR_AGENTIC_VERIFIER")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let verify_mode = if agentic_requested && workspace.is_some() {
-        VerifyMode::Agentic
-    } else {
-        if agentic_requested && workspace.is_none() {
-            tracing::warn!(
-                repo = format!("{}/{}", job.owner, job.repo),
-                pr = job.pr_number,
-                "AR_AGENTIC_VERIFIER=1 set but workspace prep failed; \
-                 downgrading verifier to simple mode for this review"
-            );
-        }
-        VerifyMode::Simple
-    };
+    let verify_mode = verifier_mode(
+        &job,
+        env::var("AR_AGENTIC_VERIFIER").ok().as_deref(),
+        workspace.is_some(),
+    );
     let workspace_path = workspace.as_ref().map(PreparedWorkspace::path);
 
     // Fire Started AFTER all early-skip checks (same_sha,
@@ -1956,6 +1939,25 @@ fn parse_severity_floor(raw: Option<&str>) -> ar_review::ReviewSeverity {
     }
 }
 
+/// Only a prepared workspace supports the operator's agentic verifier opt-in.
+fn verifier_mode(job: &ReviewJob, setting: Option<&str>, has_workspace: bool) -> VerifyMode {
+    let agentic_requested =
+        setting.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if agentic_requested && has_workspace {
+        VerifyMode::Agentic
+    } else {
+        if agentic_requested && !has_workspace {
+            tracing::warn!(
+                repo = format!("{}/{}", job.owner, job.repo),
+                pr = job.pr_number,
+                "AR_AGENTIC_VERIFIER=1 set but workspace prep failed; \
+                 downgrading verifier to simple mode for this review"
+            );
+        }
+        VerifyMode::Simple
+    }
+}
+
 /// Cap `text` at [`MAX_STATUS_DESCRIPTION`] bytes on a char boundary,
 /// ending with an ellipsis when it was cut.
 fn truncate_status_description(text: &str) -> String {
@@ -1965,11 +1967,7 @@ fn truncate_status_description(text: &str) -> String {
     if text.len() <= MAX_STATUS_DESCRIPTION {
         return text.to_owned();
     }
-    let mut cut = MAX_STATUS_DESCRIPTION.saturating_sub(ELLIPSIS_BYTES);
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
-    // `cut` is a char boundary (0 always is), so `get` cannot miss.
+    let cut = text.floor_char_boundary(MAX_STATUS_DESCRIPTION.saturating_sub(ELLIPSIS_BYTES));
     let head = text.get(..cut).unwrap_or_default();
     format!("{head}\u{2026}")
 }
@@ -2062,7 +2060,6 @@ mod tests {
     use crate::sqlite_history::SqliteReviewHistory;
 
     use core::fmt::Write as _;
-    use core::str::from_utf8;
 
     use std::collections::HashMap;
 
@@ -7219,19 +7216,81 @@ path_instructions:
     }
 
     #[test]
-    #[expect(
-        clippy::assertions_on_result_states,
-        reason = "decoding without error is the property under test, so it stays an assertion \
-                  rather than an unwrap"
-    )]
-    fn truncate_status_description_respects_utf8_codepoints() {
-        // Multi-byte char near the cut boundary must not be split.
-        // Build a string ending in a 4-byte emoji right at the cap.
-        let mut text = "x".repeat(MAX_STATUS_DESCRIPTION - 2);
-        text.push_str("\u{1f980}tail"); // 🦀 is 4 bytes; "tail" pushes past the cap
-        let out = truncate_status_description(&text);
-        // Result must be valid UTF-8 (decode without error).
-        assert!(from_utf8(out.as_bytes()).is_ok());
-        assert!(out.ends_with('\u{2026}'));
+    fn review_input_truncates_before_a_partial_utf8_character() {
+        let prefix = "x".repeat(MAX_STATUS_DESCRIPTION - 4);
+        let exact = format!("{prefix}🦀");
+        assert_eq!(truncate_status_description(&exact), exact);
+        assert_eq!(
+            truncate_status_description(&format!("{exact}x")),
+            format!("{prefix}…")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_input_uses_compare_only_while_the_admitted_base_is_current() {
+        for (base, comparisons) in [("base", 1), ("old", 0)] {
+            let host = RecordingReviewHost::default().with_pr_base_sha("base");
+            let mut job = job_at("head");
+            job.base_sha = Some(base.into());
+            run_incremental(
+                &host,
+                Arc::new(CannedProvider::new(vec![])),
+                "previous",
+                job,
+            )
+            .await;
+            assert_eq!(host.compare_requests.lock().unwrap().len(), comparisons);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_input_reuses_host_diff_after_local_comparison_fails() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "fn old() {}\n")],
+            &[("src/lib.rs", "fn new() {}\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha("0123456789abcdef0123456789abcdef01234567");
+        let provider = Arc::new(CannedProvider::new(vec![]));
+        run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
+        assert!(provider.last_user_prompt().unwrap().contains("+context"));
+        assert_eq!(host.pr_diff_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_input_logs_only_missing_compare_targets_at_info() {
+        for (error, level) in [
+            ("API error 404: The target couldn't be found. could not find 'old' to be a commit, branch or tag in the head repository", "INFO"),
+            ("API error 500", "WARN"),
+        ] {
+            let host = RecordingReviewHost::default().with_compare_error(error);
+            let (logs, _guard) = captured_logs();
+            assert!(fetch_incremental_diff(&host, &job_at("head"), "old").await.is_none());
+            let output = logs.contents();
+            assert!(output.lines().any(|line| line.contains("compare_diff failed") && line.contains(level)), "{output}");
+        }
+    }
+
+    #[test]
+    fn review_input_requires_opt_in_and_workspace_for_agentic_verification() {
+        let job = job_at("head");
+        for (setting, enabled) in [
+            (None, false),
+            (Some("0"), false),
+            (Some("1"), true),
+            (Some("TrUe"), true),
+        ] {
+            for workspace in [false, true] {
+                let (logs, _guard) = captured_logs();
+                let mode = verifier_mode(&job, setting, workspace);
+                assert_eq!(mode == VerifyMode::Agentic, enabled && workspace);
+                assert_eq!(
+                    logs.contents().contains("downgrading verifier"),
+                    enabled && !workspace
+                );
+            }
+        }
     }
 }
