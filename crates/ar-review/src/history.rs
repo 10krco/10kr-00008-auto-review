@@ -751,3 +751,137 @@ fn positioned_report(
         state,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{legacy_predecessor, outage_predecessor, positioned_report, Occurrence};
+    use crate::mapping::parse_marker;
+    use ar_forge::InlineReviewComment;
+
+    /// Two consecutive reviews with the same original line and fingerprints.
+    fn comment(id: u64) -> InlineReviewComment {
+        let body = "original\n\n<!-- auto-review:position v1 line=1 -->\n\n<!-- auto-review:finding v1 id=00000000000000000000000000000001 a=000000000002 t=000000000003 -->".into();
+        InlineReviewComment {
+            author: "bot".into(),
+            body,
+            path: "src/lib.rs".into(),
+            id,
+            in_reply_to: None,
+            line: Some(1),
+            line_end: None,
+            resolved: None,
+            review_id: Some(id),
+            side: None,
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture carries a valid position and marker"
+    )]
+    fn occurrence(comment: &InlineReviewComment) -> Occurrence<'_> {
+        let marker = parse_marker(&comment.body).expect("marker");
+        Occurrence {
+            comment,
+            has_host_line: comment.line.is_some(),
+            report: positioned_report(comment, &marker, None),
+            marker,
+            review: comment.review_id,
+            stored: None,
+        }
+    }
+
+    #[test]
+    fn outage_requires_comparable_positions_and_original_ranges() {
+        let first = comment(1);
+        let second = comment(2);
+        let mut unpositioned = occurrence(&second);
+        unpositioned.marker.history_unavailable = true;
+        let mut moved = occurrence(&first);
+        moved.report.line = Some(2);
+        assert_eq!(
+            outage_predecessor([&moved].into_iter(), &unpositioned),
+            None
+        );
+        unpositioned.has_host_line = false;
+        assert_eq!(
+            outage_predecessor([&moved].into_iter(), &unpositioned),
+            Some(1)
+        );
+        moved.marker.line = None;
+        assert_eq!(
+            outage_predecessor([&moved].into_iter(), &unpositioned),
+            None
+        );
+        moved.marker.line = Some(1);
+        unpositioned.marker.line = None;
+        unpositioned.report.line = None;
+        assert_eq!(
+            outage_predecessor([&moved].into_iter(), &unpositioned),
+            None
+        );
+
+        let mut next = occurrence(&second);
+        next.marker.history_unavailable = true;
+        let prior = occurrence(&first);
+        next.marker.line = Some(2);
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), None);
+        next.marker.line = Some(1);
+        next.marker.end = Some(2);
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), None);
+    }
+
+    #[test]
+    fn outage_requires_matching_prose_or_both_fingerprints_and_range() {
+        let first = comment(1);
+        let second = comment(2);
+        let prior = occurrence(&first);
+        let mut next = occurrence(&second);
+        next.marker.history_unavailable = true;
+        next.marker.content = "reworded";
+        next.marker.id = "00000000000000000000000000000002";
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), Some(1));
+        next.report.end = Some(2);
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), None);
+        next.report.end = None;
+        next.marker.text = "000000000004";
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), None);
+        next.marker.content = prior.marker.content;
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), Some(1));
+        next.marker.anchor = "000000000005";
+        assert_eq!(outage_predecessor([&prior].into_iter(), &next), None);
+    }
+
+    #[test]
+    fn outage_prefers_both_fingerprints_over_a_reused_id() {
+        let first = comment(1);
+        let second = comment(2);
+        let third = comment(3);
+        let mut exact = occurrence(&first);
+        exact.marker.id = "00000000000000000000000000000002";
+        let mut anchor_only = occurrence(&second);
+        anchor_only.marker.text = "000000000004";
+        let mut next = occurrence(&third);
+        next.marker.history_unavailable = true;
+        assert_eq!(
+            outage_predecessor([&anchor_only, &exact].into_iter(), &next),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn legacy_reposts_need_matching_ranges_and_known_reviews_for_changed_ids() {
+        let first = comment(1);
+        let second = comment(2);
+        let mut prior = occurrence(&first);
+        let mut next = occurrence(&second);
+        next.report.end = Some(2);
+        assert_eq!(legacy_predecessor([&prior].into_iter(), &next), None);
+        next.report.end = None;
+        next.marker.line = None;
+        next.marker.id = "00000000000000000000000000000002";
+        assert_eq!(legacy_predecessor([&prior].into_iter(), &next), Some(1));
+        prior.review = None;
+        assert_eq!(legacy_predecessor([&prior].into_iter(), &next), None);
+    }
+}

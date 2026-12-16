@@ -211,6 +211,7 @@ struct RecordingHost {
     initial_event: Mutex<Option<&'static str>>,
     inline: Vec<ar_forge::InlineReviewComment>,
     inline_edits: Mutex<Vec<(u64, String)>>,
+    inline_readback: Option<Vec<ar_forge::InlineReviewComment>>,
     interleave: Option<Arc<Mutex<Vec<&'static str>>>>,
     issue_comments: Mutex<Vec<String>>,
     issue_requests: Mutex<Vec<String>>,
@@ -565,6 +566,20 @@ impl ar_review::ReviewHost for RecordingHost {
             return Err(ar_forge::HostError::refused_dismissal(
                 "history unavailable",
             ));
+        }
+        if let Some(comments) = self.inline_readback.as_ref() {
+            if !self
+                .posted_reviews
+                .lock()
+                .map_err(|error| ar_forge::HostError::new(error.to_string()))?
+                .is_empty()
+            {
+                assert!(
+                    !comments.is_empty(),
+                    "no readback expected without posted findings"
+                );
+                return Ok(comments.clone());
+            }
         }
         Ok(self.inline.clone())
     }
@@ -4433,6 +4448,17 @@ async fn repeated_findings_distinguish_deleted_lines_at_the_same_gap() {
         entry.side = Some(ar_forge::DiffSide::Old);
         recovered.inline.push(entry);
     }
+    // With changed prose, only the original old-side coordinate distinguishes the two deletions.
+    let mut reworded = candidate(1);
+    *reworded.get_mut("message").expect("message") = serde_json::json!("Changed prose");
+    let reworded_host = RecordingHost {
+        scenario: DiffScenario::TwoDeletions,
+        inline: recovered.inline.clone(),
+        ..RecordingHost::default()
+    };
+    let (_, matched, _, _) = submit_with_history("", vec![reworded], reworded_host, None).await;
+    assert_eq!(matched.deduplicated_count, 1);
+
     let (result, outcome, _, _) =
         submit_with_history("", vec![candidate(2)], recovered, None).await;
     assert_eq!(outcome.deduplicated_count, 0);
@@ -8551,4 +8577,51 @@ async fn metadata_validator_only_overrides_failures_for_recognizable_titles_and_
             "{title} {body}"
         );
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "inspect submitted comment binding"
+)]
+async fn history_replay_binds_only_this_reviews_bot_comment() {
+    let (body, _, candidate) = original_finding().await;
+    let mut comments = Vec::new();
+    for (id, author, review) in [(42, "BOT", 1), (43, "bot", 2), (44, "other", 1)] {
+        let mut comment = with_inline(author, body.clone(), Some(review))
+            .inline
+            .remove(0);
+        comment.id = id;
+        comments.push(comment);
+    }
+    let host = RecordingHost {
+        inline_readback: Some(comments),
+        ..RecordingHost::default()
+    };
+    let (_, outcome, _, _) = submit_with_history("", vec![candidate], host, None).await;
+    assert_eq!(outcome.posted.first().expect("posted").comment_id, Some(42));
+    let empty_host = RecordingHost {
+        inline_readback: Some(Vec::new()),
+        ..RecordingHost::default()
+    };
+    let (_, empty_review, _, _) = submit_with_history("", vec![], empty_host, None).await;
+    assert_eq!(empty_review.posted.len(), 0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exercise public history reconciliation"
+)]
+async fn history_replay_skips_replies_when_acknowledging_fixes() {
+    let (body, _, _) = original_finding().await;
+    let mut fixture = with_inline("bot", body, Some(1));
+    fixture.previous = Some("previous");
+    fixture.delta = Some("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+fixed\n");
+    for comment in &mut fixture.inline {
+        comment.in_reply_to = Some(42);
+    }
+    let (_, outcome, _, _) = submit_with_history("", vec![], fixture, None).await;
+    assert_eq!(outcome.publication.addressed, 0);
 }
