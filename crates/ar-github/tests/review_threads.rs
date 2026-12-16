@@ -491,8 +491,7 @@ async fn denied_resolution_preserves_permission_diagnostic_with_null_payload() -
         "mutation ResolveThread",
         json!({"id": "target"}),
         json!({"data": {"resolveReviewThread": null}, "errors": [
-            {"type": "FORBIDDEN", "message": "Resource not accessible by integration"},
-            {"message": "arbitrary server text must not be logged"}
+            {"type": "FORBIDDEN", "message": "arbitrary server text must not be logged"}
         ]}),
         1,
     )
@@ -804,5 +803,254 @@ async fn addressed_advisory_uses_rest_and_only_resolves_an_eligible_bot_root() -
             .await?;
         server.verify().await;
     }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::default_numeric_fallback,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+
+async fn ownership_rest_comment_binds_id_author_and_pull_request() -> TestResult {
+    for (id, kind, login, pull, owned) in [
+        (9, "Bot", "Trusted[bot]", 5, true),
+        (8, "Bot", "trusted[bot]", 5, false),
+        (9, "User", "trusted[bot]", 5, false),
+        (9, "Bot", "other[bot]", 5, false),
+        (9, "Bot", "trusted[bot]", 6, false),
+    ] {
+        let server = MockServer::start().await;
+        let comment = json!({
+            "id": id,
+            "user": {"type": kind, "login": login},
+            "pull_request_url": format!("{}/repos/O/R/pulls/{pull}", server.uri())
+        });
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/comments/9"))
+            .and(header("authorization", TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::new(&server.uri(), "app-jwt")?;
+        assert_eq!(
+            client
+                .is_owned_review_comment("o", "r", 5, 9, "trusted[bot]", "installation-token")
+                .await?,
+            owned,
+            "{id} {kind} {login} {pull}"
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::default_numeric_fallback,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+
+async fn ownership_requires_valid_app_and_bot_identity() -> TestResult {
+    for (id, slug, bot_id, login, query_bot) in [
+        (0, "trusted", 77, "trusted[bot]", false),
+        (1, "bad.slug", 77, "trusted[bot]", false),
+        (1, "trusted", 0, "trusted[bot]", true),
+        (1, "trusted", 77, "other[bot]", true),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id, "slug": slug})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/users/trusted%5Bbot%5D"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": bot_id, "type": "Bot", "login": login})),
+            )
+            .expect(u64::from(query_bot))
+            .mount(&server)
+            .await;
+        let err = installation_host(&server)?
+            .unresolved_owned_review_threads("o", "r", 5)
+            .await
+            .err()
+            .ok_or("invalid identity")?;
+        assert!(
+            err.message().contains(if query_bot {
+                "bot account could not be confirmed"
+            } else {
+                "App identity is invalid"
+            }),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+async fn ownership_requires_complete_inventory() -> TestResult {
+    let root = comment("root", "Bot", 77, BLOCKER, None);
+    let node = thread("owned", false, &connection(vec![root], 1, None));
+    let mut closed = threads(vec![], 0, None);
+    *closed
+        .pointer_mut("/data/repository/pullRequest/state")
+        .ok_or("state")? = json!("CLOSED");
+    let mut empty_head = threads(vec![], 0, None);
+    *empty_head
+        .pointer_mut("/data/repository/pullRequest/headRefOid")
+        .ok_or("head")? = json!("");
+    for (response, reason) in [
+        (empty_head, "PR is not open"),
+        (closed, "PR is not open"),
+        (threads(vec![], 1, Some("next")), "empty page"),
+        (
+            threads(vec![node.clone(), node], 2, None),
+            "repeated thread ID",
+        ),
+        (
+            json!({"errors":[{"type":"FORBIDDEN"}]}),
+            "ReviewThreads returned errors",
+        ),
+    ] {
+        assert_inventory_error(response, reason).await?;
+    }
+    Ok(())
+}
+
+async fn assert_inventory_error(response: Value, reason: &str) -> TestResult {
+    let server = MockServer::start().await;
+    let host = review_host(&server, false).await?;
+    inventory(&server, None, response, 1).await;
+    let err = host
+        .unresolved_owned_review_threads("o", "r", 5)
+        .await
+        .err()
+        .ok_or(reason.to_owned())?;
+    assert!(err.message().contains(reason), "{err}");
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+async fn ownership_rejects_unbound_comments() -> TestResult {
+    let root = comment("root", "Bot", 77, BLOCKER, None);
+    for (comments, reason) in [
+        (
+            vec![comment("root", "Bot", 77, BLOCKER, Some("unknown"))],
+            "missing review thread root",
+        ),
+        (
+            vec![comment("root", "Bot", 0, BLOCKER, None)],
+            "missing bot root account ID",
+        ),
+        (
+            vec![
+                root.clone(),
+                comment("reply", "User", 12, "reply", Some("unknown")),
+            ],
+            "unbound thread reply",
+        ),
+        (
+            vec![root, comment("root", "User", 12, "reply", Some("root"))],
+            "repeated, or unbound",
+        ),
+    ] {
+        let count = comments.len();
+        let node = thread("owned", false, &connection(comments, count, None));
+        assert_inventory_error(threads(vec![node], 1, None), reason).await?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+async fn ownership_rejects_changed_thread_on_reply_page() -> TestResult {
+    let server = MockServer::start().await;
+    let host = review_host(&server, false).await?;
+    let node = thread(
+        "owned",
+        false,
+        &connection(
+            vec![comment("root", "Bot", 77, BLOCKER, None)],
+            2,
+            Some("next"),
+        ),
+    );
+    inventory(&server, None, threads(vec![node], 1, None), 1).await;
+    let changed = thread(
+        "owned",
+        true,
+        &connection(
+            vec![comment("reply", "User", 1, "yes", Some("root"))],
+            2,
+            None,
+        ),
+    );
+    graphql(
+        &server,
+        "query ThreadComments",
+        json!({"id":"owned","after":"next"}),
+        json!({"data":{"node":changed}}),
+        1,
+    )
+    .await;
+    let err = host
+        .unresolved_owned_review_threads("o", "r", 5)
+        .await
+        .err()
+        .ok_or("resolved thread")?;
+    assert!(err.message().contains("thread changed"), "{err}");
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::default_numeric_fallback,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions and fallible mock setup with numeric JSON fields"
+)]
+#[tokio::test]
+
+async fn ownership_omits_invalid_original_and_current_coordinates() -> TestResult {
+    let server = MockServer::start().await;
+    let host = review_host(&server, false).await?;
+    let mut nodes = Vec::new();
+    for (id, oid, start) in [
+        ("short", "a".repeat(39), 1),
+        ("invalid", "x".repeat(40), 1),
+        ("zero", "a".repeat(40), 0),
+    ] {
+        let mut root = comment("root", "Bot", 77, BLOCKER, None);
+        root.as_object_mut().ok_or("root")?.extend([
+            ("originalCommit".to_owned(), json!({"oid":oid})),
+            ("originalLine".to_owned(), json!(3)),
+            ("path".to_owned(), json!("src/lib.rs")),
+        ]);
+        let mut node = historical_range(id, &connection(vec![root], 1, None), start);
+        *node.get_mut("startLine").ok_or("start")? = json!(0);
+        nodes.push(node);
+    }
+    inventory(&server, None, threads(nodes, 3, None), 1).await;
+    let owned = host.unresolved_owned_review_threads("o", "r", 5).await?;
+    assert_eq!(owned.len(), 3);
+    assert!(owned
+        .iter()
+        .all(|row| row.anchor.is_none() && row.historical_anchor.is_none()));
     Ok(())
 }
