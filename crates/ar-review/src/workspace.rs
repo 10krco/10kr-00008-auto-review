@@ -3380,4 +3380,200 @@ C100\0src.rs\0copy.rs\0T\0link\0";
         assert_eq!(bytes, b"first\n");
         assert!(truncated);
     }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "write local guideline fixtures")]
+    async fn guideline_collection_reports_priority_and_scopes() {
+        use crate::config::ReviewSettings;
+        let (mut workspace, _, _, _) = restored_workspace().await;
+        let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
+        for path in [".github", ".cursor", "src"] {
+            fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        for (path, text) in [
+            ("REVIEW.md", "review"),
+            (".cursor/BUGBOT.md", "bugbot"),
+            (".github/copilot-instructions.md", "copilot"),
+            ("CLAUDE.md", "general"),
+            (
+                "src/AGENTS.md",
+                "## Review guidelines\nfirst\n## Code Review Rules\nsecond",
+            ),
+        ] {
+            fs::write(dir.join(path), text).unwrap();
+        }
+        workspace.guidelines = Some(GitBaseTree {
+            sha: fixture_commit(dir, "guidelines").await,
+            config: GuidelineFiles::default(),
+        });
+        let mut report = Guidance::default();
+        let mut blocks = GuidelineBlocks::default();
+        workspace
+            .collect_guidelines(&["src/lib.rs".into()], &mut blocks, &nonce, &mut report)
+            .await;
+        let disclosure = report.disclosure("default", &ReviewSettings::default(), 0, &[]);
+        let rows: Vec<_> = disclosure
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .filter_map(|line| {
+                let mut cells = line.trim_start_matches("| ").split(" | ");
+                Some((cells.next()?, cells.nth(1)?))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("`REVIEW.md`", "`review rules`"),
+                ("`.cursor/BUGBOT.md`", "`review rules`"),
+                ("`.github/copilot-instructions.md`", "`repository`"),
+                ("`src/AGENTS.md`", "`review rules`"),
+                ("`CLAUDE.md`", "`general`"),
+                ("`src/AGENTS.md`", "`general`")
+            ],
+            "{disclosure}"
+        );
+        assert!(
+            disclosure
+                .lines()
+                .any(|line| line.starts_with("| `src/AGENTS.md`")
+                    && line.contains("`review rules`")
+                    && line.ends_with("| applied |")),
+            "{disclosure}"
+        );
+        assert!(blocks.rules_digest().contains("second"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "write local instruction fixtures")]
+    async fn guideline_collection_lists_scoped_files_only_for_enabled_changes() {
+        let (workspace, _, _, _) = restored_workspace().await;
+        let dir = workspace.path();
+        let instructions = dir.join(".github/instructions");
+        fs::create_dir_all(&instructions).unwrap();
+        // The metadata listing exceeds 2 KiB but fits the 1 MiB allowance.
+        let file_count: usize = 32;
+        for i in 0..file_count {
+            fs::write(
+                instructions.join(format!("{i}.instructions.md")),
+                "---\napplyTo: '*.rs'\n---\nrule",
+            )
+            .unwrap();
+        }
+        let mut tree = GitBaseTree {
+            sha: fixture_commit(dir, "instructions").await,
+            config: GuidelineFiles::default(),
+        };
+        let changed = ["lib.rs".into()];
+        assert_eq!(scoped_metadata(dir, &tree, &changed).await.len(), 32);
+        assert!(scoped_metadata(dir, &tree, &[]).await.is_empty());
+        tree.config.sources = vec![Source::AgentsMd];
+        assert!(scoped_metadata(dir, &tree, &changed).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "local source and checkout")]
+    async fn guideline_collection_skips_fetch_when_disabled_or_empty() {
+        let (workspace, _, _, _) = restored_workspace().await;
+        let dir = TempDir::new().unwrap();
+        fixture_git(dir.path(), &["init", "--quiet"]).await;
+        fixture_git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                workspace.path().to_str().unwrap(),
+            ],
+        )
+        .await;
+        fixture_git(workspace.path(), &["branch", "rules"]).await;
+        let mut config = GuidelineFiles {
+            enabled: false,
+            ..GuidelineFiles::default()
+        };
+        assert!(guideline_tree(dir.path(), Some(("rules", &config)))
+            .await
+            .is_none());
+        config.enabled = true;
+        assert!(guideline_tree(dir.path(), Some(("rules", &config)))
+            .await
+            .is_some());
+        config.sources.clear();
+        assert!(guideline_tree(dir.path(), Some(("rules", &config)))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "local blobs and budget boundaries")]
+    async fn guideline_collection_accepts_files_at_the_size_limit() {
+        let (workspace, _, _, _) = restored_workspace().await;
+        let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
+        let path = "AGENTS.md";
+        fs::write(dir.join(path), "a".repeat(64 * 1024)).unwrap();
+        let oid = fixture_git(dir, &["hash-object", "-w", path]).await;
+        let exact = GuidelineSource {
+            path: path.into(),
+            oid: oid.trim().into(),
+            size: 64 * 1024,
+        };
+        assert_eq!(
+            append_guideline(
+                dir,
+                &exact,
+                &mut GuidelineBlocks::default(),
+                &nonce,
+                &[],
+                true,
+                &mut None
+            )
+            .await
+            .unwrap(),
+            GuidelineStatus::Skipped("no review sections")
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "local blobs and budget boundaries")]
+    async fn guideline_collection_distinguishes_mixed_and_uniform_sections() {
+        use ar_prompts::fence_untrusted;
+        // Four prior files leave 152 bytes, enough for the file fence but not a section fence.
+        const PRIOR_BYTES: usize = 8_154;
+        let (workspace, _, _, _) = restored_workspace().await;
+        let dir = workspace.path();
+        let nonce = ar_prompts::fence_nonce(&workspace.head_sha, ar_prompts::process_nonce_salt());
+        let path = "AGENTS.md";
+        let rule = format!("## Review guidelines\n{}\n", "a".repeat(7_800));
+        let cases: [(usize, usize, GuidelineStatus); 2] = [
+            (3, 3, GuidelineStatus::Truncated),
+            (4, 1, GuidelineStatus::OverBudget),
+        ];
+        for (prior_files, count, expected) in cases {
+            // Leave room for one complete section only in the mixed case.
+            let mut blocks = GuidelineBlocks::default();
+            for _ in 0..prior_files {
+                let overhead = fence_untrusted("guidelines", &[("path", "prior")], "x", 1, &nonce)
+                    .len()
+                    .saturating_sub(1);
+                let size = PRIOR_BYTES.saturating_sub(overhead);
+                assert_eq!(
+                    blocks.push_file("prior", &"x".repeat(size), &nonce),
+                    GuidelineStatus::Applied
+                );
+            }
+            fs::write(dir.join(path), rule.repeat(count)).unwrap();
+            let oid = fixture_git(dir, &["hash-object", "-w", path]).await;
+            let entry = GuidelineSource {
+                path: path.into(),
+                oid: oid.trim().into(),
+                size: rule.len() * count,
+            };
+            let status = append_guideline(dir, &entry, &mut blocks, &nonce, &[], true, &mut None)
+                .await
+                .unwrap();
+            assert_eq!(status, expected);
+        }
+    }
 }
