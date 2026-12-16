@@ -52,11 +52,17 @@ pub fn extract_call_sites_for_path(
         if cursor.goto_first_child() {
             continue;
         }
+        // A leaf must advance to a later sibling in preorder or end the walk.
+        // The descendant index distinguishes nodes sharing a byte offset.
+        #[cfg(debug_assertions)]
+        let leaf = cursor.descendant_index();
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 break 'walk;
             }
         }
+        #[cfg(debug_assertions)]
+        debug_assert!(cursor.descendant_index() > leaf, "call traversal stalled");
     }
 
     // A chain's outer method is visited before its receiver. Order by
@@ -149,6 +155,28 @@ fn callee(node: Node<'_>) -> Option<Node<'_>> {
 mod tests {
     use super::*;
     use crate::symbols::extract_symbols_for_path;
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture grammar must load")]
+    fn adjacent_calls_use_half_open_definition_ranges() {
+        // The first call begins exactly where an uncalled function ends.
+        // The inner function is active for the constructor and expires at done.
+        let source = "function empty(){}start();\nfunction outer(){ function inner(){ new pkg.Widget(); }done(); }finish();";
+        let calls = extract_call_sites_for_path("a.ts", source).expect("extract calls");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| (call.callee.as_str(), call.line, call.enclosing.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("start", 1, None),
+                ("Widget", 2, Some("inner")),
+                ("done", 2, Some("outer")),
+                ("finish", 2, None),
+            ]
+        );
+    }
+
     #[test]
     #[expect(clippy::expect_used, reason = "fixture grammar must load")]
     fn lookup_only_symbols_do_not_expand_embedding_inputs() {
