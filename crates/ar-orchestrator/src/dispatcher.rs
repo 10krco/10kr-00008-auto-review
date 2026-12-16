@@ -2201,6 +2201,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         fn record_call(&self) {
             let mut calls = self.calls.lock().unwrap();
             *calls = calls.saturating_add(1);
+            // A second empty page could spin without yielding to the dispatcher timeout.
+            assert_eq!(*calls, 1, "unexpected repeat shadow history read");
         }
     }
 
