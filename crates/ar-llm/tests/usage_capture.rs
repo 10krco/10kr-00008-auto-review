@@ -138,11 +138,12 @@ async fn router_usage_collector_records_complete_and_embedding_calls() {
         .await
         .expect("completion should succeed");
 
-    let _: Vec<Vec<f32>> = router
+    let vectors = router
         .embed(ModelTier::Embedding, &["left".into(), "right".into()])
         .await
         .expect("embedding should succeed");
 
+    assert_eq!(vectors, vec![vec![0.0], vec![0.0]]);
     let observed = observed_log.lock().unwrap();
     assert_eq!(observed.len(), 2);
     assert_eq!(observed[0].0, ModelTier::Cheap);
@@ -151,6 +152,7 @@ async fn router_usage_collector_records_complete_and_embedding_calls() {
     assert_eq!(observed[0].3, 3);
     assert_eq!(observed[1].0, ModelTier::Embedding);
     assert_eq!(observed[1].1, "embedding-model");
+    assert_eq!((observed[1].2, observed[1].3), (0, 0));
 }
 
 #[tokio::test]
@@ -279,9 +281,14 @@ async fn router_usage_collector_records_provider_and_model_names() {
 )]
 async fn router_usage_collector_records_embedding_prompt_tokens_from_openai_response() {
     let server = MockServer::start().await;
-    let provider = OpenAiProvider::new(&server.uri(), None, "ignored")
+    let provider = OpenAiProvider::new(&server.uri(), None, "chat-model")
         .expect("provider")
         .with_embedding_model("text-embedding-3-small");
+    assert_eq!(
+        provider.provider_model_name(ModelTier::Reasoning),
+        "chat-model"
+    );
+    assert_eq!(provider.provider_base_url(), server.uri());
 
     Mock::given(method("POST"))
         .and(path("/v1/embeddings"))
@@ -325,6 +332,7 @@ async fn router_usage_collector_records_embedding_prompt_tokens_from_openai_resp
     let observed = observed_log.lock().unwrap();
     assert_eq!(observed.len(), 1);
     assert_eq!(observed[0].0, ModelTier::Embedding);
+    assert_eq!(observed[0].1, "text-embedding-3-small");
     assert_eq!(observed[0].2, 17);
     assert_eq!(observed[0].3, 0);
 }
