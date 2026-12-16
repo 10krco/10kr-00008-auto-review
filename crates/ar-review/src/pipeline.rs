@@ -2340,6 +2340,7 @@ mod tests {
     };
     use ar_prompts::FindingSide;
     use async_trait::async_trait;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::env;
     use std::sync::Mutex;
     use tokio::sync::Mutex as AsyncMutex;
@@ -2492,6 +2493,7 @@ mod tests {
         capped: bool,
         deny_resolution: bool,
         inventory_error: bool,
+        inventory_reads: AtomicUsize,
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
         reviews: Vec<PullReviewSummary>,
         revision: Option<(String, String)>,
@@ -2670,6 +2672,7 @@ mod tests {
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            self.inventory_reads.fetch_add(1, Ordering::Relaxed);
             if self.inventory_error {
                 return Err(ar_forge::HostError::new("inventory unavailable"));
             }
@@ -3538,19 +3541,33 @@ mod tests {
                 Vec::<ar_forge::OwnedReviewThread>::new()
             );
         }
-        let posted = host
-            .posted_reviews
-            .into_inner()
-            .expect("posted reviews")
-            .pop()
-            .expect("follow-up review");
+        let posted = last_follow_up(host.posted_reviews);
         if quote.is_none() {
+            if addressed && !deny_resolution && !posted.comments.is_empty() {
+                assert_eq!(
+                    host.inventory_reads.load(Ordering::Relaxed),
+                    1,
+                    "a new blocking comment prevents approval"
+                );
+            }
             assert_eq!(
                 outcome.deduplicated_count,
                 usize::from(posted.comments.is_empty())
             );
         }
         posted
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "follow-up fixture requires a posted review"
+    )]
+    fn last_follow_up(reviews: Mutex<Vec<CreateReviewRequest>>) -> CreateReviewRequest {
+        reviews
+            .into_inner()
+            .expect("posted reviews")
+            .pop()
+            .expect("follow-up review")
     }
 
     #[tokio::test]
@@ -8129,5 +8146,118 @@ mod tests {
             host.title_updates.into_inner().expect("title updates"),
             ["fix: propagate errors"]
         );
+    }
+    #[tokio::test]
+    async fn reconciliation_requires_both_local_inputs_for_comparison() {
+        use crate::workspace::tests::restored_workspace;
+        let (workspace, base, _, head) = restored_workspace().await;
+        let host = FakeReviewHost::default();
+        let llm = Router::new();
+        let (reference, ignored, context) = (
+            test_base_ref(),
+            GlobSet::empty(),
+            crate::ReviewContext::default(),
+        );
+        let mut args = thread_args(&host, &llm, &head, &reference, &ignored, &context);
+        let noise = effective_policy(&args.review, args.min_severity);
+        args.diff_override = Some("patch");
+        assert_eq!(
+            posting_context(&args, "owner/repo", "patch", &noise, Some(&workspace)).comparison,
+            None
+        );
+        args.changed_files_override = Some(&[]);
+        assert_eq!(
+            posting_context(&args, "owner/repo", "patch", &noise, Some(&workspace)).comparison,
+            Some(base.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciliation_keeps_warnings_even_when_a_thread_matches() {
+        let output = output_with_paths(&["src/lib.rs"]);
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread".into(),
+            "src/lib.rs".into(),
+            finding_to_comment(&finding("src/lib.rs")).body,
+            vec![],
+        );
+        thread.anchor = Some(ar_forge::ReviewThreadAnchor::new_side("head".into(), 1));
+        let host = FakeReviewHost {
+            threads: Mutex::new(vec![thread]),
+            ..Default::default()
+        };
+        let llm = Router::new();
+        let (base, ignored, context) = (
+            test_base_ref(),
+            GlobSet::empty(),
+            crate::ReviewContext::default(),
+        );
+        let args = thread_args(&host, &llm, "head", &base, &ignored, &context);
+        let (kept, _) = reconcile_findings(
+            &args,
+            &llm,
+            "",
+            &fence_nonce("head", process_nonce_salt()),
+            (&output, &History::default(), &mut Annotations::default()),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(kept.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "scripted review and check configuration"
+    )]
+    async fn reconciliation_rechecks_resolved_threads_only_without_blockers() {
+        use crate::config::parse_repo_config_strict;
+        use ar_llm::testing::ScriptedProvider;
+        for (check, expected_reads) in [("pass", 2), ("fail", 1)] {
+            let thread = ar_forge::OwnedReviewThread::new(
+                "thread".into(),
+                "src/lib.rs".into(),
+                "Handle errors".into(),
+                vec!["The error now propagates to the caller.".into()],
+            );
+            let host = FakeReviewHost {
+                threads: Mutex::new(vec![thread]),
+                ..Default::default()
+            };
+            let responses = [
+                serde_json::json!({"summary":"ok","findings":[]}),
+                serde_json::json!({"status":check,"explanation":"check docs","evidence":["new"]}),
+                serde_json::json!({"addressed":true,"source":"reply","evidence":"propagates to the caller"}),
+            ];
+            let provider = Arc::new(ScriptedProvider::with_responses(responses.map(|reply| {
+                CompleteResponse {
+                    content: reply.to_string(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                }
+            })));
+            let llm = Router::new()
+                .with(
+                    ModelTier::Reasoning,
+                    Arc::<ScriptedProvider>::clone(&provider),
+                )
+                .with(ModelTier::Cheap, provider);
+            let (base, ignored, context) = (
+                test_base_ref(),
+                GlobSet::empty(),
+                crate::ReviewContext::default(),
+            );
+            let mut args = thread_args(&host, &llm, "head", &base, &ignored, &context);
+            args.review = parse_repo_config_strict("pre_merge_checks: {custom: [{name: docs, mode: error, instructions: Require docs}]}").expect("valid check").review();
+            let result = review_pull_request(args).await.expect("follow-up review");
+            assert_eq!(result.publication.threads_resolved, 1);
+            assert_eq!(result.publication.pre_merge_checks, [("error", check)]);
+            assert_eq!(
+                host.inventory_reads.load(Ordering::Relaxed),
+                expected_reads,
+                "{check}"
+            );
+        }
     }
 }
