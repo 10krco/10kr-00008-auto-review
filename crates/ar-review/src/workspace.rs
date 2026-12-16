@@ -2232,6 +2232,44 @@ line three of the renamed file\nline four of the renamed file\n";
             .to_owned()
     }
 
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "local Git fixture setup")]
+    async fn config_advisory_distinguishes_expansion_limits_from_parser_errors() {
+        use crate::config_advisory::render_config_advisory;
+
+        let repo = TempDir::new().unwrap();
+        let dir = repo.path();
+        fixture_git(dir, &["init", "--quiet"]).await;
+        let name = ".auto_review.yaml";
+        let diff = format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n");
+        // A long numeric spelling increases the conservative cost of each number.
+        let numbers = format!("extra: [&n {}, {}]", "1".repeat(1100), "1,".repeat(1000));
+        for (yaml, expected) in [
+            (numbers.clone(), "Unknown keys:"),
+            (
+                format!("{numbers}\nother: *n"),
+                "estimated expanded YAML exceeds",
+            ),
+            (
+                "extra: &n [1, *missing]".into(),
+                "Invalid YAML or configuration value",
+            ),
+            (
+                format!("extra: &n {}\nother: *n", "x".repeat(2048)),
+                "Unknown keys:",
+            ),
+        ] {
+            fs::write(dir.join(name), yaml).unwrap();
+            let head = fixture_commit(dir, "change config").await;
+            let url = format!("file://{}", dir.display());
+            let workspace = prepare_workspace_from_clone_url(&url, &head, None, None)
+                .await
+                .unwrap();
+            let body = render_config_advisory(&diff, &[], Some(&workspace)).await;
+            assert!(body.contains(expected), "expected {expected} in {body}");
+        }
+    }
+
     #[test]
     fn revert_evidence_rejects_incomplete_hunks_on_either_side() {
         for patch in [

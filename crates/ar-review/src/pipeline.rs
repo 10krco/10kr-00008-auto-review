@@ -3103,6 +3103,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_advisory_uses_inventory_when_the_diff_omits_a_move() {
+        for status in ["renamed", "copied"] {
+            let file = ChangedFile {
+                filename: "docs/example.yaml".into(),
+                previous_filename: Some(".auto_review.yaml".into()),
+                status: status.into(),
+                additions: Some(0),
+                deletions: Some(0),
+                changes: 0,
+                patch: None,
+            };
+            let posted = posted_with_evidence(None, false, None, Some(&[file])).await;
+            assert_eq!(
+                posted
+                    .body
+                    .contains("- `.auto_review.yaml`: Strict validation unavailable"),
+                status == "renamed",
+                "{status}: {}",
+                posted.body
+            );
+            assert!(!posted.body.contains("- `.auto_review.yml`:"));
+        }
+    }
+
+    #[tokio::test]
     async fn review_checks_both_sides_of_config_moves_but_only_copy_destinations() {
         let root = ".auto_review.yaml";
         let nested = "docs b/.auto_review.yaml";
