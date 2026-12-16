@@ -973,3 +973,80 @@ fn martian_help() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert!(help.contains("The judge always sends temperature zero"));
     Ok(())
 }
+
+/// A regression is informational by default, including a failed fixture.
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Fixture setup propagates errors and CLI behavior uses assertions."
+)]
+async fn bench_reports_named_rows_and_regression_without_failing(
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let root = tempdir()?;
+    fs::write(root.path().join("broken.json"), "{")?;
+    fs::write(root.path().join("valid.json"), json!({
+        "name":"update-caller","pr_title":"Update caller","diff":"+after","changed_files":["caller.py"]
+    }).to_string())?;
+    fs::write(
+        root.path().join("baseline"),
+        r#"{
+        "fixtures":2,"successes":2,"failures":0,"total_findings_initial":1,
+        "total_findings_after_verify":1,"mean_latency_ms":0,"median_latency_ms":0,"p99_latency_ms":0
+    }"#,
+    )?;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"choices":[{"message":{"content":r#"{"summary":"ok","findings":[]}"#}}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let output = spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .current_dir(root.path())
+            .args([
+                "bench",
+                "run",
+                ".",
+                "--llm-base-url",
+                &url,
+                "--llm-model",
+                "gpt-4o",
+                "--baseline",
+                "baseline",
+            ])
+            .env_remove("LLM_API_KEY")
+            .env_remove("LLM_CHEAP_MODEL")
+            .output()
+    })
+    .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout)?;
+    let rows: Vec<_> = report
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in [
+        "broken.json ERROR",
+        "update-caller 0 findings",
+        "Aggregate",
+        "successes: 1",
+        "failures: 1",
+        "Comparison vs baseline (baseline)",
+        "success rate -50.00pp",
+        "total findings -1",
+        "REGRESSION:",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.contains(expected)),
+            "{expected} missing from {report}"
+        );
+    }
+    Ok(())
+}

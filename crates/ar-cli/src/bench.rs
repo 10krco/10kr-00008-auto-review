@@ -1291,6 +1291,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compare_allows_exact_quality_and_latency_limits() {
+        let baseline = agg(1, 1, 0, 0, 1, Some(label(0.05, 0.05)));
+        let current = agg(1, 1, 50, 50, 2, Some(label(0.0, 0.0)));
+        let comparison = compare(&baseline, &current);
+        assert!(!comparison.is_regression(50));
+        assert!(comparison.is_regression(49));
+        assert_eq!(fmt_int_delta(comparison.total_findings_delta), "+1");
+        assert_eq!(fmt_int_delta(0), "+0");
+        assert_eq!(compare(&aggregate(&[]), &current).success_rate_delta, None);
+    }
+
     #[expect(
         clippy::default_numeric_fallback,
         reason = "test code: untyped literals in assertions and JSON fixtures; a suffix would trip separated_literal_suffix or unseparated_literal_suffix instead"
