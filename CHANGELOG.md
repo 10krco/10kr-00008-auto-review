@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.11.0] - 2026-12-16
+
+### Added
+
+- *(review)* publish a commit status per custom check (#536)
+- *(review)* label inline findings from configured checklists
+
+### Other
+
+- *(index)* cover incomplete and size-limit embedding batches
+- *(gateway)* consume OCI diagnostic paths without byte offsets
+- *(forges)* stop waiting when dismissal skips HTTP
+- *(review)* verify finding IDs and detect stalled searches
+- *(review)* verify stable history ties and detect matching cycles
+- *(forgejo)* verify thread ordering across calendar boundaries
+- *(forgejo)* verify strict thread inventory and signed anchors
+- *(forgejo)* cover review pagination with hidden pending rows
+- *(forgejo)* verify blob evidence and host file reads
+- *(forgejo)* verify comment ordering, anchors and reactions
+- *(forgejo)* verify status writes and pagination limits
+- *(review)* verify cosine ranking and neutral scores
+- *(index)* verify definition lines and Go initializer ownership
+- *(index)* verify DynamoDB evidence across head changes
+- *(review)* verify Git path escapes and diff boundaries
+- *(review)* verify compare sections before judging changes
+- *(review)* verify compare inventories and judge evidence
+- *(review)* verify metadata rechecks before publication
+- *(review)* cover metadata validation and verdict overrides
+- *(index)* detect stalled walks and check call scopes
+- *(orchestrator)* fail on repeated shadow history reads
+- *(review)* verify workspace evidence for reverted edits
+- *(review)* cover config advisory limits and rename sources
+- *(review)* cover repository policy and path rule boundaries
+- *(github)* verify CI progress across pages
+- *(github)* verify review wait status ownership
+- *(github)* verify review host delegation contracts
+- *(github)* verify thread ownership and inventory completeness
+
 ## [1.10.0] - 2026-12-15
 
 ### Added
