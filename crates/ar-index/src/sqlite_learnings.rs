@@ -963,4 +963,34 @@ mod tests {
         assert_eq!(rows, vec![scoped]);
         assert_eq!(rows[0].origin_pr, Some(42));
     }
+    #[tokio::test]
+    #[expect(clippy::panic_in_result_fn, reason = "fallible storage setup")]
+    async fn storage_legacy_assignment_requires_force_only_for_reassignment(
+    ) -> Result<(), LearningsError> {
+        let store = SqliteLearningsStore::in_memory().await?;
+        let id = insert_legacy(&store, "legacy").await;
+        let other = RepoScope::new("other", "widget");
+        store.assign(id, &scope(), false).await?;
+        assert!(
+            matches!(store.assign(id,&other,false).await,Err(LearningsError::AlreadyScoped(found)) if found==id)
+        );
+        assert_eq!(
+            store
+                .list(LearningsFilter::Repo(scope()))
+                .await?
+                .first()
+                .map(|row| row.id),
+            Some(id)
+        );
+        store.assign(id, &other, true).await?;
+        assert_eq!(
+            store
+                .list(LearningsFilter::Repo(other))
+                .await?
+                .first()
+                .map(|row| row.id),
+            Some(id)
+        );
+        Ok(())
+    }
 }

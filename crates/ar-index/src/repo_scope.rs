@@ -168,4 +168,17 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn storage_legacy_scope_requires_both_names_and_normalizes_them() {
+        for name in ["/widget", "acme/"] {
+            assert_eq!(
+                parse_legacy_correction_repo(&format!("Repository {name} only.")),
+                None
+            );
+        }
+        let scope = RepoScope::new("Acme", "Widget");
+        assert_eq!(scope.owner(), "acme");
+        assert_eq!(scope.repo(), "widget");
+        assert_eq!(String::from(scope), "acme/widget");
+    }
 }
