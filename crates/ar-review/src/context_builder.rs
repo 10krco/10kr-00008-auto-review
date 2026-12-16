@@ -953,4 +953,62 @@ mod tests {
             "expected the native source snippet in repository context: {result:?}"
         );
     }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn shared_store_ranks_matching_direction_above_larger_dot_product() {
+        let workspace = tempdir().expect("workspace");
+        // The embedder uses length and the first and last bytes. The longer
+        // function has a larger dot product, but only the short one is parallel.
+        let query = "pub fn short() {}";
+        fs::write(
+            workspace.path().join("lib.rs"),
+            format!("pub fn longer_function_name() {{}}\n{query}\n"),
+        )
+        .expect("write source");
+        let router =
+            Router::new().with(ModelTier::Embedding, Arc::new(DeterministicEmbedder::new()));
+        let store = InMemoryVectorStore::new();
+        let context = build_review_context_with_store(
+            workspace.path(),
+            &router,
+            query,
+            None,
+            &scope(),
+            1,
+            Some(&store),
+        )
+        .await
+        .expect("review context");
+        assert!(context.markdown.contains(query), "{context:?}");
+        assert!(
+            !context.markdown.contains("longer_function_name"),
+            "{context:?}"
+        );
+    }
+
+    #[test]
+    fn cosine_similarity_preserves_sign_and_normalizes_both_vectors() {
+        // The lengths are five and two, and the dot product is minus six.
+        let score = cosine_similarity(&[3.0, 4.0], &[-2.0, 0.0]);
+        assert!((-0.600_001..=-0.599_999).contains(&score), "{score}");
+    }
+
+    #[test]
+    fn cosine_similarity_is_neutral_for_incompatible_or_zero_vectors() {
+        let unit = &[1.0, 0.0][..];
+        let zero = &[0.0, 0.0][..];
+        for (left, right) in [
+            (unit, zero),
+            (zero, unit),
+            (unit, &[1.0]),
+            (&[][..], &[][..]),
+        ] {
+            let score = cosine_similarity(left, right);
+            assert!(
+                score.abs() <= f32::EPSILON,
+                "{left:?} vs {right:?}: {score}"
+            );
+        }
+    }
 }
