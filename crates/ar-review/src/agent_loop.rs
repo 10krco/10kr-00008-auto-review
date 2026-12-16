@@ -458,7 +458,7 @@ fn index_calls(root: &Path, ignored: &GlobSet) -> Option<CallIndex> {
                     let hits = index.entry(call.callee).or_default();
                     // Calls from the same file already arrive in source order.
                     let position = hits.partition_point(|hit| hit.path <= file);
-                    if position < 40 {
+                    if (0..40).contains(&position) {
                         hits.insert(
                             position,
                             Location {
@@ -1095,6 +1095,82 @@ mod tests {
         assert!(
             started.load(Ordering::Acquire),
             "listing occupied the only async worker"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "create tool workspace")]
+    fn tool_boundaries_preserve_caller_order_and_exclude_unrelated_symbols() {
+        use core::fmt::Write as _;
+        const LIMIT: usize = 40;
+        use std::fs;
+        let dir = tempfile::tempdir().expect("workspace");
+        let mut source = String::new();
+        for i in 1..=LIMIT + 1 {
+            writeln!(source, "fn site{i}() {{ target(); }}").expect("source");
+        }
+        fs::write(dir.path().join("a.rs"), source).expect("source");
+        let toolbox = Toolbox::new(dir.path());
+        let expected = (1..=LIMIT)
+            .map(|i| format!("a.rs:{i} in site{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(toolbox.find_callers("target"), expected);
+        assert_eq!(
+            toolbox.find_symbol("site41", None),
+            "a.rs:41-41 function site41"
+        );
+        assert_eq!(
+            format_search_result(Some("missing"), None, Some(Ok(vec![]))),
+            Ok("search(/missing/, <workspace>): no matches.".to_owned())
+        );
+        assert_eq!(LoopBudget::from(3).max_tool_result_bytes, 32 * 1024);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "inspect scripted model request")]
+    async fn prior_spend_requests_a_verdict_on_the_first_turn() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let provider = Arc::new(ScriptedProvider::with_responses(vec![
+            ar_llm::CompleteResponse {
+                content: String::new(),
+                input_tokens: 5,
+                output_tokens: 1,
+            },
+            ar_llm::CompleteResponse {
+                content: r#"{"tool":"verdict","keep":true}"#.into(),
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ]));
+        let scoped = router(&provider).for_review(None, Some(10));
+        scoped
+            .complete(ModelTier::Cheap, CompleteRequest::default())
+            .await
+            .expect("prior request");
+        let result = run_agent_loop(
+            &scoped,
+            ModelTier::Cheap,
+            SYSTEM,
+            vec![Message::user("start")],
+            "Action",
+            schema(),
+            &Toolbox::new(dir.path()),
+            3,
+            verdict,
+        )
+        .await;
+        assert_eq!(result.end, LoopEnd::Terminal(true));
+        let requests = provider.requests();
+        assert_eq!(
+            requests
+                .last()
+                .expect("request")
+                .messages
+                .last()
+                .expect("prompt")
+                .content,
+            SOFT_REQUEST
         );
     }
 }
