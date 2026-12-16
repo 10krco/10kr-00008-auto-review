@@ -303,6 +303,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_only_provider_rejects_embeddings_without_dispatch() {
+        let provider = CountingProvider {
+            label: "completion only",
+            calls: AtomicU32::new(0),
+        };
+        let texts = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(provider.provider_base_url(), "");
+        assert!(matches!(
+            provider.embed(&texts).await,
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            provider.embed_with_usage(&texts).await,
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::min_ident_chars,
         reason = "`r` is read by the assertions below; renaming it would edit those assertion \
