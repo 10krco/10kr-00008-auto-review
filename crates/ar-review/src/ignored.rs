@@ -9,7 +9,7 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 use ar_forge::ChangedFile;
 use ar_index::sensitive::is_credential_path;
-use core::iter;
+use core::{iter, str};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 /// Fixed placeholder for one withheld file section.
@@ -361,7 +361,7 @@ pub(super) fn has_file_delta(section: &str) -> bool {
 fn valid_git_mode(mode: &str) -> bool {
     matches!(mode, "120000" | "160000")
         || mode.strip_prefix("100").is_some_and(|bits| {
-            bits.len() == 3 && bits.bytes().all(|byte| octal_digit(byte).is_some())
+            bits.len() == 3 && bits.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
         })
 }
 
@@ -392,9 +392,8 @@ fn decode_quoted_bytes(value: &str) -> Option<Vec<u8>> {
         let unescaped = if byte == b'\\' {
             match bytes.next()? {
                 first @ b'0'..=b'3' => {
-                    let second = octal_digit(bytes.next()?)?;
-                    let third = octal_digit(bytes.next()?)?;
-                    first.wrapping_sub(b'0').wrapping_shl(6) | second.wrapping_shl(3) | third
+                    let digits = [first, bytes.next()?, bytes.next()?];
+                    u8::from_str_radix(str::from_utf8(&digits).ok()?, 8).ok()?
                 }
                 escape @ (b'"' | b'\\') => escape,
                 b'a' => 7,
@@ -414,16 +413,68 @@ fn decode_quoted_bytes(value: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// Convert one validated octal byte digit.
-fn octal_digit(byte: u8) -> Option<u8> {
-    (b'0'..=b'7')
-        .contains(&byte)
-        .then(|| byte.wrapping_sub(b'0'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_paths_decode_git_escapes_before_glob_matching() {
+        let diff = r#"diff --git a/old "b/\303\251/\"\\\a\b\f\n\r\t\v.txt"
+"#;
+        assert_eq!(
+            diff_changed_paths(diff),
+            ["\u{e9}/\"\\\x07\x08\x0c\n\r\t\x0b.txt"]
+        );
+        let ignored = build_glob_set(&["\u{e9}/*".to_owned()]);
+        assert_eq!(
+            filter_diff_paths(diff, &ignored),
+            "\n[auto_review: omitted 1 file section(s) matching ignored_paths]\n"
+        );
+        let all = build_glob_set(&["*".to_owned()]);
+        for invalid in [r"\400", r"\378", r"\080", r"\377", r"\77x", r"\0+1", r"\77"] {
+            let header = format!("diff --git a/old \"b/{invalid}\"");
+            assert!(diff_changed_paths(&header).is_empty(), "{invalid}");
+            assert_eq!(filter_diff_paths(&header, &all), header);
+        }
+    }
+
+    #[test]
+    fn quoted_rename_matches_only_the_exact_source() {
+        let diff = "diff --git a/old b/new\nrename from \"\\157ld\"\nrename to new\n";
+        assert!(diff_renames_from(diff, "old"));
+        assert!(!diff_renames_from(diff, "new"));
+    }
+
+    #[test]
+    fn file_metadata_ends_before_text_and_binary_payloads() {
+        let header = "diff --git a/script b/script\nold mode 100644\n";
+        assert!(has_file_delta(&format!("{header}new mode 100755\n")));
+        for mode in ["10088x", "10077"] {
+            assert!(!has_file_delta(&format!("{header}new mode {mode}\n")));
+        }
+        for boundary in [
+            "--- a/script",
+            "+++ b/script",
+            "Binary files differ",
+            "GIT binary patch",
+        ] {
+            assert!(
+                !has_file_delta(&format!("{header}{boundary}\nnew mode 100755\n")),
+                "{boundary}"
+            );
+        }
+    }
+
+    #[test]
+    fn payload_lines_cannot_override_a_credential_rename() {
+        let header = "diff --git a/.env b/public.txt";
+        for boundary in ["@@ -1 +1 @@", "GIT binary patch", "Binary files differ"] {
+            let diff = format!("{header}\n{boundary}\n--- a/innocent\n+++ b/public.txt\n");
+            let (safe, paths) = withhold_credential_hunks(&diff);
+            assert_eq!(paths, [".env"], "{boundary}");
+            assert_eq!(safe, format!("{header}\n{CREDENTIAL_HUNKS_WITHHELD}\n"));
+        }
+    }
 
     fn cf(name: &str) -> ChangedFile {
         ChangedFile {
