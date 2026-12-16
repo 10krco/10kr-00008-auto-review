@@ -3,7 +3,7 @@
 use super::*;
 use crate::dedup::RecentDeliveries;
 use crate::feedback_fixture;
-use crate::forgejo_review::recover_submissions;
+use crate::forgejo_review::{recover_submissions, schedule, schedule_comment, Trigger};
 use crate::forgejo_submissions::Submissions;
 use crate::metrics::MetricsObserver;
 use crate::poller::{claim_chat_comment, ChatPoller, CommentCursor, SharedCommentCursors};
@@ -1176,6 +1176,24 @@ async fn forgejo_submission_reconciles_new_inventory_without_replaying_history()
         1,
         "two visible submissions coalesce and reviewing an inventory larger than the delivery LRU must not cause replay"
     );
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7"))
+        .respond_with(closed_pr())
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    total.store(15, Ordering::SeqCst);
+    assert_eq!(post("closed").await.status(), StatusCode::ACCEPTED);
+    fixture.idle().await;
+    assert_eq!(recover_submissions(&fixture.state, 0).await, 0);
+    fixture.idle().await;
+    assert_eq!(
+        fixture.recorder.jobs().len(),
+        1,
+        "closed submission must retire"
+    );
 }
 
 #[tokio::test]
@@ -1318,14 +1336,14 @@ fn forgejo_submission_recovers_review_interrupted_after_admission() {
         ));
         fixture.use_submission_db(&db).await;
         inventory().mount(&fixture.server).await;
-        let running = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(Notify::new());
         let started = Arc::clone(&running);
         let stalled = Mock::given(method("POST"))
             .and(path(STATUSES))
             .respond_with(move |request: &MockRequest| {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(body["state"], "pending");
-                started.store(true, Ordering::SeqCst);
+                started.notify_one();
                 ResponseTemplate::new(201).set_delay(Duration::from_secs(60))
             })
             .mount_as_scoped(&fixture.server)
@@ -1345,16 +1363,17 @@ fn forgejo_submission_recovers_review_interrupted_after_admission() {
                 .status(),
             StatusCode::ACCEPTED
         );
-        eventually(|| ready(running.load(Ordering::SeqCst))).await;
-        // Allow an admission-time acknowledgement to reach SQLite while the
-        // actual review is blocked in its first status request.
+        assert!(
+            timeout(Duration::from_secs(10), running.notified())
+                .await
+                .is_ok(),
+            "admitted review must start its pending status request"
+        );
+        // The watch must release its slot while the unfinished submission
+        // remains in flight. Waiting for all submissions here would deadlock.
         let deps = fixture.state.forgejo.as_ref().unwrap();
-        let _admission_result = timeout(Duration::from_secs(1), async {
-            while !deps.review_candidates.is_empty().await {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        eventually(|| deps.review_candidates.watches_finished()).await;
+        assert!(!deps.review_candidates.is_empty().await);
         (fixture, stalled)
     });
     drop(first);
@@ -1992,4 +2011,105 @@ async fn stalled_finding_reactions_do_not_delay_close_past_sampling_budget() {
     result.unwrap().unwrap();
     let row = store.findings_for_pr(&pr).await.unwrap().pop().unwrap();
     assert_eq!(row.outcome, "not_addressed");
+}
+
+fn closed_pr() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "number": PR, "title": "closed", "state": "closed",
+        "head": {"ref": "topic", "sha": "deadbeef"},
+        "base": {"ref": "main", "sha": "cafef00d"}
+    }))
+}
+
+#[tokio::test]
+async fn forgejo_comment_stops_on_closed_or_missing_pull_request() {
+    for response in [closed_pr(), ResponseTemplate::new(404)] {
+        let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+        // Any second lookup would see the ordinary open PR and dispatch.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7"))
+            .respond_with(response)
+            .with_priority(1)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fixture.server)
+            .await;
+        assert_eq!(
+            fixture
+                .post_payload("issue_comment", comment_payload(), "terminal")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        fixture.idle().await;
+        assert!(fixture.recorder.jobs().is_empty());
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "Require configured scheduler and valid fixture payloads"
+)]
+async fn forgejo_invalid_targets_never_start_background_work() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let deps = fixture.state.forgejo.as_ref().expect("Forgejo enabled");
+    let candidates = &deps.review_candidates;
+    schedule_comment(
+        &fixture.state,
+        deps.clone(),
+        "o".into(),
+        "bad/path".into(),
+        PR,
+        candidates.reserve_comment().expect("lookup slot"),
+    );
+    assert!(candidates.is_empty().await);
+    for (repo, sha) in [("bad/path", "deadbeef"), ("r", ""), ("r", "invalid")] {
+        let mut event: ar_forgejo::PullRequestEvent =
+            serde_json::from_slice(&pr_payload("opened", false)).expect("PR fixture");
+        event.repository.name = repo.into();
+        event.pull_request.head.sha = sha.into();
+        assert!(schedule(
+            &fixture.state,
+            deps.clone(),
+            event,
+            Trigger::Push,
+            ready(false)
+        )
+        .await
+        .is_ok());
+        assert!(candidates.is_empty().await, "{repo} {sha}");
+    }
+    assert!(fixture.requests().await.is_empty());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "Require configured scheduler and valid fixture payloads"
+)]
+async fn forgejo_transition_retries_an_obsolete_watch_but_push_does_not() {
+    for (trigger, expected) in [(Trigger::Transition, 1), (Trigger::Push, 0)] {
+        let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7"))
+            .respond_with(closed_pr())
+            .with_priority(1)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fixture.server)
+            .await;
+        let deps = fixture.state.forgejo.as_ref().expect("Forgejo enabled");
+        // Queue both events before yielding to the watch on this current-thread runtime.
+        for reason in [Trigger::Push, trigger] {
+            let event = serde_json::from_slice(&pr_payload("opened", false)).expect("PR fixture");
+            assert!(
+                schedule(&fixture.state, deps.clone(), event, reason, ready(false))
+                    .await
+                    .is_ok()
+            );
+        }
+        fixture.idle().await;
+        assert_eq!(fixture.recorder.jobs().len(), expected);
+    }
 }

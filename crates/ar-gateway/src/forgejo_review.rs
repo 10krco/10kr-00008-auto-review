@@ -109,7 +109,7 @@ impl Candidates {
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
         self.lookups.available_permits() == MAX_CANDIDATES
-            && self.active.lock().await.is_empty()
+            && self.watches_finished().await
             && self.submissions.lock().await.is_empty()
     }
 
@@ -135,6 +135,11 @@ impl Candidates {
         } else {
             active.clear();
         }
+    }
+
+    /// Admission can finish before an admitted worker completes its review.
+    pub(crate) async fn watches_finished(&self) -> bool {
+        self.active.lock().await.is_empty()
     }
 }
 
