@@ -387,3 +387,153 @@ pub fn same_admission_state(expected: &PullRequestSummary, live: &PullRequestSum
         && live.state == expected.state
         && live.draft == expected.draft
 }
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "test setup errors propagate via ?, while contract violations are assertions"
+    )]
+    use super::PublicationHost;
+    use ar_forge::{HostCapabilities, ReviewHost as _};
+    use ar_github::{Client, InstallationReviewHost};
+    use core::error::Error;
+    use serde_json::json;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// Return the live PR once for admission, plus any expected write checks.
+    async fn github(
+        server: &MockServer,
+        reads: u64,
+    ) -> Result<InstallationReviewHost, Box<dyn Error>> {
+        let number: u64 = 7;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": number, "title":"live", "body":"details", "state":"open", "draft":false,
+                "head":{"ref":"topic","sha":"head"}, "base":{"ref":"main","sha":"base"}
+            })))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Ok(InstallationReviewHost::new(
+            Client::new(&server.uri(), "app-jwt")?,
+            "installation-token",
+        ))
+    }
+
+    #[tokio::test]
+    async fn publication_preserves_features_limits_and_revision_evidence() -> TestResult {
+        let server = MockServer::start().await;
+        let host = github(&server, 1).await?;
+        let snapshot = host.get_pull_request("o", "r", 7).await?;
+        let guarded = PublicationHost::new(&host, &snapshot);
+        assert_eq!(guarded.capabilities().await, HostCapabilities::all());
+        for (count, capped) in [(2999, false), (3000, true)] {
+            assert_eq!(guarded.file_list_may_be_capped(count).await, capped);
+            assert_eq!(guarded.issue_comments_may_be_capped(count).await, capped);
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/compare/base...head"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("+new line"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/lib.rs"))
+            .and(query_param("ref", "head"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fn main() {}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            guarded.get_compare_diff("o", "r", "base", "head").await?,
+            "+new line"
+        );
+        assert_eq!(
+            guarded
+                .get_file_content("o", "r", "lib.rs", "head")
+                .await?
+                .as_deref(),
+            Some("fn main() {}")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publication_does_not_turn_failed_inventory_reads_into_empty_lists() -> TestResult {
+        let server = MockServer::start().await;
+        let host = github(&server, 1).await?;
+        let snapshot = host.get_pull_request("o", "r", 7).await?;
+        let guarded = PublicationHost::new(&host, &snapshot);
+        for route in [
+            "pulls/7/files",
+            "pulls/comments/12/reactions",
+            "pulls/7/reviews/9/comments",
+            "pulls/7/reviews",
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/{route}")))
+                .respond_with(ResponseTemplate::new(422))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        guarded
+            .list_changed_files("o", "r", 7)
+            .await
+            .err()
+            .ok_or("inventory error was lost")?;
+        guarded
+            .list_comment_reactions("o", "r", 12)
+            .await
+            .err()
+            .ok_or("inventory error was lost")?;
+        guarded
+            .list_pull_review_comments("o", "r", 7, 9)
+            .await
+            .err()
+            .ok_or("inventory error was lost")?;
+        guarded
+            .list_pull_reviews("o", "r", 7)
+            .await
+            .err()
+            .ok_or("inventory error was lost")?;
+        assert!(!guarded.was_superseded());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_title_stops_comment_and_metadata_writes_after_one_recheck() -> TestResult {
+        let server = MockServer::start().await;
+        let host = github(&server, 2).await?;
+        let mut snapshot = host.get_pull_request("o", "r", 7).await?;
+        snapshot.title = "earlier".into();
+        let guarded = PublicationHost::new(&host, &snapshot);
+        assert!(guarded
+            .edit_review_comment("o", "r", 12, "edit")
+            .await
+            .is_err());
+        assert!(guarded.was_superseded());
+        assert!(guarded
+            .reply_to_review_comment("o", "r", 7, 12, "reply")
+            .await
+            .is_err());
+        assert!(guarded
+            .resolve_review_thread("o", "r", 7, 12, Some(9))
+            .await
+            .is_err());
+        assert!(guarded
+            .update_pull_request("o", "r", 7, Some("new"), None)
+            .await
+            .is_err());
+        assert_eq!(
+            server.received_requests().await.ok_or("request log")?.len(),
+            2
+        );
+        Ok(())
+    }
+}
