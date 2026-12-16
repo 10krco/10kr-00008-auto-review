@@ -686,4 +686,23 @@ mod tests {
         let r = store.query_nearest(&[1.0, 0.0], 5, &scope()).await.unwrap();
         assert!(r.is_empty());
     }
+    #[tokio::test]
+    #[expect(clippy::panic_in_result_fn, reason = "fallible storage setup")]
+    async fn storage_new_ids_follow_the_highest_seed_regardless_of_order(
+    ) -> Result<(), LearningsError> {
+        let store =
+            InMemoryLearningsStore::from_records(vec![legacy(9, "older"), legacy(2, "newer")]);
+        let added = store
+            .add(
+                "added".into(),
+                LearningSource::Chat,
+                vec![1.0],
+                0,
+                &scope(),
+                None,
+            )
+            .await?;
+        assert_eq!(added.id, 10);
+        Ok(())
+    }
 }

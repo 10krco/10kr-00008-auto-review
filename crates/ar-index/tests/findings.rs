@@ -13,6 +13,121 @@ use ar_index::{
 };
 use core::error::Error;
 
+#[test]
+fn storage_path_inherits_history_unless_explicitly_configured() {
+    use ar_index::findings::resolve_findings_path;
+    use std::path::Path;
+    let disk = Path::new("data/history.db");
+    let memory = Path::new(":memory:");
+    assert_eq!(
+        resolve_findings_path(disk, Some("  ")).as_deref(),
+        Some(Path::new("data/findings.db"))
+    );
+    assert_eq!(resolve_findings_path(memory, None), None);
+    assert_eq!(resolve_findings_path(disk, Some(" :memory: ")), None);
+    assert_eq!(
+        resolve_findings_path(memory, Some(" other.db ")).as_deref(),
+        Some(Path::new("other.db"))
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible storage setup")]
+async fn storage_purge_preview_excludes_the_cutoff_and_preserves_rows() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    let store = SqliteFindingStore::open(&path).await?;
+    let (run, findings) = fixture();
+    store.record_findings(&run, &findings).await?;
+    assert_eq!(SqliteFindingStore::count_older_than(&path, 10).await?, 0);
+    assert_eq!(SqliteFindingStore::count_older_than(&path, 11).await?, 1);
+    assert_eq!(store.purge_older_than(11).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible storage setup")]
+async fn storage_merge_observation_and_judgment_survive_reopen_and_delayed_close(
+) -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    let (run, findings) = fixture();
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    let store = SqliteFindingStore::open(&path).await?;
+    store.record_findings(&run, &findings).await?;
+    assert_eq!(store.recorded_judgment_slots(&run.pr).await?, 0);
+    store
+        .begin_evaluation(&run.pr, "merged-head", "merged")
+        .await?;
+    assert!(store.reserve_judgment(&key, "merged-head", 2).await?);
+    drop(store);
+    let reopened = SqliteFindingStore::open(&path).await?;
+    reopened.begin_evaluation(&run.pr, "late", "closed").await?;
+    assert_eq!(reopened.recorded_judgment_slots(&run.pr).await?, 1);
+    assert!(!reopened.reserve_judgment(&key, "late", 2).await?);
+    assert!(!reopened.reserve_judgment(&key, "merged-head", 2).await?);
+    assert_eq!(reopened.recorded_judgment_slots(&run.pr).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::panic_in_result_fn, reason = "fallible storage setup")]
+async fn storage_comment_signals_and_feedback_deduplication_survive_reopen(
+) -> Result<(), Box<dyn Error>> {
+    use ar_index::findings::{Feedback, FeedbackVerb};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    let (run, findings) = fixture();
+    let key = FindingKey {
+        pr: run.pr.clone(),
+        review_id: 2,
+        finding_id: "id".into(),
+    };
+    let feedback = Feedback {
+        actor_is_author: true,
+        actor_login: "author".into(),
+        created_at: 11,
+        reason: None,
+        source_comment_id: 43,
+        verb: FeedbackVerb::Incorrect,
+    };
+    assert_eq!(feedback.verb.as_str(), "incorrect");
+    let store = SqliteFindingStore::open(&path).await?;
+    store.record_findings(&run, &findings).await?;
+    store.set_comment_id(&key, 42).await?;
+    let row = store
+        .findings_for_pr(&run.pr)
+        .await?
+        .pop()
+        .ok_or("missing finding")?;
+    store
+        .set_comment_signals(&row, Some((3, 1)), Some(true))
+        .await?;
+    assert!(store.record_feedback(&key, &feedback).await?);
+    drop(store);
+    let reopened = SqliteFindingStore::open(&path).await?;
+    assert!(!reopened.record_feedback(&key, &feedback).await?);
+    let persisted = reopened
+        .findings_for_pr(&run.pr)
+        .await?
+        .pop()
+        .ok_or("missing finding")?;
+    assert_eq!(
+        (
+            persisted.reactions_positive,
+            persisted.reactions_negative,
+            persisted.thread_resolved
+        ),
+        (3, 1, Some(true))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[expect(
     clippy::panic_in_result_fn,
