@@ -73,10 +73,6 @@ pub struct Cli {
     clippy::arbitrary_source_item_ordering,
     reason = "clap lists subcommands and flags in --help in declaration order; sorting them alphabetically would reorder the CLI's help output"
 )]
-#[expect(
-    clippy::doc_markdown,
-    reason = "clap prints these doc comments verbatim as --help text, so Markdown backticks or <> around URLs would show up in the CLI's help output"
-)]
 #[cfg_attr(
     not(test),
     expect(
@@ -88,10 +84,6 @@ pub struct Cli {
 pub enum Command {
     /// Gateway lifecycle commands.
     Gateway(GatewayArgs),
-
-    /// AWS Bedrock AgentCore runtime commands.
-    #[command(subcommand)]
-    Agentcore(AgentcoreCommand),
 
     /// Authentication and token setup commands.
     #[command(subcommand)]
@@ -145,129 +137,6 @@ pub struct GatewayArgs {
     /// Run the gateway directly with only application-level controls.
     #[arg(long)]
     pub bare: bool,
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::missing_docs_in_private_items,
-        reason = "clap derive turns doc comments on this item and its fields into --help text; adding docs here would change the CLI's help output"
-    )
-)]
-#[derive(Subcommand, Debug)]
-pub enum AgentcoreCommand {
-    /// Serve the AgentCore-compatible runtime HTTP API.
-    Serve(AgentcoreServeArgs),
-}
-
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "clap lists subcommands and flags in --help in declaration order; sorting them alphabetically would reorder the CLI's help output"
-)]
-#[expect(
-    clippy::doc_markdown,
-    reason = "clap prints these doc comments verbatim as --help text, so Markdown backticks or <> around URLs would show up in the CLI's help output"
-)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::missing_docs_in_private_items,
-        reason = "clap derive turns doc comments on this item and its fields into --help text; adding docs here would change the CLI's help output"
-    )
-)]
-#[derive(clap::Args, Debug)]
-pub struct AgentcoreServeArgs {
-    /// Address for the AgentCore runtime HTTP server.
-    #[arg(long, default_value = "0.0.0.0:9000", env = "AGENTCORE_BIND")]
-    pub bind: String,
-
-    /// Forgejo base URL for semantic-review invocations.
-    #[arg(long = "forgejo-url", env = "FORGEJO_BASE_URL")]
-    pub forgejo_url: Option<String>,
-
-    /// Forgejo bot token for semantic-review invocations.
-    #[arg(long = "token", env = "AR_FORGEJO_TOKEN")]
-    pub token: Option<String>,
-
-    /// GitHub REST API base URL for semantic-review invocations.
-    #[arg(
-        long = "github-api-url",
-        default_value = "https://api.github.com",
-        env = "GITHUB_API_URL"
-    )]
-    pub github_api_url: String,
-
-    /// GitHub App id for semantic-review invocations.
-    #[arg(long = "github-app-id", env = "GITHUB_APP_ID")]
-    pub github_app_id: Option<u64>,
-
-    /// GitHub App private key PEM for semantic-review invocations.
-    #[arg(long = "github-app-private-key", env = "GITHUB_APP_PRIVATE_KEY")]
-    pub github_app_private_key: Option<String>,
-
-    /// OpenAI-compatible reasoning provider base URL.
-    #[arg(long, env = "LLM_BASE_URL")]
-    pub llm_base_url: Option<String>,
-
-    /// OpenAI-compatible API key for the reasoning provider.
-    #[arg(long, env = "LLM_API_KEY")]
-    pub llm_api_key: Option<String>,
-
-    /// Reasoning model name.
-    #[arg(long, default_value = "qwen2.5-coder:32b", env = "LLM_REASONING_MODEL")]
-    pub llm_model: String,
-
-    /// Omit `temperature` from every chat request. Set to true for `OpenAI`
-    /// reasoning models (gpt-5.x, gpt-6.x, o-series), which reject a
-    /// non-default temperature; leave unset for Ollama and gpt-4.x.
-    #[arg(
-        long,
-        env = "LLM_OMIT_TEMPERATURE",
-        value_name = "BOOL",
-        default_value = "false",
-        num_args = 0..=1,
-        default_missing_value = "true",
-        require_equals = true,
-        action = clap::ArgAction::Set,
-        value_parser = parse_llm_omit_temperature
-    )]
-    pub llm_omit_temperature: bool,
-
-    /// DynamoDB table for durable AgentCore invocation idempotency.
-    #[arg(
-        long = "idempotency-dynamodb-table",
-        env = "AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE"
-    )]
-    pub idempotency_dynamodb_table: Option<String>,
-
-    /// Seconds before DynamoDB idempotency records expire.
-    #[arg(
-        long = "idempotency-ttl-secs",
-        default_value_t = 86_400,
-        env = "AGENTCORE_IDEMPOTENCY_TTL_SECS"
-    )]
-    pub idempotency_ttl_secs: u64,
-
-    /// DynamoDB table for durable AgentCore runs, findings and feedback.
-    #[arg(
-        long = "findings-dynamodb-table",
-        env = "AGENTCORE_FINDINGS_DYNAMODB_TABLE"
-    )]
-    pub findings_dynamodb_table: Option<String>,
-
-    /// DynamoDB table for durable AgentCore review history.
-    #[arg(
-        long = "history-dynamodb-table",
-        env = "AGENTCORE_HISTORY_DYNAMODB_TABLE"
-    )]
-    pub history_dynamodb_table: Option<String>,
-
-    /// DynamoDB table for durable AgentCore learnings.
-    #[arg(
-        long = "learnings-dynamodb-table",
-        env = "AGENTCORE_LEARNINGS_DYNAMODB_TABLE"
-    )]
-    pub learnings_dynamodb_table: Option<String>,
 }
 
 #[expect(
@@ -611,17 +480,12 @@ pub struct ListLearningsArgs {
     pub unscoped: bool,
 }
 
-/// Choose exactly one persistent learnings backend.
+/// Gateway learnings database.
 #[derive(clap::Args, Debug)]
-#[group(required = true, multiple = false)]
 pub struct LearningStoreArgs {
     /// Path to the gateway's SQLite learnings database.
     #[arg(long, env = "AR_LEARNINGS_DB")]
-    pub learnings_db: Option<PathBuf>,
-
-    /// `AgentCore` `DynamoDB` learnings table.
-    #[arg(long)]
-    pub learnings_dynamodb_table: Option<String>,
+    pub learnings_db: PathBuf,
 }
 
 /// Operator migration of legacy learnings.
@@ -1407,7 +1271,7 @@ mod tests {
         use clap::CommandFactory as _;
 
         let cmd = Cli::command();
-        for path in [["agentcore", "serve"], ["review", "once"], ["bench", "run"]] {
+        for path in [["review", "once"], ["bench", "run"]] {
             let sub = cmd
                 .find_subcommand(path[0])
                 .and_then(|group| group.find_subcommand(path[1]))
@@ -1624,7 +1488,7 @@ mod tests {
         match cli.command {
             Command::Learnings(LearningsCommand::List(parsed)) => {
                 assert_eq!(
-                    parsed.store.learnings_db.expect("db").to_string_lossy(),
+                    parsed.store.learnings_db.to_string_lossy(),
                     "/var/lib/auto_review/learnings.db"
                 );
                 assert!(!parsed.json);
@@ -2082,7 +1946,6 @@ mod tests {
         let cmd = Cli::command();
         let expected_groups = [
             "gateway",
-            "agentcore",
             "auth",
             "webhook",
             "config",
@@ -2136,225 +1999,6 @@ mod tests {
             failures.join("\n"),
             actual_groups
         );
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_bind_address() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--bind",
-            "0.0.0.0:9000",
-        ])
-        .expect("agentcore serve parses");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(args.bind, "0.0.0.0:9000");
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_forgejo_review_runtime_inputs() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--forgejo-url",
-            "https://git.example",
-            "--token",
-            "forgejo-token",
-            "--llm-base-url",
-            "https://llm.example/v1",
-            "--llm-model",
-            "review-model",
-        ])
-        .expect("agentcore serve parses runtime inputs");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(args.forgejo_url.as_deref(), Some("https://git.example"));
-                assert_eq!(args.token.as_deref(), Some("forgejo-token"));
-                assert_eq!(args.llm_base_url.as_deref(), Some("https://llm.example/v1"));
-                assert_eq!(args.llm_model, "review-model");
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_github_app_review_runtime_inputs() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--github-api-url",
-            "https://api.github.example",
-            "--github-app-id",
-            "12345",
-            "--github-app-private-key",
-            "private-key-pem",
-            "--llm-base-url",
-            "https://llm.example/v1",
-        ])
-        .expect("agentcore serve parses GitHub runtime inputs");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(args.github_api_url, "https://api.github.example");
-                assert_eq!(args.github_app_id, Some(12345));
-                assert_eq!(
-                    args.github_app_private_key.as_deref(),
-                    Some("private-key-pem")
-                );
-                assert_eq!(args.llm_base_url.as_deref(), Some("https://llm.example/v1"));
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_dynamodb_idempotency_inputs() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--idempotency-dynamodb-table",
-            "auto-review-agentcore-idempotency",
-            "--idempotency-ttl-secs",
-            "900",
-        ])
-        .expect("agentcore serve parses idempotency inputs");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(
-                    args.idempotency_dynamodb_table.as_deref(),
-                    Some("auto-review-agentcore-idempotency")
-                );
-                assert_eq!(args.idempotency_ttl_secs, 900);
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_dynamodb_history_inputs() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--history-dynamodb-table",
-            "auto-review-agentcore-history",
-        ])
-        .expect("agentcore serve parses history inputs");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(
-                    args.history_dynamodb_table.as_deref(),
-                    Some("auto-review-agentcore-history")
-                );
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
-    )]
-    #[expect(
-        clippy::panic,
-        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "test code: the test checks for one variant, and every other variant, including future ones, is a failure"
-    )]
-    #[test]
-    fn agentcore_serve_parses_dynamodb_learnings_inputs() {
-        let cli = Cli::try_parse_from([
-            "auto-review",
-            "agentcore",
-            "serve",
-            "--learnings-dynamodb-table",
-            "auto-review-agentcore-learnings",
-        ])
-        .expect("agentcore serve parses learnings inputs");
-
-        match cli.command {
-            Command::Agentcore(AgentcoreCommand::Serve(args)) => {
-                assert_eq!(
-                    args.learnings_dynamodb_table.as_deref(),
-                    Some("auto-review-agentcore-learnings")
-                );
-            }
-            other => panic!("expected agentcore serve command, got {other:?}"),
-        }
     }
 
     #[test]

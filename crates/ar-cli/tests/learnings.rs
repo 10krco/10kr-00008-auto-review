@@ -1,6 +1,5 @@
 //! Operator migrations through the installed command interface, with isolated stores.
 #![cfg(test)]
-use tokio::process::Command as AsyncCommand;
 
 use core::error::Error;
 use std::path::Path;
@@ -129,135 +128,30 @@ async fn assign_one_then_adopt_remaining_unscoped_rows() -> TestResult {
     Ok(())
 }
 
-/// Direct the SDK exclusively to the loopback mock.
-async fn dynamo(server: &wiremock::MockServer, args: &[&str]) -> TestResult<Output> {
-    Ok(AsyncCommand::new(env!("CARGO_BIN_EXE_auto-review"))
-        .env_clear()
-        .env("AWS_ENDPOINT_URL_DYNAMODB", server.uri())
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_ACCESS_KEY_ID", "fixture")
-        .env("AWS_SECRET_ACCESS_KEY", "fixture")
-        .arg("learnings")
-        .args(args)
-        .args(["--learnings-dynamodb-table", "local-learnings"])
-        .output()
-        .await?)
-}
-
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions fail the test while setup errors propagate"
-)]
-#[tokio::test]
-async fn dynamo_adopts_only_unscoped_items_across_pages() -> TestResult {
-    use serde_json::json;
-    use wiremock::matchers::{body_partial_json, header};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let server = MockServer::start().await;
-    let cursor = json!({"pk":{"S":"learning#1"}});
-    let legacy = json!({"pk":{"S":"learning#2"},"id":{"N":"2"},"text":{"S":"remember"},
-        "source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
-    let correction = json!({"pk":{"S":"learning#1"},"id":{"N":"1"},"text":{"S":"Repository a/b only. Rule"},
-        "source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.Scan"))
-        .and(body_partial_json(json!({"ExclusiveStartKey":cursor})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Items":[legacy]})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.Scan"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"Items":[correction],"LastEvaluatedKey":cursor})),
-        )
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
-        .and(body_partial_json(json!({"Key":{"pk":{"S":"learning#2"}}})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Item":legacy})))
-        .mount(&server)
-        .await;
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
-        .and(body_partial_json(json!({"Key":{"pk":{"S":"learning#2"}},
-            "ExpressionAttributeValues":{":repo":{"S":"owner/project"}}})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let output = dynamo(
-        &server,
-        &["assign", "--all-unscoped", "--repo", "Owner/Project"],
-    )
-    .await?;
-    assert!(output.status.success(), "{output:?}");
-    let requests = server
-        .received_requests()
-        .await
-        .ok_or("recording disabled")?;
-    for scan in requests.iter().take(2) {
-        let page: serde_json::Value = serde_json::from_slice(&scan.body)?;
-        assert_eq!(page.get("ConsistentRead"), Some(&json!(true)));
-    }
-    let update: serde_json::Value =
-        serde_json::from_slice(&requests.last().ok_or("no update")?.body)?;
-    let condition = update
-        .get("ConditionExpression")
-        .ok_or("missing condition")?
-        .as_str()
-        .ok_or("no condition")?;
-    assert!(condition.contains("attribute_not_exists(repo)"));
-    assert!(condition.contains("attribute_exists(pk)"));
-    Ok(())
-}
-
 #[expect(
     clippy::panic_in_result_fn,
     reason = "test assertions fail the test while setup errors propagate"
 )]
 #[tokio::test]
 async fn chat_cannot_forget_a_learning_reassigned_after_read() -> TestResult {
-    use ar_index::{DynamoDbLearningsStore, LearningsError, LearningsStore as _, RepoScope};
-    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
-    use serde_json::json;
-    use wiremock::matchers::{body_partial_json, header};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let server = MockServer::start().await;
-    let item = json!({"pk":{"S":"learning#1"},"id":{"N":"1"},"text":{"S":"remember"},
-        "repo":{"S":"a/b"},"source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Item":item})))
-        .mount(&server)
-        .await;
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.DeleteItem"))
-        .and(body_partial_json(
-            json!({"ExpressionAttributeValues":{":old":{"S":"a/b"}},
-            "ConditionExpression":"attribute_exists(pk) AND #text = :text AND repo = :old"}),
-        ))
-        .respond_with(
-            ResponseTemplate::new(400)
-                .set_body_json(json!({"__type":"ConditionalCheckFailedException"})),
-        )
-        .mount(&server)
-        .await;
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.DeleteItem"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Attributes":item})))
-        .mount(&server)
-        .await;
-    let config = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .credentials_provider(Credentials::new(
-            "fixture", "fixture", None, None, "fixture",
-        ))
-        .region(Region::new("us-east-1"))
-        .endpoint_url(server.uri())
-        .build();
-    let store = DynamoDbLearningsStore::new(
-        aws_sdk_dynamodb::Client::from_conf(config),
-        "local-learnings",
+    use ar_index::{LearningsError, LearningsStore as _, RepoScope};
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("learnings.db");
+    fixture(&db).await?;
+    let store = ar_index::SqliteLearningsStore::open(&db).await?;
+    success(&db, &["assign", "--id", "1", "--repo", "a/b"])?;
+    let scope = RepoScope::new("a", "b");
+    assert_eq!(
+        store
+            .list(ar_index::LearningsFilter::Repo(scope))
+            .await?
+            .len(),
+        1
     );
+    success(
+        &db,
+        &["assign", "--id", "1", "--repo", "new/project", "--force"],
+    )?;
     let result = store.remove(1, Some(&RepoScope::new("a", "b"))).await;
     assert!(
         matches!(result, Err(LearningsError::NotFound(1))),
@@ -266,51 +160,31 @@ async fn chat_cannot_forget_a_learning_reassigned_after_read() -> TestResult {
     Ok(())
 }
 
+#[test]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "test assertions fail the test while setup errors propagate"
+    reason = "test asserts CLI exit codes while propagating process errors"
 )]
-#[tokio::test]
-async fn dynamo_requires_force_to_move_an_existing_assignment() -> TestResult {
-    use serde_json::json;
-    use wiremock::matchers::{body_partial_json, header};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let server = MockServer::start().await;
-    let key = json!({"pk":{"S":"learning#3"}});
-    let item = json!({"pk":{"S":"learning#3"},"id":{"N":"3"},"text":{"S":"rule"},
-        "repo":{"S":"old/project"},"source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
-        .and(body_partial_json(json!({"Key":key,"ConsistentRead":true})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Item":item})))
-        .expect(2)
-        .mount(&server)
-        .await;
-    let refused = dynamo(&server, &["assign", "--id", "3", "--repo", "new/project"]).await?;
-    assert!(!refused.status.success());
-    assert!(String::from_utf8(refused.stderr)?.contains("--force"));
-    assert_eq!(
-        server
-            .received_requests()
-            .await
-            .ok_or("recording disabled")?
-            .len(),
-        1
-    );
-
-    Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
-        .and(body_partial_json(json!({"Key":key,"UpdateExpression":"SET repo = :repo",
-            "ConditionExpression":"attribute_exists(pk) AND #text = :text AND repo = :old",
-            "ExpressionAttributeValues":{":repo":{"S":"new/project"},":old":{"S":"old/project"},":text":{"S":"rule"}}})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let forced = dynamo(
-        &server,
-        &["assign", "--id", "3", "--repo", "new/project", "--force"],
-    )
-    .await?;
-    assert!(forced.status.success(), "{forced:?}");
+fn retired_runtime_and_table_options_are_rejected() -> TestResult {
+    for args in [
+        &["agentcore", "serve", "--help"][..],
+        &[
+            "learnings",
+            "list",
+            "--learnings-dynamodb-table",
+            "table",
+            "--help",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+            .args(args)
+            .output()?;
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("unrecognized subcommand") || error.contains("unexpected argument"),
+            "{error}"
+        );
+    }
     Ok(())
 }

@@ -531,8 +531,7 @@ handler and the background poller honour these.)
 The gateway also seeds its review hosts with `AR_BOT_LOGIN` (and
 `GITHUB_BOT_LOGIN` for the GitHub App), so the review pipeline finds the
 bot's own reviews and comments without a `GET /api/v1/user` (or
-`GET /app`) lookup. The AgentCore runtime has no seed and does the
-lookup, so its Forgejo token needs read access to `GET /api/v1/user`.
+`GET /app`) lookup.
 
 ### 4.2 Forgejo capability probe warnings
 
@@ -781,7 +780,7 @@ on a host with read access to the gateway's SQLite findings database.
 `--findings-db PATH` overrides `AR_FINDINGS_DB`. The default is `findings.db`
 beside the history file selected by `AR_HISTORY_DB` or the gateway default.
 The command opens an existing database read-only and needs no forge token.
-In-memory stores are process-local. DynamoDB reporting is deferred.
+In-memory stores are process-local.
 
 A purge removes older reviews from future reports. Export a snapshot before
 cleanup if you need a longer reporting window. Run [outcome backfill](./CLI.md#backfill-finding-outcomes)
@@ -1014,12 +1013,12 @@ auto-review learnings list --json | jq    # machine-readable
 Back up the store and inspect `auto-review learnings list` before assignment.
 Opening an older SQLite store adds `repo` and `origin_pr`. It backfills the
 repository for old review corrections starting with “Repository owner/repo
-only.” DynamoDB infers that scope on read when the attribute is absent.
+only.”
 Check those assignments too, since a chat user could have typed the same
 prefix. The table shows the original PR when known.
 
 Reviews skip rows marked `repo=unscoped`, including malformed repository
-names. The gateway logs their count at startup. AgentCore does not.
+names. The gateway logs their count at startup.
 Assign only guidance that belongs in the destination repository.
 
 ```bash
@@ -1027,10 +1026,6 @@ auto-review learnings list --unscoped
 auto-review learnings assign --id 12 --repo acme/web
 auto-review learnings list --repo acme/web
 ```
-
-Before using `--force` on DynamoDB, upgrade all AgentCore instances sharing
-the table and let chat requests on older versions finish. An older instance
-can complete a pending `forget` after reassignment and delete the moved row.
 
 To correct an existing assignment, add `--force` to the single-ID command.
 The text, embedding and origin PR stay unchanged. If every remaining unscoped
@@ -1044,22 +1039,6 @@ auto-review learnings list --unscoped
 Bulk assignment skips scoped rows. Each update checks the current scope.
 If an update fails, earlier assignments remain. Inspect the remaining rows
 before retrying.
-
-For AgentCore, use the same [CLI commands](./CLI.md#learnings) with the
-DynamoDB table and your configured AWS region. Listing needs `Scan`, single
-assignment needs `GetItem` and `UpdateItem`, and bulk needs all three.
-Listing uses strongly consistent reads to show completed assignments.
-Budget for the extra read capacity. A scan can still overlap a migration.
-The current `agentcore serve` command configures only a reasoning model.
-It skips learning retrieval because that requires an embedding model.
-Assignment changes ownership in storage and does not enable retrieval.
-
-```bash
-unset AR_LEARNINGS_DB
-table="$AGENTCORE_LEARNINGS_DYNAMODB_TABLE"
-auto-review learnings list --learnings-dynamodb-table "$table" --unscoped
-auto-review learnings assign --learnings-dynamodb-table "$table" --id 12 --repo acme/web
-```
 
 ### Forget a single SQLite learning
 

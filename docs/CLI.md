@@ -1,7 +1,7 @@
 # CLI reference
 
 `auto-review` is the single public command operators install. It includes the
-long-running gateway entrypoint, AgentCore runtime entrypoint, and grouped
+long-running gateway entrypoint and grouped
 subcommands for bootstrap, operations, one-shot debugging, benchmarks, and
 maintenance.
 
@@ -10,7 +10,6 @@ maintenance.
 | Command | Purpose |
 |---|---|
 | `gateway` | Starts the long-running gateway service. |
-| `agentcore` | Starts the AWS Bedrock AgentCore-compatible runtime service. |
 | `auth` | Bot user authentication and token bootstrap. |
 | `webhook` | Forgejo webhook registration, auditing, deletion, and smoke tests. |
 | `config` | Repository `.auto_review.yaml` validation. |
@@ -88,7 +87,6 @@ applicable across commits.
 
 Empty groups produce empty maps. Numeric totals, averages and rates with
 no data are zero. See [storage and retention](./OPERATIONS.md#review-statistics).
-DynamoDB reporting is deferred.
 
 ### Learnings
 
@@ -103,9 +101,7 @@ and `origin_pr` set to `null` when unknown. Choose at most one filter.
 | `--repo OWNER/REPO` | Only learnings of that repository. The value is matched case-insensitively. |
 | `--unscoped` | Only legacy learnings with no repository. Reviews never retrieve these, and the gateway logs their count once at startup. |
 
-For `list` and `assign`, select one store with `--learnings-db PATH` (or
-`AR_LEARNINGS_DB`) or `--learnings-dynamodb-table TABLE`. Unset
-`AR_LEARNINGS_DB` before selecting DynamoDB.
+Select the SQLite store with `--learnings-db PATH` or `AR_LEARNINGS_DB`.
 
 ```bash
 auto-review learnings assign --id 12 --repo owner/repo
@@ -152,7 +148,7 @@ to disable automatic evaluation on close. Manual backfills remain available.
 | `review once` | Runs a one-shot reasoning-path review against one PR without the gateway. It does not wire every gateway runtime store or optional LLM tier. `--dry-run` prints the base rendered LLM prompt and exits without clone/RAG/repo-config loading/posting. The PR title and body appear inside `<<<UNTRUSTED_DATA ...>>>` fences whose `nonce` is drawn at random on every invocation, so two dry runs of the same PR differ in the nonce. |
 | `bench run` | Replays PR fixtures through the LLM review path. `--baseline FILE` compares against an earlier JSON run; `--fail-on-regression` exits non-zero on configured precision/recall/latency regressions. |
 
-`agentcore serve`, `review once` and `bench run` accept
+`review once` and `bench run` accept
 `--llm-omit-temperature[=BOOL]` (env `LLM_OMIT_TEMPERATURE`, default `false`;
 true/false, yes/no, on/off, 1/0; the bare flag means `true`; attach a value with `=`). When true, every
 LLM tier the command builds omits `temperature` from chat requests. Set it for
@@ -172,51 +168,3 @@ only when you intentionally run without that launcher, for example under an
 operator-owned container, VM, or direct systemd boundary. Operator-owned images
 can set `AR_GATEWAY_EXTERNAL_ISOLATION=container` to surface that external
 runtime posture.
-
-## AgentCore Runtime
-
-`auto-review agentcore serve` starts the AgentCore-compatible HTTP surface. It
-binds to `0.0.0.0:9000` by default, accepts `--bind HOST:PORT`, and currently
-exposes `/ping` for runtime health checks plus `/invocations` for
-provider-neutral invocation payloads. Semantic-review invocations fetch the
-current PR metadata, reject stale `head_sha` values, and run the review inline
-before returning a structured outcome.
-Chat-command invocations set `kind` to `chat_command` and include
-`comment_body`; the runtime parses the same `@auto-review` commands used by the
-gateway chat path and posts the reply through the selected repository host.
-
-Configure exactly one repository provider for semantic-review invocations.
-Forgejo mode uses the same runtime inputs as the gateway:
-`--forgejo-url`/`FORGEJO_BASE_URL`, `--token`/`AR_FORGEJO_TOKEN`,
-`--llm-base-url`/`LLM_BASE_URL`, optional `--llm-api-key`/`LLM_API_KEY`,
-`--llm-model`/`LLM_REASONING_MODEL`, and optional
-`--llm-omit-temperature`/`LLM_OMIT_TEMPERATURE`.
-
-GitHub mode uses GitHub App credentials: `--github-api-url`/`GITHUB_API_URL`
-(default `https://api.github.com`), `--github-app-id`/`GITHUB_APP_ID`,
-`--github-app-private-key`/`GITHUB_APP_PRIVATE_KEY`, `--llm-base-url`/
-`LLM_BASE_URL`, optional `--llm-api-key`/`LLM_API_KEY`, and `--llm-model`/
-`LLM_REASONING_MODEL`, plus optional `--llm-omit-temperature`/
-`LLM_OMIT_TEMPERATURE`. The private key may be provided as a PEM string or with
-literal `\n` escapes in environment variables. GitHub semantic-review
-invocations, including chat commands, must include `installation_id`; the
-runtime mints a scoped installation token for the requested repository and uses
-the GitHub `ReviewHost` adapter for PR reads, clone credentials, comments,
-reviews, and statuses.
-
-Invocation idempotency defaults to an in-memory store. For cold-start-safe
-AgentCore deployments, set `--idempotency-dynamodb-table` or
-`AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE`; the runtime loads normal AWS SDK
-configuration and stores duplicate-suppression records in that table. Records
-use an `expires_at` epoch-seconds TTL attribute, with
-`--idempotency-ttl-secs`/`AGENTCORE_IDEMPOTENCY_TTL_SECS` defaulting to 86400
-seconds.
-
-Review history also defaults to the orchestrator's in-memory history. Set
-`--history-dynamodb-table` or `AGENTCORE_HISTORY_DYNAMODB_TABLE` to persist
-last-reviewed SHAs in DynamoDB so incremental review state survives AgentCore
-cold starts.
-
-Learnings default to no shared store in the AgentCore semantic-review path. Set
-`--learnings-dynamodb-table` or `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` to load and
-store remembered guidance in DynamoDB for review context across cold starts.

@@ -1,5 +1,7 @@
 # GitHub + AWS AgentCore Conversion Plan
 
+> Historical plan. [ADR-0038](../../ADR-0038-use-the-gateway-on-aws.md) retires this runtime. See the [gateway migration guide](../../DEPLOYMENT.md#migrating-from-agentcore-to-the-gateway).
+
 ## Summary
 
 Complete this plan for auto-review-agent-core: preserve Forgejo behavior, add GitHub App repository support, and add AWS Bedrock AgentCore CI-invoked runtime without requiring a dedicated server; use repo RGR discipline and stop only after focused verification and docs are updated.

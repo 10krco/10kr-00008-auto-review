@@ -133,7 +133,7 @@ pub trait ReviewObserver: Send + Sync {
 #[derive(Debug, Clone)]
 #[expect(
     clippy::exhaustive_structs,
-    reason = "ar-agentcore, ar-chat (handler), ar-cli (commands) and ar-gateway (webhook) build \
+    reason = "ar-chat (handler), ar-cli (commands) and ar-gateway (webhook) build \
               ReviewJob by struct literal; #[non_exhaustive] would break those dependents"
 )]
 pub struct ReviewJob {
@@ -226,7 +226,7 @@ type ReviewInput = (ReviewJob, Option<Box<PullRequestSummary>>);
 #[async_trait]
 #[expect(
     clippy::module_name_repetitions,
-    reason = "ar-agentcore, ar-chat (handler), ar-gateway (lib, startup, webhook, poller) and \
+    reason = "ar-chat (handler), ar-gateway (lib, startup, webhook, poller) and \
               ar-cli (commands) import this public trait name; renaming it breaks them"
 )]
 pub trait JobDispatcher: Send + Sync {
@@ -2047,8 +2047,10 @@ mod tests {
 
     use super::*;
 
-    use alloc::collections::BTreeMap;
-    use ar_index::dynamodb_findings::{Change, Recent};
+    use ar_index::findings::{
+        DismissalHistory, Evaluation, EvaluationSource, Feedback, Finding, FindingEmbedding,
+        FindingKey, FindingPr, ReviewRun, StoredFinding,
+    };
     use ar_llm::pricing::default_openai_price_table;
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
@@ -2195,46 +2197,114 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         calls: Mutex<usize>,
         stall: bool,
         started: Notify,
+        store: ar_index::InMemoryFindingStore,
     }
 
     impl ShadowHistory {
         fn record_call(&self) {
             let mut calls = self.calls.lock().unwrap();
             *calls = calls.saturating_add(1);
-            // A second empty page could spin without yielding to the dispatcher timeout.
+
             assert_eq!(*calls, 1, "unexpected repeat shadow history read");
         }
     }
 
     #[async_trait]
-    impl ar_index::DynamoDbFindingStoreClient for ShadowHistory {
-        async fn query(
+    impl ar_index::FindingStore for ShadowHistory {
+        async fn begin_evaluation(
             &self,
-            _table: &str,
-            _pk: &str,
-            _prefix: &str,
-        ) -> Result<BTreeMap<String, String>, sqlx::Error> {
-            Ok(BTreeMap::new())
+            pr: &FindingPr,
+            head: &str,
+            state: &str,
+        ) -> Result<Vec<StoredFinding>, sqlx::Error> {
+            self.store.begin_evaluation(pr, head, state).await
         }
-
-        async fn recent(
+        async fn dismissal_history(
             &self,
-            _table: &str,
-            _pk: &str,
-            _cursor: Option<&str>,
-            _limit: usize,
-        ) -> Result<(Vec<Recent>, Option<String>), sqlx::Error> {
+            provider: &str,
+            owner: &str,
+            repo: &str,
+        ) -> Result<DismissalHistory, sqlx::Error> {
             self.record_call();
             self.started.notify_one();
             if self.stall {
-                pending().await
-            } else {
-                Ok((Vec::new(), None))
+                pending::<()>().await;
             }
+            self.store.dismissal_history(provider, owner, repo).await
         }
-
-        async fn write(&self, _table: &str, _changes: Vec<Change>) -> Result<bool, sqlx::Error> {
-            Ok(true)
+        async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error> {
+            self.store.findings_for_pr(pr).await
+        }
+        async fn purge_older_than(&self, cutoff: i64) -> Result<u64, sqlx::Error> {
+            self.store.purge_older_than(cutoff).await
+        }
+        async fn record_addressed(
+            &self,
+            key: &FindingKey,
+            source: EvaluationSource,
+            at: i64,
+            prior_final_head: Option<&str>,
+        ) -> Result<(), sqlx::Error> {
+            self.store
+                .record_addressed(key, source, at, prior_final_head)
+                .await
+        }
+        async fn record_embedded_findings(
+            &self,
+            run: &ReviewRun,
+            findings: &[Finding],
+            embeddings: &[FindingEmbedding],
+        ) -> Result<(), sqlx::Error> {
+            self.store
+                .record_embedded_findings(run, findings, embeddings)
+                .await
+        }
+        async fn record_feedback(
+            &self,
+            key: &FindingKey,
+            feedback: &Feedback,
+        ) -> Result<bool, sqlx::Error> {
+            self.store.record_feedback(key, feedback).await
+        }
+        async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error> {
+            self.store.recorded_judgment_slots(pr).await
+        }
+        async fn reserve_judgment(
+            &self,
+            key: &FindingKey,
+            final_head_sha: &str,
+            limit: usize,
+        ) -> Result<bool, sqlx::Error> {
+            self.store
+                .reserve_judgment(key, final_head_sha, limit)
+                .await
+        }
+        async fn set_comment_id(
+            &self,
+            key: &FindingKey,
+            comment_id: u64,
+        ) -> Result<(), sqlx::Error> {
+            self.store.set_comment_id(key, comment_id).await
+        }
+        async fn set_comment_signals(
+            &self,
+            row: &StoredFinding,
+            reactions: Option<(u32, u32)>,
+            resolved: Option<bool>,
+        ) -> Result<(), sqlx::Error> {
+            self.store
+                .set_comment_signals(row, reactions, resolved)
+                .await
+        }
+        async fn set_outcome_if_current(
+            &self,
+            key: &FindingKey,
+            evaluation: &Evaluation,
+            observed_final_head: Option<&str>,
+        ) -> Result<(), sqlx::Error> {
+            self.store
+                .set_outcome_if_current(key, evaluation, observed_final_head)
+                .await
         }
     }
 
@@ -5627,20 +5697,17 @@ path_instructions:
             r#"{"summary":"Extra work","findings":[{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Slow."},{"path":"src/lib.rs","line_start":1,"side":"new","severity":"warning","category":"performance","message":"Expensive."}]}"#,
         ]));
         let history = Arc::new(ShadowHistory {
+            store: ar_index::InMemoryFindingStore::new().await.unwrap(),
             calls: Mutex::default(),
             stall,
             started: Notify::new(),
         });
-        let store = ar_index::DynamoDbFindingStore::from_parts(
-            Arc::<ShadowHistory>::clone(&history),
-            "findings",
-        );
         let host = Arc::new(recording);
         let dispatcher = InlineDispatcher::new_with_host(
             Arc::<RecordingReviewHost>::clone(&host),
             Arc::new(router_with(provider).with(ModelTier::Embedding, Arc::new(ConstantEmbedder))),
         )
-        .with_findings(Arc::new(store));
+        .with_findings(Arc::<ShadowHistory>::clone(&history));
         let dispatch = dispatcher.dispatch(job_at(&pr.head_sha));
         tokio::pin!(dispatch);
         if stall {

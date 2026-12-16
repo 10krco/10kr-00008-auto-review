@@ -230,7 +230,6 @@ Crate-level navigation is centralized in `docs/CRATES.md`. The summary table:
 | `ar-forge` | Provider-neutral repository-host DTOs + `ReviewHost` trait shared by the Forgejo and GitHub adapters |
 | `ar-forgejo` | REST client + InitClient for HTTP-Basic bootstrap |
 | `ar-github` | GitHub App REST client (JWT minting, installation tokens, `ReviewHost` wrapper) |
-| `ar-agentcore` | AWS Bedrock AgentCore-compatible runtime HTTP surface |
 | `ar-llm` | Provider trait + tier-based Router |
 | `ar-prompts` | Prompt templates + JSON schemas + validation |
 | `ar-review` | Pipeline activities (review, verify, self-heal, RAG context, repo config) |

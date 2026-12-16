@@ -78,29 +78,42 @@ Forgejo webhooks at `https://reviewer.example.com/webhooks/forgejo`.
 Treat operator-owned images as part of your deployment boundary: scan, sign, and
 promote them with your normal platform controls.
 
-## AWS Bedrock AgentCore runtime
+## Migrating from AgentCore to the gateway
 
-The AgentCore path is for CI-invoked semantic review without a dedicated gateway
-host. Build an operator-owned image that runs `auto-review agentcore serve` on
-port 9000, configure `/ping` as the health path, and invoke `/invocations` only
-after deterministic repository checks pass.
+**Breaking change.** The `agentcore serve` command, `/invocations` API and
+DynamoDB options have been removed. Use the standard [gateway container](#custom-container-images)
+on AWS too. A gateway runs continuously and receives signed forge events.
 
-Deployment examples live under `deploy/agentcore/`:
+1. Inventory the old tables and any local findings database. Plan a cutover
+   window. Disable the CI invocation and chat forwarding steps, let pending
+   invocations finish and back up the final state. Keep the CI checks themselves.
+   The gateway does not read, migrate or delete DynamoDB data. Retain or export
+   it under your retention policy. Review any guidance you want to teach again
+   with `remember` in the correct repository. A fresh store starts without old
+   feedback, learnings, reviewed SHAs or deduplication keys. Expect a full first
+   review and avoid replaying old events.
+2. On ECS, run one gateway task with the container settings above. Mount a
+   writable persistent volume at `/var/lib/auto_review` and set the SQLite
+   paths in the [environment file](#environment-file), including `AR_FINDINGS_DB`.
+   Use storage that supports SQLite locking. Stop the previous writer before
+   starting its replacement and arrange for the same data to follow the task.
+   Test recovery after task replacement. Check `/healthz` and `/readyz` on
+   port 8080 and route HTTPS webhook traffic to the gateway.
+3. Configure the forge before enabling deliveries. To preserve CI gating, set
+   `automatic_review.required_checks` in the base branch's `.auto_review.yaml`.
+   Without named checks, eligible webhook reviews can start immediately.
+   - For [GitHub](./GITHUB.md), configure the App and its webhook secret.
+     Subscribe to pull requests, issue comments and pull request review
+     comments at `/webhooks/github`. The installation comes from the delivery.
+   - For [Forgejo](#forgejo-automatic-review), register `/webhooks/forgejo`
+     and opt in with `automatic_review.forgejo_trigger: webhook`. If the host
+     cannot provide required checks, keep CI mode and use the gateway's
+     authenticated Forgejo `POST /reviews/ci` callback after checks pass.
+4. Confirm one review for a test revision and a response to a bot mention.
+   Check that a restart preserves history. Retire obsolete invocation secrets
+   and permissions once you have verified the switch.
 
-- `Containerfile` shows the minimal runtime image shape.
-- `runtime-config.json` records the port, health path, invocation path, and
-  environment contract.
-- `iam-policy.md` lists the DynamoDB state-table permissions and TTL note.
-- `github-actions-oidc.yml` shows a GitHub Actions OIDC invocation.
-- `forgejo-actions.yml` shows a Forgejo Actions invocation.
-
-Set DynamoDB tables for cold-start-safe AgentCore state:
-
-```sh
-AGENTCORE_IDEMPOTENCY_DYNAMODB_TABLE=auto-review-agentcore-idempotency
-AGENTCORE_HISTORY_DYNAMODB_TABLE=auto-review-agentcore-history
-AGENTCORE_LEARNINGS_DYNAMODB_TABLE=auto-review-agentcore-learnings
-```
+## Model temperature
 
 `LLM_OMIT_TEMPERATURE` (boolean, default `false`; accepts true/false, yes/no,
 on/off, 1/0) stops every LLM tier from sending `temperature` on chat requests.
@@ -108,20 +121,8 @@ Set it to `true` when any tier points at an OpenAI reasoning model (the
 `gpt-5.x` and `gpt-6.x` families and the `o`-series): those models accept only
 the default temperature and reject the request, so every review fails without
 it. Leave it unset for Ollama and `gpt-4.x` so reviews keep the deterministic
-`temperature: 0.0`. An unrecognised value stops the gateway, the AgentCore
-runtime and the CLI at startup with an error naming the variable.
-
-Forgejo AgentCore review uses `FORGEJO_BASE_URL`, `AR_FORGEJO_TOKEN`, and
-`LLM_BASE_URL`; both modes also honour `LLM_OMIT_TEMPERATURE`. GitHub AgentCore review uses GitHub App credentials:
-`GITHUB_API_URL` (optional, defaults to `https://api.github.com`),
-`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `LLM_BASE_URL`. For GitHub, pass
-the repository installation id in each CI invocation payload as
-`installation_id`; the runtime exchanges the app JWT for a repository-scoped
-installation token before fetching the PR and dispatching review.
-
-Keep the always-on gateway deployment available for Forgejo webhook and chat
-use cases. AgentCore is the no-dedicated-server path for CI-triggered semantic
-review.
+`temperature: 0.0`. An unrecognised value stops the gateway and the CLI at
+startup with an error naming the variable.
 
 ## Nix and NixOS
 
@@ -411,10 +412,7 @@ AutoReview probes each Forgejo server's version once per client
 (`GET /api/v1/version`) and enables review-thread features the server supports.
 GitHub supports all of them. The gateway uses its startup bot identity
 (`AR_BOT_LOGIN` or `GITHUB_BOT_LOGIN`, or their defaults) to recognise its own
-reviews and comments; the AgentCore runtime looks the login up through
-`GET /api/v1/user` on Forgejo or `GET /app` on GitHub. A Forgejo bot token
-therefore needs read access to `GET /api/v1/user` unless `AR_BOT_LOGIN` is set,
-which overrides the lookup for hosts the gateway builds.
+reviews and comments.
 
 | Host | multi-line comments | suggestion blocks | thread replies | resolve threads |
 |---|---|---|---|---|

@@ -18,8 +18,8 @@ use clap::Parser as _;
 use std::io::stderr;
 
 use cli::{
-    AgentcoreCommand, AuthCommand, BenchCommand, Cli, Command, ConfigCommand, HistoryCommand,
-    LearningsCommand, OpsCommand, OutcomesCommand, ReviewCommand, WebhookCommand,
+    AuthCommand, BenchCommand, Cli, Command, ConfigCommand, HistoryCommand, LearningsCommand,
+    OpsCommand, OutcomesCommand, ReviewCommand, WebhookCommand,
 };
 
 #[tokio::main]
@@ -50,7 +50,6 @@ async fn main() -> Result<()> {
                       gateway installs its own subscriber; this arm only keeps the match exhaustive"
         )]
         Command::Gateway(_) => unreachable!("gateway command returned before CLI tracing init"),
-        Command::Agentcore(AgentcoreCommand::Serve(args)) => commands::agentcore_serve(args).await,
         Command::Auth(AuthCommand::Init(args)) => commands::init(args).await,
         Command::Webhook(WebhookCommand::Register(args)) => commands::register_webhook(args).await,
         Command::Webhook(WebhookCommand::List(args)) => commands::list_webhooks(args).await,
