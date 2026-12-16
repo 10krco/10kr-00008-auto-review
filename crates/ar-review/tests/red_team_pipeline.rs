@@ -229,6 +229,7 @@ struct RecordingHost {
     rejection: Option<Rejection>,
     review_provider: Option<&'static str>,
     scenario: DiffScenario,
+    snapshots: Mutex<Vec<ar_forge::PullReviewSummary>>,
     stale: Option<bool>,
     stall_cheap: bool,
     thread_actions: Mutex<Vec<String>>,
@@ -652,6 +653,14 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        if let Some(review) = self
+            .snapshots
+            .lock()
+            .map_err(|err| ar_forge::HostError::new(err.to_string()))?
+            .pop()
+        {
+            return Ok(vec![review]);
+        }
         // Another process can submit a review during the summary write,
         // even while this process owns its publication lock.
         if let Some(review) = self.during_summary.as_ref() {
@@ -6373,7 +6382,6 @@ fn aggregate_files() -> Vec<ar_forge::ChangedFile> {
 }
 
 #[expect(
-    clippy::absolute_paths,
     clippy::expect_used,
     reason = "set up a recheck through the public boundary"
 )]
@@ -6386,7 +6394,6 @@ async fn recheck_receipt(
     passed: bool,
     policy: &str,
 ) -> Vec<ar_forge::CreateReviewRequest> {
-    let config: ar_review::RepoConfig = serde_yaml::from_str(policy).expect("policy");
     let host = RecordingHost {
         files,
         prior_event: Some(prior),
@@ -6394,6 +6401,23 @@ async fn recheck_receipt(
         prior_body: body,
         ..Default::default()
     };
+    recheck_host(&host, name, sha, passed, policy).await;
+    host.posted_reviews.into_inner().expect("reviews")
+}
+
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "invoke metadata recheck on the shared recording host"
+)]
+async fn recheck_host(
+    host: &RecordingHost,
+    name: &str,
+    sha: &str,
+    passed: bool,
+    policy: &str,
+) -> Option<ar_review::approval::Decision> {
+    let config: ar_review::RepoConfig = serde_yaml::from_str(policy).expect("policy");
     let base_ref = ar_review::trusted_files::BaseRef {
         name: name.to_owned(),
         sha: sha.to_owned(),
@@ -6413,7 +6437,7 @@ async fn recheck_receipt(
         approval: config.approval().map_err(|_invalid| "invalid config"),
         increment_truncated: host.delta_truncated,
         author_login: "alice",
-        host: &host,
+        host,
         llm: &llm,
         owner: "owner",
         repo: "repo",
@@ -6439,8 +6463,223 @@ async fn recheck_receipt(
         },
     })
     .await
-    .expect("recheck");
-    host.posted_reviews.into_inner().expect("reviews")
+    .expect("recheck")
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "use the receipt produced by a full review"
+)]
+async fn metadata_host(event: &'static str) -> RecordingHost {
+    let first = RecordingHost {
+        title: Some("x".repeat(90)),
+        ..Default::default()
+    };
+    let (host, _, _, _) = submit_to(first, RECHECK_POLICY, Vec::new()).await;
+    let prior = host.posted_reviews.into_inner().expect("reviews").remove(0);
+    assert_eq!(
+        prior.event,
+        ar_forge::ReviewEvent::RequestChanges,
+        "initial title exceeds limit"
+    );
+    RecordingHost {
+        prior_event: Some(event),
+        prior_head: Some("head".into()),
+        prior_body: prior.body,
+        ..Default::default()
+    }
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "inspect the policy verdict selected for recheck"
+)]
+#[tokio::test]
+async fn metadata_recheck_only_prefers_newer_live_policy_comments_over_approvals() {
+    let receipt = metadata_host("REQUEST_CHANGES").await.prior_body;
+    // A qualifying comment on an older head invalidates reuse of the approval.
+    let policy = "**Comment** \u{2014} Blocking findings: 0.";
+    for (id, dismissed, login, body, supersedes) in [
+        (23, false, "bot", policy, true),
+        (23, false, "bot", "\u{1f7e1} No blocking findings", true),
+        (23, false, "bot", "**Suggestion**", false),
+        (23, false, "bot", "autofix", false),
+        (23, false, "alice", policy, false),
+        (23, true, "bot", policy, false),
+        (22, false, "bot", policy, false),
+        (21, false, "bot", policy, false),
+    ] {
+        let comment = ar_forge::PullReviewSummary {
+            id,
+            dismissed,
+            body: body.into(),
+            comments_count: Some(0),
+            commit_id: Some("old".into()),
+            state: "COMMENT".into(),
+            user: ar_forge::PrReviewCommentUser {
+                is_bot: true,
+                login: login.into(),
+            },
+        };
+        for event in ["APPROVED", "REQUEST_CHANGES"] {
+            let host = RecordingHost {
+                prior_event: Some(event),
+                prior_head: Some("head".into()),
+                prior_body: receipt.clone(),
+                other_review: Some(comment.clone()),
+                ..Default::default()
+            };
+            let approved = event == "APPROVED";
+            let decision = recheck_host(&host, "main", "base", !approved, RECHECK_POLICY).await;
+            assert_eq!(
+                decision.is_none(),
+                approved && supersedes,
+                "{event} {comment:?}"
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect writes racing with metadata validation"
+)]
+#[tokio::test]
+async fn metadata_recheck_revalidates_the_exact_receipt_before_posting() {
+    use ar_forge::PullReviewSummary;
+    let host = metadata_host("REQUEST_CHANGES").await;
+    let receipt = PullReviewSummary {
+        id: 22,
+        dismissed: false,
+        body: host.prior_body.clone(),
+        comments_count: Some(0),
+        commit_id: host.prior_head.clone(),
+        state: "REQUEST_CHANGES".into(),
+        user: ar_forge::PrReviewCommentUser {
+            is_bot: true,
+            login: "bot".into(),
+        },
+    };
+    for updated in [
+        PullReviewSummary {
+            id: 23,
+            ..receipt.clone()
+        },
+        PullReviewSummary {
+            state: "APPROVED".into(),
+            ..receipt.clone()
+        },
+        PullReviewSummary {
+            dismissed: true,
+            ..receipt.clone()
+        },
+        PullReviewSummary {
+            body: "edited".into(),
+            ..receipt.clone()
+        },
+        PullReviewSummary {
+            commit_id: Some("new".into()),
+            ..receipt.clone()
+        },
+    ] {
+        let racing = RecordingHost {
+            snapshots: Mutex::new(vec![updated.clone(), receipt.clone()]),
+            ..Default::default()
+        };
+        assert!(
+            recheck_host(&racing, "main", "base", true, RECHECK_POLICY)
+                .await
+                .is_none(),
+            "{updated:?}"
+        );
+        assert!(racing.snapshots.into_inner().expect("reads").is_empty());
+        assert!(!racing.dismissed.into_inner().expect("dismissal"));
+        assert_eq!(racing.posted_reviews.into_inner().expect("posts").len(), 0);
+    }
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect the summary and dismissal on recovery"
+)]
+#[tokio::test]
+async fn metadata_recheck_refreshes_the_summary_and_only_dismisses_live_requests() {
+    for event in ["DISMISSED", "REQUEST_CHANGES"] {
+        let host = metadata_host(event).await;
+        host.issue_comments
+            .lock()
+            .expect("posts")
+            .push("<!-- auto-review:summary v1 -->\n\nfull review".into());
+        assert!(recheck_host(&host, "main", "base", true, "")
+            .await
+            .is_some());
+        assert_eq!(
+            host.dismissed.into_inner().expect("dismissal"),
+            event == "REQUEST_CHANGES"
+        );
+        let posted = host.posted_reviews.into_inner().expect("posts").remove(0);
+        let edits = host.edits.into_inner().expect("edits");
+        let summary = &edits.first().expect("updated summary").1;
+        assert!(summary.contains(&posted.body));
+        assert!(summary.ends_with("### Earlier full review\n\nfull review"));
+    }
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "check for stale or duplicated writes"
+)]
+#[tokio::test]
+async fn metadata_recheck_preserves_code_blocks_and_pending_summaries() {
+    let host = metadata_host("REQUEST_CHANGES").await;
+    let blocked = host
+        .prior_body
+        .replace("Blocking findings: 0.", "Blocking findings: 1.");
+    let recommendation = host.prior_body.replace(
+        "Merge recommendation: ",
+        "Merge recommendation: Changes requested \u{2014} blocking findings. ",
+    );
+    for body in [blocked, recommendation] {
+        assert_ne!(body, host.prior_body);
+        let prior = RecordingHost {
+            prior_head: host.prior_head.clone(),
+            prior_event: host.prior_event,
+            prior_body: body,
+            ..Default::default()
+        };
+        assert!(recheck_host(&prior, "main", "base", true, RECHECK_POLICY)
+            .await
+            .is_none());
+    }
+    // Retrying a recheck can repair a missing summary, but must not take over a pending write.
+    let mut retry = metadata_host("REQUEST_CHANGES").await;
+    retry.prior_body.push_str("\n\nPR metadata rechecked.");
+    retry
+        .issue_comments
+        .lock()
+        .expect("posts")
+        .push("<!-- auto-review:summary v1 -->\n\n**Pending until confirmed**".into());
+    assert!(recheck_host(&retry, "main", "base", false, RECHECK_POLICY)
+        .await
+        .is_some());
+    assert_eq!(retry.edits.into_inner().expect("edits").len(), 0);
+    assert_eq!(retry.posted_reviews.into_inner().expect("posts").len(), 0);
+    assert!(recheck_host(&host, "main", "base", false, RECHECK_POLICY)
+        .await
+        .is_none());
+    let dismissed = metadata_host("DISMISSED").await;
+    assert!(
+        recheck_host(&dismissed, "main", "base", false, RECHECK_POLICY)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        dismissed.posted_reviews.into_inner().expect("posts").len(),
+        1
+    );
 }
 
 #[tokio::test]
