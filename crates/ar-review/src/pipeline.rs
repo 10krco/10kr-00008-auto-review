@@ -822,6 +822,14 @@ fn publication_lock(args: &ReviewArgs<'_>) -> Arc<AsyncMutex<()>> {
     )
     .to_ascii_lowercase();
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    cached_publication_lock(&mut locks, key)
+}
+
+/// Reuse live locks and discard expired entries for previously reviewed PRs.
+fn cached_publication_lock(
+    locks: &mut HashMap<String, Weak<AsyncMutex<()>>>,
+    key: String,
+) -> Arc<AsyncMutex<()>> {
     locks.retain(|_, entry| entry.strong_count() > 0);
     if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
         return lock;
@@ -3980,6 +3988,54 @@ mod tests {
         let suffix = "\n\n```text\nother();\n```\nOnly for a different operation.";
         let posted = post_follow_up(Some(anchor), false, suffix, false).await;
         assert_eq!(posted.comments.len(), 1);
+    }
+
+    #[test]
+    fn preparation_reclaims_only_idle_publication_locks() {
+        let mut locks = HashMap::new();
+        let active = cached_publication_lock(&mut locks, "active".to_owned());
+        let idle = cached_publication_lock(&mut locks, "idle".to_owned());
+        assert!(!Arc::ptr_eq(&active, &idle));
+        drop(idle);
+        let again = cached_publication_lock(&mut locks, "active".to_owned());
+        assert!(Arc::ptr_eq(&active, &again));
+        assert_eq!(locks.len(), 1);
+        assert!(locks.contains_key("active"));
+    }
+
+    #[test]
+    fn preparation_flags_truncated_increments_only_with_a_line_limit() {
+        let host = FakeReviewHost::default();
+        let router = Router::new();
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        let mut args = thread_args(&host, &router, "head", &base, &ignored, &context);
+        args.increment_truncated = true;
+        let mut policy = ApprovalPolicy::default();
+        assert_eq!(approval_flags(&args, false, &policy), Vec::<&str>::new());
+        policy.max_changed_lines = 100;
+        assert_eq!(
+            approval_flags(&args, false, &policy),
+            ["incomplete incremental diff"]
+        );
+    }
+
+    #[tokio::test]
+    async fn preparation_discloses_repository_guidance_without_a_workspace() {
+        let host = FakeReviewHost::default();
+        let router = Router::new();
+        let base = test_base_ref();
+        let ignored = GlobSet::empty();
+        let context = crate::ReviewContext::default();
+        let mut args = thread_args(&host, &router, "head", &base, &ignored, &context);
+        args.guidelines = "Check error handling.";
+        let nonce = fence_nonce("head", process_nonce_salt());
+        let (_, report) = guideline_blocks(None, &[], &args, &nonce).await;
+        assert!(report.contains(args.config_path));
+        assert!(report.contains("repository"));
+        assert!(report.contains("| 21 | applied |"));
+        assert!(!report.contains(args.guidelines));
     }
 
     #[test]
