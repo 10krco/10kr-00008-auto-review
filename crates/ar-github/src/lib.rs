@@ -2614,15 +2614,10 @@ fn diff_path(prefix: &str, path: &str) -> String {
             '\u{c}' => quoted.push_str("\\f"),
             '\r' => quoted.push_str("\\r"),
             control if control.is_control() => {
-                /// Bit offsets of a byte's three octal digits, high first.
-                const OCTAL_SHIFTS: [u32; 3] = [6, 3, 0];
+                use core::fmt::Write as _;
                 let mut utf8: [u8; 4] = [0; 4];
                 for byte in control.encode_utf8(&mut utf8).bytes() {
-                    // `\ooo`: the byte as three octal digits.
-                    quoted.push('\\');
-                    for shift in OCTAL_SHIFTS {
-                        quoted.push(char::from(b'0' | ((byte >> shift) & 7)));
-                    }
+                    let _written = write!(quoted, "\\{byte:03o}");
                 }
             }
             other => quoted.push(other),

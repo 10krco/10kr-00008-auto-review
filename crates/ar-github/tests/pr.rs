@@ -368,6 +368,14 @@ async fn review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is_too
                 "patch": "@@ -1 +1 @@\n-old\n+new"
             },
             {
+                "filename": "name\\part",
+                "status": "added"
+            },
+            {
+                "filename": "control\u{1f}\u{85}",
+                "status": "added"
+            },
+            {
                 "filename": "assets/logo.png",
                 "status": "added"
             },
@@ -398,6 +406,12 @@ async fn review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is_too
             && diff.contains("@@ -1 +1 @@\n-old\n+new\n"),
         "a file with a patch keeps its hunk: {diff}"
     );
+    assert!(diff
+        .lines()
+        .any(|line| line == r#"diff --git "a/name\\part" "b/name\\part""#));
+    assert!(diff
+        .lines()
+        .any(|line| line == r#"diff --git "a/control\037\302\205" "b/control\037\302\205""#));
     assert!(
         diff.contains("diff --git a/assets/logo.png b/assets/logo.png\n"),
         "a file without a patch is still listed as changed: {diff}"
@@ -493,7 +507,7 @@ async fn review_host_list_pull_reviews_uses_installation_token_paginates_and_nor
             }
             page
         }))
-        .expect(1)
+        .expect(2)
         .mount(&github)
         .await;
     Mock::given(method("GET"))
@@ -508,7 +522,7 @@ async fn review_host_list_pull_reviews_uses_installation_token_paginates_and_nor
                 "user": {"login": "bob"}
             }
         ])))
-        .expect(1)
+        .expect(2)
         .mount(&github)
         .await;
 
@@ -518,6 +532,10 @@ async fn review_host_list_pull_reviews_uses_installation_token_paginates_and_nor
 
     let reviews = host.list_pull_reviews("owner", "repo", 7).await?;
 
+    let for_update = host
+        .list_pull_reviews_for_update("owner", "repo", 7)
+        .await?;
+    assert_eq!(for_update.last().map(|review| review.id), Some(2101));
     assert_eq!(reviews.len(), 101);
     assert_eq!(reviews[0].id, 2001);
     // GitHub review states are normalized to the provider-neutral
@@ -689,6 +707,20 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
                 new_line_end: Some(50),
                 new_position: Some(48),
             },
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "Single.".to_owned(),
+                old_position: None,
+                new_line_end: Some(52),
+                new_position: Some(52),
+            },
+            ar_forge::ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                body: "Deleted.".to_owned(),
+                old_position: Some(20),
+                new_line_end: Some(22),
+                new_position: None,
+            },
         ],
     };
     Mock::given(method("POST"))
@@ -709,6 +741,10 @@ async fn create_review_uses_installation_token_and_maps_inline_comment_to_new_fi
                 }, {
                     "path":"src/lib.rs", "start_line":48, "start_side":"RIGHT",
                     "line":50, "side":"RIGHT", "body":"Range."
+                }, {
+                    "path":"src/lib.rs", "line":52, "side":"RIGHT", "body":"Single."
+                }, {
+                    "path":"src/lib.rs", "line":20, "side":"LEFT", "body":"Deleted."
                 }
             ]
         })))
@@ -1287,6 +1323,109 @@ async fn capped_review_listing_cannot_authorize_dismissal() -> TestResult {
         .is_ok()
     {
         return Err("incomplete review list accepted".into());
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::panic_in_result_fn,
+    reason = "integration assertions with fallible mock setup"
+)]
+#[tokio::test]
+async fn body_only_review_is_not_retried_on_validation_failure() -> TestResult {
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/pulls/7/reviews"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("invalid review"))
+        .expect(1)
+        .mount(&github)
+        .await;
+    let client = Client::new(&github.uri(), "app-jwt")?;
+    let request = ar_forge::CreateReviewRequest {
+        body: "Notes".to_owned(),
+        commit_id: "head".to_owned(),
+        event: ar_forge::ReviewEvent::RequestChanges,
+        comments: vec![],
+    };
+    let result = client
+        .create_review("owner", "repo", 7, &request, "installation-token")
+        .await;
+    assert!(matches!(
+        result,
+        Err(ar_github::Error::Api { status: 422, body }) if body.contains("invalid review")
+    ));
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::panic_in_result_fn,
+    reason = "integration assertions with fallible mock setup"
+)]
+#[tokio::test]
+async fn outcome_inventory_requires_verified_base_rendered_patch_and_uncapped_files() -> TestResult
+{
+    use ar_forge::{PathEvidence, ReviewHost as _};
+    use serde_json::json;
+    const COMPARE: &str = "/repos/owner/repo/compare/base...head";
+    for (base, count, status, complete) in [
+        ("other", 4, 200, false),
+        ("base", 299, 200, true),
+        ("base", 300, 200, false),
+        ("base", 4, 503, false),
+    ] {
+        let github = MockServer::start().await;
+        let mut files = vec![
+            json!({"filename":"new","previous_filename":"old","status":"renamed"}),
+            json!({"filename":"added","status":"added"}),
+            json!({"filename":"edit","status":"modified"}),
+            json!({"filename":"unknown","status":"unknown"}),
+        ];
+        files.extend(
+            (files.len()..count)
+                .map(|index| json!({"filename":format!("file-{index}"),"status":"removed"})),
+        );
+        Mock::given(path(COMPARE))
+            .and(header("accept", "application/vnd.github+json"))
+            .and(query_param("per_page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"merge_base_commit":{"sha":base},"files":files})),
+            )
+            .expect(1)
+            .mount(&github)
+            .await;
+        Mock::given(path(COMPARE))
+            .and(header("accept", "application/vnd.github.v3.diff"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("patch"))
+            .expect(u64::from(base == "base"))
+            .mount(&github)
+            .await;
+        let client = Client::new(&github.uri(), "app-jwt")?;
+        let host = ar_github::InstallationReviewHost::new(client, "installation-token");
+        let result = host.get_outcome_diff("owner", "repo", "base", "head").await;
+        if base != "base" {
+            assert!(result.is_err());
+            continue;
+        }
+        let outcome = result?;
+        assert_eq!(
+            outcome.inventory.as_ref().map(Vec::len),
+            complete.then_some(count)
+        );
+        assert_eq!(outcome.diff, if status == 200 { "patch" } else { "" });
+        for path in ["old", "new", "added"] {
+            assert_eq!(
+                outcome.path_evidence.get(path),
+                Some(&PathEvidence::WholeFile)
+            );
+        }
+        assert_eq!(
+            outcome.path_evidence.get("edit"),
+            Some(&PathEvidence::Changed)
+        );
+        assert!(!outcome.path_evidence.contains_key("unknown"));
     }
     Ok(())
 }
