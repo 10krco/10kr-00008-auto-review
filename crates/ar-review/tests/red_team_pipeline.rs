@@ -8063,8 +8063,46 @@ async fn custom_check_modes_and_invalid_answers_cannot_create_false_passes() {
 #[tokio::test]
 #[expect(
     clippy::tests_outside_test_module,
-    clippy::expect_used,
     reason = "inspect only the bound scripted review"
+)]
+async fn custom_checks_keep_the_criterion_and_long_path_evidence() {
+    let path = format!("{}tail.rs", "dir/".repeat(300));
+    let fixture = RecordingHost {
+        files: vec![ar_forge::ChangedFile {
+            filename: path.clone(),
+            status: "modified".into(),
+            additions: Some(1),
+            deletions: Some(0),
+            changes: 1,
+            patch: None,
+            previous_filename: None,
+        }],
+        verifier_reply: Some(
+            r#"{"status":"inconclusive","explanation":"need\u00a0more\u0007docs","evidence":[]}"#,
+        ),
+        ..RecordingHost::default()
+    };
+    let yaml = "pre_merge_checks: {custom: [{name: docs, instructions: Require docs}]}";
+    let (host, _, _, cheap) = submit_to(fixture, yaml, vec![]).await;
+    let request = cheap.requests().remove(0);
+    assert!(request
+        .system
+        .as_ref()
+        .is_some_and(|system| system.contains("Evaluate one repository criterion")));
+    assert!(request
+        .messages
+        .iter()
+        .any(|message| message.content.contains(&path)));
+    assert!(host
+        .summary()
+        .contains("| docs | warning | inconclusive | need more docs |"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "inspect public review metadata"
 )]
 async fn custom_checks_count_enabled_entries_and_include_metadata() {
     for yaml in [

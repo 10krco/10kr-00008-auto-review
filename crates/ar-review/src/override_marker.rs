@@ -78,23 +78,14 @@ pub fn apply_body_section(body: &str, inner: &str) -> String {
 #[inline]
 #[must_use = "the stripped body is returned, not written to the pull request"]
 pub fn strip_body_section(body: &str) -> String {
-    let (Some(start), Some(end_pos)) = (body.find(BODY_START), body.find(BODY_END)) else {
+    let Some((section_prefix, suffix)) = body.split_once(BODY_END) else {
         return body.to_owned();
     };
-    if end_pos < start {
+    let Some((prefix, _)) = section_prefix.split_once(BODY_START) else {
         return body.to_owned();
-    }
-    let end = end_pos.saturating_add(BODY_END.len());
-    // Both offsets come from `find` on ASCII sentinels, so they sit on
-    // character boundaries and `get` always returns `Some`.
-    let before = body
-        .get(..start)
-        .unwrap_or_default()
-        .trim_end_matches(['\n', '\r', ' ', '\t']);
-    let after = body
-        .get(end..)
-        .unwrap_or_default()
-        .trim_start_matches(['\n', '\r', ' ', '\t']);
+    };
+    let before = prefix.trim_end_matches(['\n', '\r', ' ', '\t']);
+    let after = suffix.trim_start_matches(['\n', '\r', ' ', '\t']);
     match (before.is_empty(), after.is_empty()) {
         (true, _) => after.to_owned(),
         (false, true) => before.to_owned(),
@@ -105,6 +96,16 @@ pub fn strip_body_section(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_or_reversed_markers_leave_the_body_unchanged() {
+        for marker in [BODY_START, BODY_END] {
+            assert!(!body_has_section(marker));
+            assert_eq!(strip_body_section(marker), marker);
+        }
+        let reversed = format!("{BODY_END} notes {BODY_START} more {BODY_END}");
+        assert_eq!(strip_body_section(&reversed), reversed);
+    }
 
     #[test]
     fn apply_title_marker_prepends_once_and_is_idempotent() {

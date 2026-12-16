@@ -577,6 +577,12 @@ mod tests {
 
         let mut replay = generation_args(&router, &ignored, None, 0);
         replay.changed_files = &paths;
+        replay.review = crate::parse_repo_config_strict("review: {suppress_categories: [style]}")
+            .expect("policy")
+            .review();
+        for finding in &mut recorded {
+            finding.category = ar_prompts::FindingCategory::Style;
+        }
         let result = benchmark_review(replay, FindingInput::Replay(recorded))
             .await
             .expect("replay");
@@ -589,6 +595,28 @@ mod tests {
     }
 
     /// The same inputs for opt-in, baseline and fallback scenarios.
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "scripted generation with no verifier")]
+    async fn only_unverified_errors_are_uncertain_blockers() {
+        let generation = r#"{"summary":"s","findings":[{"severity":"warning","path":"a","line_start":1,"message":"warn"},{"severity":"error","path":"a","line_start":2,"message":"block"}]}"#;
+        let router =
+            LlmRouter::new().with(ModelTier::Reasoning, CannedProvider::new(&[generation]));
+        let ignored = GlobSet::empty();
+        let mut args = generation_args(&router, &ignored, None, 0);
+        let paths = ["a".to_owned()];
+        args.changed_files = &paths;
+        let draft = run_review_core(args).await.expect("review");
+        assert_eq!(draft.unverified.len(), 2);
+        assert_eq!(
+            draft
+                .uncertain
+                .iter()
+                .map(|finding| finding.line_start)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
+
     fn generation_args<'source>(
         router: &'source LlmRouter,
         ignored_paths: &'source GlobSet,
@@ -720,6 +748,15 @@ mod tests {
             assert_eq!(draft.agent_tool_calls, calls);
             assert_eq!(draft.agent_turn_budget_exhausted, exhausted);
             let requests = provider.requests();
+            let exploration = requests.first().expect("investigation");
+            assert_eq!(exploration.temperature, Some(0.0));
+            assert!(exploration.system.as_ref().is_some_and(|text| text
+                .starts_with(system_prompt())
+                && text.contains("Investigation")));
+            assert!(exploration
+                .messages
+                .iter()
+                .any(|message| message.content.contains("+new")));
             let healed = requests.last().expect("healed");
             assert!(
                 matches!(&healed.response_format,Some(ar_llm::ResponseFormat::JsonSchema{name,schema}) if name=="Review" && schema == ar_prompts::review_schema())
