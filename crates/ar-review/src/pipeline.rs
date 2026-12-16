@@ -2491,7 +2491,9 @@ mod tests {
     struct FakeReviewHost {
         capped: bool,
         deny_resolution: bool,
+        inventory_error: bool,
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        revision: Option<(String, String)>,
         summary: Mutex<String>,
         threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
     }
@@ -2559,11 +2561,17 @@ mod tests {
                 state: "open".to_owned(),
                 head: ar_forge::PullRequestRefSummary {
                     ref_name: "feature".to_owned(),
-                    sha: "head".to_owned(),
+                    sha: self
+                        .revision
+                        .as_ref()
+                        .map_or_else(|| "head".to_owned(), |revision| revision.1.clone()),
                 },
                 base: ar_forge::PullRequestRefSummary {
                     ref_name: "main".to_owned(),
-                    sha: "base".to_owned(),
+                    sha: self
+                        .revision
+                        .as_ref()
+                        .map_or_else(|| "base".to_owned(), |revision| revision.0.clone()),
                 },
             })
         }
@@ -2660,6 +2668,9 @@ mod tests {
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            if self.inventory_error {
+                return Err(ar_forge::HostError::new("inventory unavailable"));
+            }
             self.threads
                 .lock()
                 .map(|threads| threads.clone())
@@ -3545,6 +3556,208 @@ mod tests {
             let settings = serde_yaml::from_str(&format!("profile: {profile}")).expect("profile");
             let _posted =
                 run_follow_up(None, resolved, "", false, None, "", Some((settings, quote))).await;
+        }
+    }
+
+    #[expect(clippy::absolute_paths, reason = "test fixture types")]
+    fn thread_args<'fixture>(
+        host: &'fixture FakeReviewHost,
+        llm: &'fixture Router,
+        head: &'fixture str,
+        base: &'fixture BaseRef,
+        ignored: &'fixture GlobSet,
+        context: &'fixture crate::ReviewContext,
+    ) -> ReviewArgs<'fixture> {
+        ReviewArgs {
+            review: ReviewSettings::default(),
+            provider: "forgejo",
+            finding_feedback_hint: true,
+            approval: Ok(ApprovalPolicy::default()),
+            increment_truncated: false,
+            author_login: "alice",
+            host,
+            llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: head,
+            base_ref: base,
+            pr_title: "fix: propagate errors",
+            pr_body: "Propagate errors from both calls.",
+            ignored_paths: ignored,
+            config_path: ".auto_review.yaml",
+            guidelines: "",
+            repo_context: context,
+            changed_files_override: None,
+            diff_override: None,
+            previous_review_sha: None,
+            verify_mode: VerifyMode::Simple,
+            agentic_generation_turns: 0,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: crate::config::PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "inspect the scripted assessment request"
+    )]
+    async fn thread_resolution_requires_a_changed_line_and_current_head() {
+        use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadAnchor};
+        use ar_llm::testing::ScriptedProvider;
+        let diff="--- a/path.rs\n+++ b/path.rs\n@@ -1 +1 @@\n context text\n-ignore failure\n+return failure\n";
+        for (quote, head, resolves) in [
+            ("return failure", "head", true),
+            ("ignore failure", "head", true),
+            ("b/path.rs", "head", false),
+            ("a/path.rs", "head", false),
+            ("context text", "head", false),
+            ("not present", "head", false),
+            ("return failure", "stale", false),
+        ] {
+            let mut thread = OwnedReviewThread::new(
+                "1".into(),
+                "path.rs".into(),
+                "handle errors".into(),
+                vec![],
+            );
+            thread.anchor = Some(ReviewThreadAnchor::old_side(head.into(), "base".into(), 1));
+            let host = FakeReviewHost {
+                threads: Mutex::new(vec![thread.clone()]),
+                ..Default::default()
+            };
+            let judge = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
+                content: serde_json::json!({"addressed":true,"source":"diff","evidence":quote})
+                    .to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+            }]));
+            let llm =
+                Router::new().with(ModelTier::Reasoning, Arc::<ScriptedProvider>::clone(&judge));
+            let (base, ignored, context) = (
+                test_base_ref(),
+                GlobSet::empty(),
+                crate::ReviewContext::default(),
+            );
+            let args = thread_args(&host, &llm, head, &base, &ignored, &context);
+            let mut status = reconcile(&args, &llm, diff, "nonce", None).await;
+            let request = judge.requests().pop().expect("assessment");
+            assert_eq!(request.temperature, Some(0.0));
+            assert!(request
+                .system
+                .expect("system")
+                .contains("specific blocking concern"));
+            assert!(request
+                .messages
+                .first()
+                .expect("context")
+                .content
+                .contains(diff));
+            let comment = ReviewComment {
+                path: thread.path.clone(),
+                body: thread.finding.clone(),
+                old_position: Some(1),
+                new_position: None,
+                new_line_end: None,
+            };
+            assert!(status.already_posted(&args, &comment));
+            assert_eq!(status.blocks(), !resolves, "{quote} {head}");
+            assert_eq!(status.needs_approval_confirmation(), resolves);
+            if resolves {
+                host.threads.lock().expect("inventory").push(thread);
+                status.confirm_approval(&args).await;
+            }
+            let mut summary = String::new();
+            status.append_reasons(&mut summary);
+            assert!(
+                summary.contains("blocking threads still unresolved: 1."),
+                "{summary}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_inventory_failure_prevents_approval() {
+        let host = FakeReviewHost {
+            inventory_error: true,
+            ..Default::default()
+        };
+        let llm = Router::new();
+        let (base, ignored, context) = (
+            test_base_ref(),
+            GlobSet::empty(),
+            crate::ReviewContext::default(),
+        );
+        let args = thread_args(&host, &llm, "head", &base, &ignored, &context);
+        let status = reconcile(&args, &llm, "", "nonce", None).await;
+        assert!(status.blocks());
+        let mut summary = String::new();
+        status.append_reasons(&mut summary);
+        assert!(summary.contains("could not confirm"));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::absolute_paths,
+        clippy::expect_used,
+        reason = "inspect restored code in scripted requests"
+    )]
+    async fn thread_restoration_requires_a_verified_path_quote_and_stable_base() {
+        use ar_forge::{OwnedReviewThread, ReviewThreadAnchor};
+        use ar_llm::testing::ScriptedProvider;
+        let (workspace, base, previous, head) = crate::workspace::tests::restored_workspace().await;
+        let reference = BaseRef {
+            sha: base.clone(),
+            ..test_base_ref()
+        };
+        for (path, footer, quote, visible, resolves) in [
+            ("source", &base, "propagate error", true, true),
+            ("source", &base, "missing quote", true, false),
+            ("source", &previous, "propagate error", false, false),
+            ("ignored", &base, "propagate error", false, false),
+            (".env", &base, "propagate error", false, false),
+        ] {
+            let mut thread = OwnedReviewThread::new(
+                "1".into(),
+                path.into(),
+                format!("handle errors\n\n<!-- auto_review:comparison-base:v1:{footer} -->"),
+                vec![],
+            );
+            thread.historical_anchor = Some(ReviewThreadAnchor::new_side(previous.clone(), 1));
+            let mut host = FakeReviewHost {
+                threads: Mutex::new(vec![thread]),
+                revision: Some((base.clone(), head.clone())),
+                ..Default::default()
+            };
+            let judge = Arc::new(ScriptedProvider::with_responses([CompleteResponse {
+                content: serde_json::json!({"addressed":true,"source":"restored","evidence":quote})
+                    .to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+            }]));
+            let llm =
+                Router::new().with(ModelTier::Reasoning, Arc::<ScriptedProvider>::clone(&judge));
+            let ignored = crate::build_glob_set(&["ignored".to_owned()]);
+            let context = crate::ReviewContext::default();
+            let args = thread_args(&host, &llm, &head, &reference, &ignored, &context);
+            let mut status = reconcile(&args, &llm, "", "nonce", Some(&workspace)).await;
+            let request = judge.requests().pop().expect("assessment");
+            let prompt = &request.messages.first().expect("context").content;
+            assert_eq!(prompt.contains("+propagate error"), visible, "{path}");
+            assert_eq!(status.needs_approval_confirmation(), resolves, "{path}");
+            if resolves {
+                status.confirm_approval(&args).await;
+                assert!(!status.blocks());
+                host.revision = Some((previous.clone(), head.clone()));
+                let moved = thread_args(&host, &llm, &head, &reference, &ignored, &context);
+                status.confirm_approval(&moved).await;
+                assert!(status.blocks(), "base moved");
+            }
         }
     }
 

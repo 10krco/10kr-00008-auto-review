@@ -1627,7 +1627,11 @@ fn redact_token(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "share Git fixture with pipeline tests"
+)]
+pub(crate) mod tests {
     use super::*;
     use ar_prompts::FindingSide;
     use std::env;
@@ -2314,6 +2318,38 @@ line three of the renamed file\nline four of the renamed file\n";
             .unwrap();
         assert!(direct.contains("README.md"));
         assert!(direct.contains("+hidden feature change"));
+    }
+
+    /// A historical edit fully reversed on the current head.
+    #[expect(
+        clippy::pub_with_shorthand,
+        clippy::unwrap_used,
+        reason = "share the checked Git fixture with pipeline tests"
+    )]
+    pub(crate) async fn restored_workspace() -> (PreparedWorkspace, String, String, String) {
+        let fixture = TempDir::new().unwrap();
+        let dir = fixture.path();
+        fixture_git(dir, &["init", "--quiet", "--initial-branch=main"]).await;
+        let write = |text: &str| {
+            for name in ["source", "ignored", ".env"] {
+                fs::write(dir.join(name), text).unwrap();
+            }
+        };
+        write("propagate error\n");
+        let base = fixture_commit(dir, "base").await;
+        write("ignore error\n");
+        let previous = fixture_commit(dir, "reviewed").await;
+        write("propagate error\n");
+        let head = fixture_commit(dir, "restore").await;
+        let workspace = prepare_workspace_from_clone_url(
+            &format!("file://{}", dir.display()),
+            &head,
+            Some(&base),
+            Some(&previous),
+        )
+        .await
+        .unwrap();
+        (workspace, base, previous, head)
     }
 
     #[tokio::test]
