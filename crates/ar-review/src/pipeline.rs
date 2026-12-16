@@ -8141,6 +8141,76 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::expect_used, reason = "known fixture prices")]
+    fn rendering_groups_usage_by_provider_and_model() {
+        let pricing =
+            serde_json::from_str(r#"{"a|m":{"input":1},"a|n":{"input":2},"b|m":{"input":3}}"#)
+                .expect("prices");
+        let calls = [("a", "m", 1), ("b", "m", 2), ("a", "n", 3), ("a", "m", 4)].map(
+            |(url, model, tokens)| {
+                (
+                    ModelTier::Cheap,
+                    url.to_owned(),
+                    model.to_owned(),
+                    tokens,
+                    1,
+                )
+            },
+        );
+        let mut body = "Review".to_owned();
+        append_llm_usage_cost_footer(&mut body, &calls, &pricing);
+        assert_eq!(
+            body,
+            concat!(
+                "Review\n\n## LLM usage and cost\n\n",
+                "- Cheap (m) in=5 out=2 cost=$0.000005\n",
+                "- Cheap (m) in=2 out=1 cost=$0.000006\n",
+                "- Cheap (n) in=3 out=1 cost=$0.000006\n",
+                "Estimated total USD: $0.000017 via a, b and a"
+            )
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "known fixture price")]
+    fn rendering_reserves_space_for_the_footer_separator() {
+        let pricing = serde_json::from_str(r#"{"m":{"input":1}}"#).expect("prices");
+        let render = |url: String| {
+            let mut body = String::new();
+            append_llm_usage_cost_footer(
+                &mut body,
+                &[(ModelTier::Cheap, url, "m".to_owned(), 1, 0)],
+                &pricing,
+            );
+            body
+        };
+        let short = render("provider".to_owned());
+        assert!(short.starts_with("## LLM usage and cost"));
+        assert!(short.ends_with("Estimated total USD: $0.000001 via provider"));
+        let exact = "x".repeat(8190 - short.len());
+        assert_eq!(
+            render(format!("provider{exact}")),
+            format!("{short}{exact}")
+        );
+        let overflow = render(format!("provider{exact}x"));
+        assert!(overflow.ends_with("[usage details omitted]\nEstimated total USD: $0.000001"));
+    }
+
+    #[test]
+    fn rendering_limits_metadata_failure_to_four_kib() {
+        let mut failed = PrMetadataValidation {
+            passed: false,
+            offending_text: "x".repeat(3000),
+            rationale: "Invalid title".to_owned(),
+        };
+        assert!(legacy_failure(&failed).ends_with(&failed.offending_text));
+        failed.offending_text = "x".repeat(5000);
+        let limited = legacy_failure(&failed);
+        assert!(limited.len() <= 4096);
+        assert!(limited.contains("Invalid title"));
+    }
+
+    #[test]
     fn linked_verdict_reserves_checks_and_link() {
         let failed = PrMetadataValidation {
             passed: false,
