@@ -416,10 +416,7 @@ fn cap_for_error(body: &str) -> String {
     if body.len() <= CAP {
         return body.to_owned();
     }
-    let mut cut = CAP;
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
+    let cut = body.floor_char_boundary(CAP);
     let head = body.get(..cut).unwrap_or_default();
     format!("{head}… [+{} bytes]", body.len().saturating_sub(cut))
 }
@@ -497,26 +494,18 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::absolute_paths,
-        reason = "`std::str::from_utf8` is inside the assertion below, which this lint-only \
-                  change leaves untouched"
-    )]
-    #[expect(
-        clippy::std_instead_of_core,
-        reason = "`std::str::from_utf8` is inside the assertion below, which this lint-only \
-                  change leaves untouched"
-    )]
-    #[expect(
-        clippy::assertions_on_result_states,
-        reason = "the assertion below checks only that the capped output is valid UTF-8; it \
-                  stays unedited in this lint-only change"
-    )]
     fn cap_for_error_respects_utf8_boundaries() {
-        let mut body = "x".repeat(1022);
-        body.push_str("\u{1f980}tail"); // emoji at the boundary
-        let out = cap_for_error(&body);
-        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        let prefix = "x".repeat(1022);
+        let exact = format!("{prefix}é");
+        assert_eq!(cap_for_error(&exact), exact);
+        assert_eq!(
+            cap_for_error(&format!("{exact}tail")),
+            format!("{exact}… [+4 bytes]")
+        );
+        assert_eq!(
+            cap_for_error(&format!("{prefix}🦀tail")),
+            format!("{prefix}… [+8 bytes]")
+        );
     }
 
     #[tokio::test]
