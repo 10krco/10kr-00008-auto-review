@@ -561,15 +561,14 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        let question_capped: String = if question.len() > QUESTION_MAX_BYTES {
+        let question_capped =
+            truncate_with_marker(question, QUESTION_MAX_BYTES, "[question truncated]");
+        if matches!(question_capped, Cow::Owned(_)) {
             tracing::warn!(
                 bytes = question.len(),
                 "freeform question oversized; truncating before LLM call"
             );
-            truncate_with_marker(question, QUESTION_MAX_BYTES, "[question truncated]")
-        } else {
-            question.to_owned()
-        };
+        }
 
         // Best-effort diff fetch — we still answer if it fails.
         let diff = self
@@ -591,16 +590,16 @@ impl ChatHandler<'_> {
         };
         let resp = self.llm.complete(ModelTier::Cheap, req).await?;
         let reply = if resp.content.trim().is_empty() {
-            "(no response from the chat model)".to_owned()
-        } else if resp.content.len() > FREEFORM_REPLY_CAP {
+            Cow::Borrowed("(no response from the chat model)")
+        } else {
+            truncate_with_marker(&resp.content, FREEFORM_REPLY_CAP, "[reply truncated]")
+        };
+        if matches!(reply, Cow::Owned(_)) {
             tracing::warn!(
                 original_bytes = resp.content.len(),
                 "cheap-tier model emitted oversized freeform reply; truncating before post"
             );
-            truncate_with_marker(&resp.content, FREEFORM_REPLY_CAP, "[reply truncated]")
-        } else {
-            resp.content
-        };
+        }
         self.post(ctx, &reply).await
     }
 
@@ -1712,15 +1711,11 @@ fn format_test_scaffolds_body(scaffolds: &[TestScaffold]) -> String {
         // many KB of test code per scaffold and 5 scaffolds × MB
         // each would exceed Forgejo's issue-comment payload limit.
         // 4 KiB easily holds any real scaffolded test.
-        let source = if scaffold.source.len() > SCAFFOLD_SOURCE_MAX {
-            truncate_with_marker(
-                &scaffold.source,
-                SCAFFOLD_SOURCE_MAX,
-                "[scaffold truncated \u{2014} not directly usable]",
-            )
-        } else {
-            scaffold.source.clone()
-        };
+        let source = truncate_with_marker(
+            &scaffold.source,
+            SCAFFOLD_SOURCE_MAX,
+            "[scaffold truncated \u{2014} not directly usable]",
+        );
         // Same fence-sizing rationale as format_suggestion_body:
         // a Rust doctest source contains literal ```rust...```
         // markers and would otherwise prematurely close the
@@ -1763,20 +1758,12 @@ fn build_suggestion_user_prompt(kind: SuggestionKind, diff: &str) -> String {
 /// Inline review-comment body for one patch: its reason, then a
 /// `suggestion` fence holding the replacement.
 fn format_suggestion_body(patch: &AutofixPatch) -> String {
-    let reason = if patch.reason.len() > SUGGESTION_REASON_MAX {
-        truncate_with_marker(&patch.reason, SUGGESTION_REASON_MAX, "[reason truncated]")
-    } else {
-        patch.reason.clone()
-    };
-    let replacement = if patch.replacement.len() > SUGGESTION_REPLACEMENT_MAX {
-        truncate_with_marker(
-            &patch.replacement,
-            SUGGESTION_REPLACEMENT_MAX,
-            "[replacement truncated \u{2014} apply will not work]",
-        )
-    } else {
-        patch.replacement.clone()
-    };
+    let reason = truncate_with_marker(&patch.reason, SUGGESTION_REASON_MAX, "[reason truncated]");
+    let replacement = truncate_with_marker(
+        &patch.replacement,
+        SUGGESTION_REPLACEMENT_MAX,
+        "[replacement truncated \u{2014} apply will not work]",
+    );
     let mut out = String::with_capacity(
         replacement
             .len()
@@ -1802,26 +1789,27 @@ fn paths_in_diff(diff: &str) -> HashSet<String> {
 }
 
 /// Cap `diff` at `max_bytes` with a `[diff truncated]` marker.
-fn truncate_for_chat(diff: &str, max_bytes: usize) -> String {
+fn truncate_for_chat(diff: &str, max_bytes: usize) -> Cow<'_, str> {
     truncate_with_marker(diff, max_bytes, "[diff truncated]")
 }
 
 /// Cap `text` at `max_bytes` on a UTF-8 boundary and append `marker`
 /// when anything was cut.
-fn truncate_with_marker(text: &str, max_bytes: usize, marker: &str) -> String {
+/// Borrow unchanged text so callers can tell whether to warn about truncation.
+fn truncate_with_marker<'text>(
+    text: &'text str,
+    max_bytes: usize,
+    marker: &str,
+) -> Cow<'text, str> {
     if text.len() <= max_bytes {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
-    // Don't split a UTF-8 codepoint.
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
+    let end = text.floor_char_boundary(max_bytes);
     let mut out = text.get(..end).unwrap_or_default().to_owned();
     out.push_str("\n\n");
     out.push_str(marker);
     out.push('\n');
-    out
+    Cow::Owned(out)
 }
 
 /// User prompt for a freeform question: the question plus the diff.
@@ -2888,6 +2876,85 @@ incorrect",
             .expect("ok");
     }
 
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert request contents while propagating chat and fixture errors"
+    )]
+    async fn assist_requests_use_command_specific_prompts_and_schemas() -> Result<(), Box<dyn Error>>
+    {
+        let host = RecordingReviewHost::default();
+        let provider = Arc::new(RecordingAssistProvider::default());
+        let cheap = Arc::clone(&provider);
+        let router = Router::new().with(ModelTier::Cheap, cheap);
+        let learnings = InMemoryLearningsStore::new();
+        let handler = ChatHandler {
+            findings: None,
+            host: &host,
+            llm: &router,
+            learnings: &learnings,
+            dispatcher: None,
+        };
+        let prefix = "x".repeat(4095);
+        for (command, system, output) in [
+            (
+                ChatCommand::Freeform(format!("{prefix}\u{e9}")),
+                FREEFORM_SYSTEM_PROMPT,
+                None,
+            ),
+            (
+                ChatCommand::Autofix,
+                AUTOFIX_SYSTEM_PROMPT,
+                Some((
+                    "Autofix",
+                    "patches",
+                    json!(["path", "line", "replacement", "reason"]),
+                )),
+            ),
+            (
+                ChatCommand::TestScaffolds,
+                TESTS_SYSTEM_PROMPT,
+                Some((
+                    "TestScaffolds",
+                    "scaffolds",
+                    json!(["item_name", "item_path", "framework", "source"]),
+                )),
+            ),
+        ] {
+            handler.handle(ctx(), command).await?;
+            let request = provider
+                .requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .ok_or("missing assist request")?;
+            assert_eq!(request.system.as_deref(), Some(system));
+            let message = &request
+                .messages
+                .first()
+                .ok_or("missing user message")?
+                .content;
+            assert!(message.ends_with("+fn added() {}\n```\n"));
+            if let Some((schema_name, field, required)) = output {
+                assert_eq!(request.temperature, Some(0.0));
+                let Some(ResponseFormat::JsonSchema { name, schema }) = request.response_format
+                else {
+                    return Err("expected structured output".into());
+                };
+                assert_eq!(name, schema_name);
+                assert_eq!(
+                    schema.pointer(&format!("/properties/{field}/items/required")),
+                    Some(&required)
+                );
+            } else {
+                assert!(
+                    message.starts_with(&format!("Question:\n{prefix}\n\n[question truncated]\n"))
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn host_neutral_chat_prompts() {
         for prompt in [
@@ -3062,14 +3129,12 @@ incorrect",
             .respond_with(ResponseTemplate::new(200).set_body_string("diff --git a/x b/x\n+y\n"))
             .mount(&server)
             .await;
-        // Capture the actual posted body and verify it's <= cap +
-        // marker. wiremock's body_partial_json approach can't do
-        // length assertions easily, so just respond and trust the
-        // unit test on truncate_with_marker for byte-count
-        // correctness; here we only assert the post succeeds.
+        let expected = format!("{}\n\n[reply truncated]\n", "x".repeat(FREEFORM_REPLY_CAP));
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+            .and(body_partial_json(json!({"body":expected})))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -3145,23 +3210,16 @@ incorrect",
     }
 
     #[test]
-    #[expect(
-        clippy::absolute_paths,
-        reason = "the UTF-8 round-trip assertion names std::str::from_utf8 and stays as written"
-    )]
-    #[expect(
-        clippy::assertions_on_result_states,
-        reason = "the UTF-8 round-trip assertion stays as written"
-    )]
-    #[expect(
-        clippy::std_instead_of_core,
-        reason = "the UTF-8 round-trip assertion names std::str::from_utf8 and stays as written"
-    )]
     fn truncate_for_chat_respects_utf8_boundaries() {
-        let text = format!("héllo {}", "x".repeat(1000));
-        let out = truncate_for_chat(&text, 7);
-        // Result must be valid UTF-8 (no panic, parses back).
-        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        assert!(matches!(
+            truncate_for_chat("h\u{e9}llo", 6),
+            Cow::Borrowed("h\u{e9}llo")
+        ));
+        assert_eq!(
+            truncate_for_chat("h\u{e9}llo", 2),
+            "h\n\n[diff truncated]\n"
+        );
+        assert_eq!(truncate_for_chat("\u{e9}", 1), "\n\n[diff truncated]\n");
     }
 
     #[tokio::test]
@@ -3470,6 +3528,7 @@ incorrect",
                 "event": "COMMENT"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 99})))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -3484,6 +3543,26 @@ incorrect",
             .handle(ctx(), ChatCommand::Autofix)
             .await
             .expect("ok");
+        let requests = server.received_requests().await.expect("requests");
+        let payload = requests
+            .last()
+            .expect("post")
+            .body_json::<serde_json::Value>()
+            .expect("payload");
+        let body = payload
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .expect("body");
+        assert!(body.starts_with("Autofix posted 1 suggested patch."));
+        assert_eq!(
+            payload.pointer("/comments/0/path"),
+            Some(&json!("src/auth.rs"))
+        );
+        assert!(payload
+            .pointer("/comments/0/body")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("```suggestion\n        Err(_)")
+                && text.contains("Token is invalid")));
     }
 
     #[tokio::test]
@@ -3796,6 +3875,7 @@ incorrect",
             .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
             .and(body_partial_json(serde_json::json!({})))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -3810,6 +3890,18 @@ incorrect",
             .handle(ctx(), ChatCommand::TestScaffolds)
             .await
             .expect("ok");
+        let requests = server.received_requests().await.expect("requests");
+        let payload = requests
+            .last()
+            .expect("post")
+            .body_json::<serde_json::Value>()
+            .expect("payload");
+        let body = payload
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .expect("body");
+        assert!(body.contains("### `fn validate_token` (in `src/auth.rs`)"));
+        assert!(body.contains("fn validates_a_well_formed_token()"));
     }
 
     #[tokio::test]
