@@ -581,7 +581,116 @@ async fn judge_batch(llm: &ar_llm::Router, batch: &[JudgeItem]) -> Option<String
 
 #[cfg(test)]
 mod tests {
-    use super::{region_touched, FileHunks, Region};
+    use super::{compare_files, region_touched, DiffEvidence, FileHunks, Region};
+
+    fn compare_section(body: &str) -> DiffEvidence {
+        compare_files(&format!("diff --git a/p b/p\n{body}\n"), None)
+    }
+
+    fn distant_region(evidence: &DiffEvidence) -> Option<Region> {
+        evidence
+            .files
+            .get("p")
+            .map(|file| region_touched(file, 100, None, 0))
+    }
+
+    #[test]
+    fn empty_file_operations_need_a_matching_git_blob_pair() {
+        for (mode, pair, expected) in [
+            ("new", "0000000..e69de29", Region::Touched),
+            ("deleted", "473a0f4c..00000000", Region::FileDeleted),
+        ] {
+            let evidence = compare_section(&format!("{mode} file mode 100644\nindex {pair}"));
+            assert!(evidence.complete, "{pair}");
+            assert_eq!(distant_region(&evidence), Some(expected));
+        }
+        for pair in [
+            "000000..e69de2",
+            "00000000..e69de29",
+            "0000001..e69de29",
+            "0000000..e69de28",
+            "e69de29..0000000",
+        ] {
+            let evidence = compare_section(&format!("new file mode 100644\nindex {pair}"));
+            assert!(!evidence.complete, "{pair}");
+            assert!(evidence.files.is_empty(), "{pair}");
+        }
+    }
+
+    #[test]
+    fn metadata_alone_requires_a_complete_unchanged_move_or_mode_change() {
+        let mode = "old mode 100644\nnew mode 100755";
+        assert!(compare_section(mode).complete);
+        for extra in [
+            "--- a/p",
+            "+++ b/p",
+            "index 1234567..abcdef0",
+            "copy from old",
+            "rename to p",
+            "similarity index 99%",
+        ] {
+            assert!(
+                !compare_section(&format!("{mode}\n{extra}")).complete,
+                "{extra}"
+            );
+        }
+        for operation in ["rename", "copy"] {
+            let moved = format!("{operation} from old\n{operation} to p");
+            let evidence = compare_files(
+                &format!("diff --git a/old b/p\nsimilarity index 100%\n{moved}\n"),
+                None,
+            );
+            assert!(evidence.complete, "{operation}");
+            assert_eq!(distant_region(&evidence), Some(Region::Touched));
+            assert_eq!(evidence.files.contains_key("old"), operation == "rename");
+            for partial in [
+                format!("similarity index 99%\n{moved}"),
+                format!("similarity index 100%\n{operation} from old"),
+                format!("similarity index 100%\n{operation} from \n{operation} to p"),
+            ] {
+                assert!(
+                    !compare_files(&format!("diff --git a/old b/p\n{partial}\n"), None).complete,
+                    "{partial}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_changes_and_creation_touch_even_distant_anchors() {
+        for body in [
+            "Binary files a/p and b/p differ",
+            "GIT binary patch\nliteral 1",
+            "--- /dev/null\n+++ b/p\n@@ -0,0 +1 @@\n+text",
+        ] {
+            let evidence = compare_section(body);
+            assert!(evidence.complete, "{body}");
+            assert_eq!(distant_region(&evidence), Some(Region::Touched), "{body}");
+        }
+        for invalid in [
+            "Binary files a/p and b/p",
+            "a/p and b/p differ",
+            "Binary files a/p and b/p differ\ntrailing",
+        ] {
+            assert!(!compare_section(invalid).complete, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn hunk_counts_include_context_and_exclude_the_newline_marker() {
+        let hunk = "@@ -1,2 +1,2 @@\n context\n-old\n+new";
+        assert!(compare_section(&format!("{hunk}\n\\ No newline at end of file")).complete);
+        for invalid in [
+            "@@ -0 +1 @@\n-old\n+new",
+            "@@ -0,0 +0,0 @@",
+            "@@ -1 +1 broken\n-old\n+new",
+            "@@ -1 +1 @@\n-old\n+new\n\\ unknown",
+            "@@ -1 +1 @@\n-old\nGIT binary patch",
+        ] {
+            assert!(!compare_section(invalid).complete, "{invalid}");
+        }
+    }
+
     #[test]
     fn mode_change_touches_only_a_file_level_finding() {
         let file = FileHunks::parse("diff --git a/p b/p\nold mode 100644\nnew mode 100755\n");
