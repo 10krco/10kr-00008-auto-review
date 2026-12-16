@@ -663,7 +663,7 @@ impl RepoConfig {
             tracing::warn!("ignoring path_instructions, expected a list");
             return Vec::new();
         };
-        if entries.len() > MAX_PATH_INSTRUCTIONS {
+        if too_many_path_instructions(entries.len()) {
             tracing::warn!("ignoring path_instructions after the first 50 entries");
         }
         entries
@@ -1037,7 +1037,7 @@ pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
         .path_instructions
         .as_sequence()
         .ok_or_else(|| serde_yaml::Error::custom("path_instructions must be a list"))?;
-    if entries.len() > MAX_PATH_INSTRUCTIONS {
+    if too_many_path_instructions(entries.len()) {
         return Err(serde_yaml::Error::custom(
             "path_instructions allows at most 50 entries",
         ));
@@ -1160,9 +1160,126 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
     Ok(config)
 }
 
+/// Runtime warns and truncates at the same limit that validation enforces.
+fn too_many_path_instructions(count: usize) -> bool {
+    count > MAX_PATH_INSTRUCTIONS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "valid and invalid path rule fixtures")]
+    fn path_instructions_match_in_order_once_per_rule_at_the_byte_limit() {
+        let instructions = "\u{e9}".repeat(2048);
+        let yaml = format!("path_instructions:\n  - {{path: 'src/*', instructions: {instructions}}}\n  - {{path: '**/*.rs', instructions: Rust}}");
+        let review = parse_repo_config(&yaml).expect("4096 bytes").review();
+        let files = ["src/a.rs".into(), "src/b.rs".into()];
+        assert_eq!(
+            review.matching_instructions(&files).collect::<Vec<_>>(),
+            [("src/*", instructions.as_str()), ("**/*.rs", "Rust")]
+        );
+        assert_eq!(
+            review,
+            parse_repo_config(&yaml).expect("same rules").review()
+        );
+        assert_ne!(
+            review,
+            parse_repo_config(&yaml.replace("Rust", "Types"))
+                .expect("new text")
+                .review()
+        );
+        let oversized = yaml.replace(&instructions, &format!("{instructions}x"));
+        assert!(parse_repo_config(&oversized)
+            .expect_err("4097 bytes")
+            .to_string()
+            .contains("4 KiB"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "inspect runtime and validation boundaries"
+    )]
+    fn path_instruction_limit_counts_invalid_entries_at_runtime() {
+        let rule = "  - {path: src, instructions: read}\n";
+        let fifty = format!("path_instructions:\n{}", rule.repeat(50));
+        assert_eq!(
+            parse_repo_config(&fifty)
+                .expect("50 rules")
+                .review()
+                .matching_instructions(&["src".into()])
+                .count(),
+            50
+        );
+        assert!(parse_repo_config(&format!("{fifty}{rule}"))
+            .expect_err("51 rules")
+            .to_string()
+            .contains("at most 50"));
+        let mixed = format!("path_instructions:\n  - {{path: src, instructions: typo, extra: true}}\n{}  - {{path: src, instructions: late}}", rule.repeat(49));
+        let review = serde_yaml::from_str::<RepoConfig>(&mixed)
+            .expect("runtime config")
+            .review();
+        assert_eq!(
+            review
+                .matching_instructions(&["src".into()])
+                .collect::<Vec<_>>(),
+            [("src", "read"); 49]
+        );
+    }
+
+    #[test]
+    fn cost_cap_requires_a_finite_nonnegative_amount() {
+        assert!(parse_repo_config("review: {cost_cap_usd: 0}")
+            .is_ok_and(|cfg| cfg.review().cost_cap_usd == Some(DollarCap(0.0))));
+        for amount in ["-0.01", ".inf", ".nan"] {
+            assert!(
+                parse_repo_config(&format!("review: {{cost_cap_usd: {amount}}}")).is_err(),
+                "{amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_config_disables_feedback_and_linked_issues() {
+        let review = RepoConfig::unavailable().review();
+        assert_eq!(review.feedback(), Policy::off());
+        assert!(!review.linked_issues().enabled);
+    }
+
+    #[test]
+    fn issue_sharing_requires_two_nonzero_ids() {
+        let settings =
+            ReviewSettings::default().with_issue_sharing("a@0>b@2,a@1>b@0,a@1>b@2".into());
+        assert_eq!(settings.issue_sharing_ids("a", "b"), Some((1, 2)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "validate check names independently of trigger selection"
+    )]
+    fn automatic_review_rejects_blank_and_reserved_check_names() {
+        let yaml = "automatic_review: {forgejo_trigger: ci, required_checks: {Test: pass}}";
+        assert!(!parse_repo_config(yaml)
+            .expect("CI trigger")
+            .forgejo_webhook_requested());
+        for name in ["'  '", "Auto_Review"] {
+            assert!(parse_repo_config(&yaml.replace("Test", name))
+                .expect_err("invalid check name")
+                .to_string()
+                .contains("required_checks"));
+        }
+    }
+
+    #[test]
+    fn strict_metadata_reports_the_unknown_key_with_its_section() {
+        let yaml = "pr_metadata_check: {enabled: true, checkz: {}}";
+        assert!(
+            matches!(parse_repo_config_strict(yaml), Err(RepoConfigStrictError::UnknownKeys(keys)) if keys == ["pr_metadata_check.checkz"])
+        );
+    }
 
     #[test]
     #[expect(
