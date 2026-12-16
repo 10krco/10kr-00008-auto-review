@@ -476,6 +476,7 @@ mod tests {
             .expect("store scoped data after upgrade");
         let reopened = SqliteVectorStore::open(&path).await.expect("reopen cache");
         assert_eq!(reopened.len().await.expect("count cache"), 1);
+        assert!(!reopened.is_empty().await.expect("check reopened cache"));
     }
 
     #[tokio::test]

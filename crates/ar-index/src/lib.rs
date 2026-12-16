@@ -59,3 +59,19 @@ pub use crate::{
     vector_store::{InMemoryVectorStore, ScoredSymbol, VectorStore, VectorStoreError},
     walker::{index_workspace, IndexedSymbol, WalkError},
 };
+
+#[cfg(test)]
+use tracing::subscriber::DefaultGuard;
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "the fixture requires a writable log")]
+fn debug_log() -> (tempfile::NamedTempFile, DefaultGuard) {
+    use tracing::{subscriber::set_default, Level};
+    let log = tempfile::NamedTempFile::new().expect("create log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(log.reopen().expect("open log writer"))
+        .finish();
+    (log, set_default(subscriber))
+}

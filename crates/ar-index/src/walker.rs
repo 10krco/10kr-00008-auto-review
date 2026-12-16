@@ -332,4 +332,61 @@ mod tests {
         let symbols = index_workspace(dir.path()).expect("ok");
         assert!(symbols.is_empty());
     }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture failures should report the failed operation"
+    )]
+    fn indexing_visits_only_files_at_or_below_one_mib() {
+        const LIMIT: usize = 0x10_0000;
+        let dir = tempdir().expect("workspace");
+        for (name, size) in [("exact", LIMIT), ("large", 0x10_0001), ("small", 1)] {
+            fs::write(dir.path().join(name), "a".repeat(size)).expect("fixture");
+        }
+        let mut files = Vec::new();
+        visit_workspace(dir.path(), |path, text| {
+            files.push((path.to_owned(), text.len()));
+            true
+        })
+        .expect("walk");
+        files.sort();
+        assert_eq!(
+            files,
+            [("exact".to_owned(), LIMIT), ("small".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn indexing_skips_hidden_directories_except_relative_components() {
+        assert!(is_skipped_dir(".hidden"));
+        assert!(!is_skipped_dir("."));
+        assert!(!is_skipped_dir(".."));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture failures should report the failed operation"
+    )]
+    fn indexing_logs_read_failures_but_skips_non_utf8_quietly() {
+        let dir = tempdir().expect("workspace");
+        let path = dir.path().join("file");
+        fs::write(&path, [0xff]).expect("invalid text");
+        let entry = WalkDir::new(&path)
+            .into_iter()
+            .next()
+            .expect("entry")
+            .expect("walk");
+        let (log, _guard) = crate::debug_log();
+        assert_eq!(read_utf8_source(&entry), None);
+        assert!(!fs::read_to_string(log.path())
+            .expect("read log")
+            .contains("read failed; skip"));
+        fs::remove_file(path).expect("remove entry");
+        assert_eq!(read_utf8_source(&entry), None);
+        assert!(fs::read_to_string(log.path())
+            .expect("read log")
+            .contains("read failed; skip"));
+    }
 }
