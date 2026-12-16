@@ -721,11 +721,14 @@ impl PreparedWorkspace {
         path: &str,
         line: u32,
     ) -> Option<String> {
-        if head != self.head_sha
-            || self.base_sha.as_deref() != Some(base)
-            || previous == head
-            || !is_valid_git_sha(previous)
-        {
+        if head != self.head_sha || self.base_sha.as_deref() != Some(base) {
+            return None;
+        }
+        if previous == head {
+            return None;
+        }
+        // Validate before passing the revision to Git, even if no inverse could match.
+        if !is_valid_git_sha(previous) {
             return None;
         }
         time::timeout(
@@ -2227,6 +2230,127 @@ line three of the renamed file\nline four of the renamed file\n";
             .await
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn revert_evidence_rejects_incomplete_hunks_on_either_side() {
+        for patch in [
+            "diff\n@@ -1,2 +1 @@\n-old\n+new\n",
+            "diff\n@@ -1 +1,2 @@\n-old\n+new\n",
+        ] {
+            assert!(edit_hunks(patch).next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "fixture setup and expected comparisons")]
+    async fn revert_evidence_reuses_only_a_matching_increment() {
+        let fixture = TempDir::new().unwrap();
+        let repo = diverged_repo(fixture.path()).await;
+        let head = &repo.head_sha;
+        let previous = &repo.reviewed_sha;
+        let workspace = prepare_workspace_from_clone_url(
+            &repo.clone_url,
+            head,
+            Some(&repo.base_sha),
+            Some(previous),
+        )
+        .await
+        .unwrap();
+        let cached = Some("cached increment");
+        assert_eq!(
+            workspace
+                .later_diff(previous, head, cached)
+                .await
+                .as_deref(),
+            cached
+        );
+        assert!(workspace
+            .later_diff(previous, &repo.base_sha, cached)
+            .await
+            .is_none());
+        assert!(workspace.later_diff("HEAD", head, cached).await.is_none());
+        let direct = workspace
+            .later_diff(&repo.fork_point, head, cached)
+            .await
+            .unwrap();
+        assert!(direct.contains("README.md"));
+        assert!(direct.contains("+hidden feature change"));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "fixture setup and expected inverse edits"
+    )]
+    async fn revert_evidence_requires_an_exact_inverse_at_the_reviewed_line() {
+        let fixture = TempDir::new().unwrap();
+        let dir = fixture.path();
+        fixture_git(dir, &["init", "--quiet", "--initial-branch=main"]).await;
+        let write = |name: &str, body: &str| fs::write(dir.join(name), body).unwrap();
+        for name in ["exact", "partial", "mode", "large"] {
+            write(name, "ok\n");
+        }
+        write("truncated", "ok\ncontext\n");
+        let base = fixture_commit(dir, "base").await;
+        // The diff markers, newline and restored "ok" use five bytes of the 8000-byte body limit.
+        write("exact", &format!("{}\n", "x".repeat(7995)));
+        write("large", &format!("{}\n", "x".repeat(7996)));
+        write("added", "temporary\n");
+        write("mode", "change\n");
+        write("partial", "change\n");
+        // A small inverse at line one must not count if later output was cut off.
+        write("truncated", "change\ncontext\n");
+        let previous = fixture_commit(dir, "reviewed").await;
+        write("exact", "ok\n");
+        write("large", "ok\n");
+        fs::remove_file(dir.join("added")).unwrap();
+        write("partial", "different\n");
+        write("mode", "ok\n");
+        fixture_git(dir, &["config", "core.filemode", "false"]).await;
+        fixture_git(dir, &["add", "--chmod=+x", "mode"]).await;
+        write(
+            "truncated",
+            &format!("ok\ncontext\n{}", "extra\n".repeat(20_000)),
+        );
+        let head = fixture_commit(dir, "restore selected edits").await;
+        let workspace = prepare_workspace_from_clone_url(
+            &format!("file://{}", dir.display()),
+            &head,
+            Some(&base),
+            Some(&previous),
+        )
+        .await
+        .unwrap();
+        let exact = workspace
+            .reverted_hunk(&head, &base, &previous, "exact", 1)
+            .await
+            .unwrap();
+        assert_eq!(exact, format!("-{}\n+ok", "x".repeat(7995)));
+        assert_eq!(
+            workspace
+                .reverted_hunk(&head, &base, &previous, "added", 1)
+                .await
+                .as_deref(),
+            Some("-temporary")
+        );
+        for name in ["partial", "mode", "large", "truncated"] {
+            assert_eq!(
+                workspace
+                    .reverted_hunk(&head, &base, &previous, name, 1)
+                    .await,
+                None,
+                "{name}"
+            );
+        }
+        for (claimed_head, claimed_base) in [(&base, &base), (&head, &previous)] {
+            assert_eq!(
+                workspace
+                    .reverted_hunk(claimed_head, claimed_base, &previous, "exact", 1)
+                    .await,
+                None
+            );
+        }
     }
 
     /// Build a bare repository shaped like a pull request whose base
