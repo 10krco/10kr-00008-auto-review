@@ -1570,6 +1570,9 @@ pub(super) fn evidence_text(root: &Path, head: &str, path: &str, max_bytes: u64)
 fn hermetic_git_command() -> Command {
     let mut command = Command::new("git");
     command
+        // These clones are disposable. Detached maintenance after fetch can
+        // outlive Git and leave zombies when the gateway runs as PID 1.
+        .args(["-c", "maintenance.auto=false"])
         // A git call abandoned by a timeout must not keep running.
         .kill_on_drop(true)
         .env("GIT_CONFIG_NOSYSTEM", "true")
@@ -2109,6 +2112,24 @@ line three of the renamed file\nline four of the renamed file\n";
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "local Git fixture and trace setup")]
+    async fn workspace_fetch_skips_automatic_maintenance() {
+        let _guard = ENV_LOCK.lock().await;
+        let fixture = TempDir::new().unwrap();
+        let (url, head) = bare_repo_with_one_commit(fixture.path()).await;
+        let trace = fixture.path().join("git.trace");
+        let previous = env::var_os("GIT_TRACE");
+        env::set_var("GIT_TRACE", &trace);
+        let result = prepare_workspace_from_clone_url(&url, &head, None, None).await;
+        restore_env_var("GIT_TRACE", previous);
+        result.unwrap();
+
+        let log = fs::read_to_string(trace).unwrap();
+        assert!(log.contains("built-in: git fetch"));
+        assert!(!log.contains("git maintenance run --auto"));
     }
 
     #[tokio::test]
